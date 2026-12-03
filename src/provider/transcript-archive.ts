@@ -274,10 +274,15 @@ async function inspectTranscript(file: string, provider: TranscriptArchiveProvid
       const preservedMessages = asRecord(metadata.preservedMessages);
       const preservedSegment = asRecord(metadata.preservedSegment);
       const needed = new Set<string>();
-      if (Array.isArray(preservedMessages.allUuids)) for (const uuid of preservedMessages.allUuids) {
-        const value = nonEmptyString(uuid);
-        if (value) needed.add(value);
+      for (const list of [preservedMessages.uuids, preservedMessages.allUuids]) {
+        if (!Array.isArray(list)) continue;
+        for (const uuid of list) {
+          const value = nonEmptyString(uuid);
+          if (value) needed.add(value);
+        }
       }
+      const preservedAnchor = nonEmptyString(preservedMessages.anchorUuid);
+      if (preservedAnchor) needed.add(preservedAnchor);
       for (const key of ["headUuid", "anchorUuid", "tailUuid"]) {
         const value = nonEmptyString(preservedSegment[key]);
         if (value) needed.add(value);
@@ -285,14 +290,17 @@ async function inspectTranscript(file: string, provider: TranscriptArchiveProvid
       const logicalParentUuid = nonEmptyString(boundaryRecord.logicalParentUuid);
       if (logicalParentUuid) needed.add(logicalParentUuid);
       if (summaryParent) needed.add(summaryParent);
-      const found = new Map<string, number>();
+      // Claude can point to preserved records before the boundary and the summary after it.
+      const found = new Set<string>();
+      let cut = boundaryLine;
       for await (const row of records()) {
-        if (row.lineNumber < boundaryLine) continue;
         const uuid = nonEmptyString(row.record.uuid);
-        if (uuid && needed.has(uuid) && !found.has(uuid)) found.set(uuid, row.lineNumber);
+        if (uuid && needed.has(uuid)) {
+          found.add(uuid);
+          cut = Math.min(cut, row.lineNumber);
+        }
       }
-      if (found.size === needed.size) {
-        const cut = needed.size ? Math.min(...found.values()) : boundaryLine;
+      if (found.size === needed.size && cut > 1) {
         plan = { lineCount, checkpointLine: boundaryLine, retain: lineNumber => lineNumber >= cut };
       }
     }

@@ -21,10 +21,18 @@ test("archive rotation stops and resumes the same native session and indexes onl
   const fixture = await transcriptFixture("nemo-transcript-rotation-", "session.jsonl");
   const { root, data, sourcePath } = fixture;
   const original = [
-    { type: "user", uuid: "old", message: { content: [{ type: "text", text: "archived record" }] } },
-    { type: "system", subtype: "compact_boundary", compactMetadata: { preservedMessages: { allUuids: ["kept"] } } },
-    { type: "assistant", uuid: "kept", isCompactSummary: true, parentUuid: "kept", message: { content: [{ type: "text", text: "checkpoint" }] } },
-    { type: "assistant", uuid: "new", message: { content: [{ type: "text", text: "active record" }] } },
+    { type: "user", uuid: "old" },
+    { type: "assistant", uuid: "kept", parentUuid: "old" },
+    { type: "queue-operation" },
+    {
+      type: "system", subtype: "compact_boundary", uuid: "boundary", logicalParentUuid: "kept",
+      compactMetadata: {
+        preservedSegment: { headUuid: "kept", anchorUuid: "summary", tailUuid: "kept" },
+        preservedMessages: { anchorUuid: "summary", uuids: ["kept"], allUuids: ["kept"] },
+      },
+    },
+    { type: "user", uuid: "summary", parentUuid: "boundary", isCompactSummary: true },
+    { type: "user", uuid: "new", parentUuid: "summary" },
   ].map(row => `${JSON.stringify(row)}\n`).join("");
   let live = true;
   let stops = 0;
@@ -42,9 +50,9 @@ test("archive rotation stops and resumes the same native session and indexes onl
     const index = JSON.parse(await readFile(indexPath, "utf8")) as { segments: string[] };
     assert.deepEqual(index.segments, ["000001.jsonl"]);
     const archived = await readFile(path.join(path.dirname(indexPath), index.segments[0]!), "utf8");
-    assert.equal(archived, `${JSON.stringify(JSON.parse(original.split("\n")[0]!))}\n${JSON.stringify(JSON.parse(original.split("\n")[1]!))}\n`);
+    assert.equal(archived, original.split("\n")[0] + "\n");
     const active = await readFile(sourcePath, "utf8");
-    assert.equal(active, original.split("\n").slice(2).join("\n"));
+    assert.equal(active, original.split("\n").slice(1).join("\n"));
     assert.equal(`${archived}${active}`, original, "the production split must preserve the complete source byte sequence");
     assert.ok(result.archivedBytes > 0);
     assert.ok(result.retainedBytes < Buffer.byteLength(original));
@@ -195,7 +203,7 @@ test("committed rotation recovery preserves records appended by the resumed nati
       resumeWriter: async () => { resumes++; live = true; },
       hooks: { afterResume: async () => { await writeFile(sourcePath, appended, { flag: "a" }); throw new Error("simulated crash after resume append"); } } }),
     /rotation committed; the active file was preserved/);
-    assert.equal(await readFile(sourcePath, "utf8"), `${original.split("\n").slice(2).filter(Boolean).join("\n")}\n${appended}`);
+    assert.equal(await readFile(sourcePath, "utf8"), `${original.split("\n").slice(1).filter(Boolean).join("\n")}\n${appended}`);
     assert.equal(live, true);
     assert.equal(stops, 1);
     assert.equal(resumes, 1);
@@ -203,7 +211,7 @@ test("committed rotation recovery preserves records appended by the resumed nati
     const archiveDirectory = path.join(data, "transcript-archives", "worker-resume", "claude", "session-resume");
     assert.ok(await readFile(path.join(archiveDirectory, "rotation.json"), "utf8"));
     await recoverTranscriptArchiveRotation(data, "worker-resume", "claude", "session-resume", sourcePath);
-    assert.equal(await readFile(sourcePath, "utf8"), `${original.split("\n").slice(2).filter(Boolean).join("\n")}\n${appended}`);
+    assert.equal(await readFile(sourcePath, "utf8"), `${original.split("\n").slice(1).filter(Boolean).join("\n")}\n${appended}`);
     assert.equal(live, true);
     assert.equal(stops, 1);
     assert.equal(resumes, 1);
