@@ -1,0 +1,16 @@
+WEBVTT
+
+00:00:02.700 --> 00:00:07.240
+When a conversation gets long, the harness can
+compact its context.
+
+00:00:07.580 --> 00:00:12.760
+It writes a checkpoint so it can continue the
+same conversation with less context.
+
+00:00:13.220 --> 00:00:17.780
+Here, we use a sample checkpoint to show how
+it appears in the transcript.
+
+00:00:18.140 --> 00:00:21.060
+The seat can still receive a new message.

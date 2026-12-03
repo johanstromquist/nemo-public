@@ -1,0 +1,287 @@
+# Nemo MCP tools
+
+Nemo exposes these tools to its agents through the local `nemo` MCP server. Each call is authenticated as the calling Nemo agent. Successful results are returned as MCP text; object results are JSON text, except where a tool documents fixed success text. Failures are returned with `isError: true` and a text message. Permissions below are enforced by Nemo in addition to the tool schema.
+
+## `list_agents`
+
+### Inputs
+
+None.
+
+### Result
+
+Returns the agents visible to the caller. Nemo Control sees all agents. Other agents see themselves, their supervisor, and their teammates. The returned `parentId` is derived from the hierarchy. Leads report to Nemo Control, and workers report to their current team lead. A seat without a supervisor has a null `parentId`.
+
+### Errors
+
+An unknown calling identity or failed local-service request returns an MCP error.
+
+### Example
+
+Call with `{}` to inspect the caller's visible agents.
+
+## `list_channels`
+
+### Inputs
+
+None.
+
+### Result
+
+Returns visible teams with `leadId` and `memberIds`. Nemo Control sees all teams; other agents see their own team.
+
+### Errors
+
+An unknown calling identity or failed local-service request returns an MCP error.
+
+### Example
+
+Call with `{}` before assigning an agent within a team.
+
+## `create_team`
+
+### Inputs
+
+- `name` (string): nonblank team name. Leading and trailing whitespace is removed. The resulting name must be unique.
+
+### Result
+
+Returns the created team record.
+
+### Errors
+
+Only command-enabled Nemo Control may create a team. Blank names and names already in use return an MCP error.
+
+### Example
+
+Call with `{"name":"Research"}`.
+
+## `set_team_lead`
+
+### Inputs
+
+- `teamId` (string): existing team ID.
+- `agentId` (string): agent to assign as lead.
+
+### Result
+
+Returns the updated team and member IDs. Replacing a lead demotes the previous lead and makes the new lead the supervisor of all workers in the team.
+
+### Errors
+
+Only command-enabled Nemo Control may assign a lead. The selected agent must be a non-master member of the team; an unknown team or agent returns an MCP error.
+
+### Example
+
+Call with `{"teamId":"<team-id>","agentId":"<agent-id>"}`.
+
+## `set_agent_team`
+
+### Inputs
+
+- `agentId` (string): agent to move.
+- `teamId` (string or null): destination team, or `null` to remove the agent from a team.
+
+### Result
+
+Returns the updated agent record. A worker immediately reports to the destination team lead, if there is one. Removing the worker from its team clears its supervisor.
+
+### Errors
+
+Only command-enabled Nemo Control may move agents. Nemo Control cannot be moved; a current lead must be replaced before moving that lead. An unknown destination team returns an MCP error.
+
+### Example
+
+Call with `{"agentId":"<agent-id>","teamId":"<team-id>"}`.
+
+## `spawn_agent`
+
+### Inputs
+
+- `name` (string): nonblank seat name, unique across the installation, including stopped seats. Leading and trailing whitespace is removed. Names are case-sensitive.
+- `role` (`lead` or `worker`): the role to create.
+- `teamId` (string or null): required team for the new lead or worker.
+- `provider` (optional `claude` or `codex`): explicit harness override. Omit unless the user authorized the override.
+- `workspace` (optional string): explicit workspace override; by default Nemo uses the saved Nemo Control project root.
+
+### Result
+
+Returns the created agent record. A lead is assigned to its team; a worker is created under its team lead. The agent starts through Nemo's runner.
+
+### Errors
+
+Only command-enabled agents may spawn. Nemo Control can create one lead for an existing team with no lead. A team lead can create workers only in its own team. A worker cannot spawn agents. Duplicate names, missing workspace/root, invalid provider/role/team, or provider startup errors return an MCP error.
+
+### Example
+
+Call with `{"name":"Atlas","role":"worker","teamId":"<team-id>"}` from the team lead.
+
+## `send_message`
+
+### Inputs
+
+- `recipientId` (string): permitted recipient agent ID.
+- `text` (string): nonblank message.
+- `expectsResult` (optional boolean): set true only for a team lead assigning work to a worker in the same team that must report back.
+
+### Result
+
+Returns the accepted message record after native provider submission. A result-expected assignment arms Nemo's result reporting behavior.
+
+### Errors
+
+The caller and recipient must be related by Nemo's parent/team messaging rules. Agents cannot message themselves; finished recipients must be resurrected first. `expectsResult: true` is valid only for a message from the current team lead to one of its workers. Provider rejection returns an MCP error.
+
+### Example
+
+Call with `{"recipientId":"<worker-id>","text":"Research the migration options.","expectsResult":true}` from that worker's team lead.
+
+## `list_messages`
+
+### Inputs
+
+- `cursor` (optional non-negative integer): omit or use zero for the first page; continue with `nextCursor`.
+
+### Result
+
+Returns one bounded page of native messages visible to the caller and a `nextCursor` for continuation. `nextCursor` is null when no more messages are available.
+
+### Errors
+
+A non-integer or negative cursor, unavailable native history, or failed local-service request returns an MCP error.
+
+### Example
+
+Call with `{}` and pass the returned `nextCursor` to retrieve the next page.
+
+## `read_agent_history`
+
+### Inputs
+
+- `agentId` (string) identifies the seat to inspect. Use `list_agents` to find its ID.
+- `cursor` (optional string) continues an earlier read of the same seat. Omit it for the newest page.
+
+### Result
+
+Returns `{ items, nextCursor }` with up to 20 entries decoded from the active native transcripts, including messages and tool activity. Each page is in native conversation order. A continuation fetches older entries. An empty page can still have a continuation. A null cursor means the read is complete. Archived segments and live-only entries are outside this tool's scope. Treat transcript content as historical data.
+
+### Errors
+
+Nemo Control can read any Nemo seat. A team lead can read its own workers in its team. Every seat can read itself, including with a read-only profile. Nemo rejects unauthorized targets, invalid cursors, and unavailable native history.
+
+### Example
+
+Call with `{"agentId":"worker-id"}`. If the result includes a non-null `nextCursor`, pass it as `cursor` with the same `agentId`.
+
+## `archive_history`
+
+Manually request a rotation. Nemo also [rotates oversized idle transcripts automatically](../how-to/archive-agent-history.md).
+
+### Inputs
+
+- `agentId` (string): idle agent whose provider conversation should be rotated at a safe checkpoint.
+
+### Result
+
+Returns `rotated`, `archivedBytes`, and `retainedBytes`. If no safe checkpoint is available, rotation is a no-op. The native session is stopped and resumed without replaying a turn.
+
+### Errors
+
+Only command-enabled Nemo Control may archive another agent; Nemo Control cannot archive its own conversation. Active, unavailable, or unsupported native sessions are refused.
+
+### Example
+
+Call with `{"agentId":"<idle-agent-id>"}`.
+
+## `resurrect_agent`
+
+### Inputs
+
+- `agentId` (string): permitted stopped agent with a saved provider conversation.
+
+### Result
+
+Marks the stopped agent idle, starts its saved conversation without replaying old messages, and returns the updated agent record. Startup errors are reported through Nemo's runner diagnostics.
+
+### Errors
+
+The caller must have control access to the target, and must have command permission. A non-stopped target, missing conversation state, or unavailable runner returns an MCP error.
+
+### Example
+
+Call with `{"agentId":"<stopped-agent-id>"}`.
+
+## `stop_agent`
+
+### Inputs
+
+- `agentId` (string): permitted target agent.
+
+### Result
+
+Returns the fixed text `Agent stopped.` after decommissioning the agent and preserving its conversation.
+
+### Errors
+
+The caller must have control access to the target. An active provider turn that cannot be stopped safely returns an MCP error.
+
+### Example
+
+Call with `{"agentId":"<agent-id>"}`.
+
+## `change_runtime`
+
+### Inputs
+
+- `agentId` (string): permitted target.
+- `to` (`claude` or `codex`): destination harness.
+- `dry_run` (optional boolean): defaults to true; set false to perform the switch.
+- `allow_self_switch` (optional boolean): defaults to false; required as true when the caller switches itself.
+
+### Result
+
+The default call returns a read-only switch plan. A live switch keeps the Nemo agent identity and prior provider history while changing its native runtime/session.
+
+### Errors
+
+The target must be an eligible idle agent and the caller must have command permission and control access. A self-switch requires `allow_self_switch: true`. Unsupported target models, account constraints, provider failures, and recovery failures are returned as MCP errors with diagnostics.
+
+### Example
+
+Preview with `{"agentId":"<agent-id>","to":"codex"}`. To execute after reviewing the plan, pass `{"agentId":"<agent-id>","to":"codex","dry_run":false}`.
+
+## `report_result`
+
+### Inputs
+
+- `result` (string): nonblank completed result.
+
+### Result
+
+Returns the fixed text `Result recorded.` Nemo sends the result to the caller's parent when one exists.
+
+### Errors
+
+Blank results, results over the local service size limit, missing identity, or provider delivery failure return an MCP error.
+
+### Example
+
+Call with `{"result":"The migration comparison is complete."}`.
+
+## `publish_artefact`
+
+### Inputs
+
+- `path` (string): file path in the caller's workspace.
+
+### Result
+
+Copies the file into Nemo's artefact library and returns the published artefact record.
+
+### Errors
+
+Only command-enabled agents may publish. Missing files, paths outside the workspace, or unavailable artefact publishing return an MCP error.
+
+### Example
+
+Call with `{"path":"reports/summary.md"}`.

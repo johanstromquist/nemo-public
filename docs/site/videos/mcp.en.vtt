@@ -1,0 +1,16 @@
+WEBVTT
+
+00:00:02.700 --> 00:00:08.400
+Ask a lead to list its agents and send a task
+to a worker using Nemo's tools.
+
+00:00:08.780 --> 00:00:11.700
+Ask the worker to report its result.
+
+00:00:12.340 --> 00:00:16.140
+Expand a tool chip to see the request and its
+response.
+
+00:00:16.580 --> 00:00:21.300
+In Team Activity, you can trace the original
+delivery and the result.

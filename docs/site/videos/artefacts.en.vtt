@@ -1,0 +1,17 @@
+WEBVTT
+
+00:00:02.700 --> 00:00:08.520
+Ask an agent to create a small file in its
+workspace and publish it as an artefact.
+
+00:00:08.940 --> 00:00:13.020
+Open the Workspace Inspector and select
+Artefacts.
+
+00:00:13.200 --> 00:00:18.560
+Choose the file to preview it, then use
+Download to save a copy.
+
+00:00:18.900 --> 00:00:23.580
+The preview here reads the CSV the agent
+published.

@@ -1,0 +1,263 @@
+import assert from "node:assert/strict";
+import { mkdir, mkdtemp, rm } from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
+import test from "node:test";
+import { callLocalService } from "../ipc.js";
+import { NemoRunner } from "../runner.js";
+import type { NativeHistoryItem, Provider, RuntimeAdapter, TurnOptions, TurnResult } from "../types.js";
+
+const plan: TurnResult["plan"] = { available: false, reason: "test", status: null, utilizationPercent: null, updatedAt: null, windows: [] };
+
+test("runtime switch previews read-only, preserves identity/history, and does not replay old inputs", async () => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "nemo-runtime-switch-"));
+  const claude = new SwitchRuntime("claude");
+  const codex = new SwitchRuntime("codex");
+  const runner = makeRunner(root, claude, codex);
+  try {
+    await runner.start();
+    runner.store.updateBuiltinRole({ key: "team-lead", claudeModel: "claude-lead", codexModel: "codex-lead", instructions: "", defaultProvider: "claude" });
+    const { master, lead } = createTeam(runner, root, "claude", "claude-thread");
+    const delivery = { id: "old-delivery", senderId: master.id, recipientId: lead.id };
+    claude.histories.set("claude-thread", [
+      historyItem("claude-thread", "prior-user", "user", "prior user work"),
+      historyItem("claude-thread", "claude-reply", "assistant", "Claude history"),
+      historyItem("claude-thread", "old-delivery-native", "user", "Message from Control: delivered before switch", undefined, delivery),
+    ]);
+    runner.store.recordNativeMessageLocator({ messageId: delivery.id, senderId: master.id, recipientId: lead.id, sessionId: "claude-thread",
+      createdAt: "2026-12-02T00:00:00.000Z" });
+    claude.live.add(lead.id);
+    const token = runner.ipc.registerAgent(master.id);
+    const before = runner.store.getAgent(lead.id)!;
+    const preview = await callLocalService(runner.endpoint, token, master.id, "change_runtime", { agentId: lead.id, to: "codex" }) as Record<string, unknown>;
+    assert.equal(preview.dry_run, true);
+    assert.equal(preview.safety_verdict, "would pass");
+    assert.equal(runner.store.getAgent(lead.id)?.provider, "claude");
+    assert.equal(claude.stopCalls, 0);
+    assert.equal(codex.submissions.length, 0);
+
+    assert.equal(preview.model, "codex-lead");
+    let signalStop!: () => void;
+    let releaseStop!: () => void;
+    const stopping = new Promise<void>(resolve => { signalStop = resolve; });
+    claude.beforeStop = async () => { signalStop(); await new Promise<void>(resolve => { releaseStop = resolve; }); };
+    const switchRequest = runner.changeAgentRuntime(lead.id, "codex", false, "codex-selected");
+    await stopping;
+    await assert.rejects(runner.talkToAgent(lead.id, "racing input"), /changing runtime state/);
+    releaseStop();
+    const switched = await switchRequest as Record<string, unknown>;
+    const after = runner.store.getAgent(lead.id)!;
+    assert.equal(switched.ok, true);
+    assert.equal(after.id, before.id);
+    assert.equal(after.role, before.role);
+    assert.equal(after.teamId, before.teamId);
+    assert.equal(after.parentId, before.parentId);
+    assert.equal(after.provider, "codex");
+    assert.equal(after.providerConversationId, "codex-thread-1");
+    assert.equal(after.model, "codex-selected");
+    assert.equal(after.modelOverride, true);
+    assert.equal(codex.openOptions[0]?.model, "codex-selected");
+    assert.deepEqual(runner.store.nativeSessionsFor(lead.id).map(session => [session.provider, session.sessionId]), [
+      ["claude", "claude-thread"], ["codex", "codex-thread-1"],
+    ]);
+    assert.equal(codex.submissions.length, 1);
+    assert.match(codex.submissions[0]!.prompt, /startup check/);
+    assert.equal(codex.submissions.some(item => item.prompt.includes("prior user work")), false);
+
+    const page = await runner.conversationHistoryPage(lead.id);
+    assert.deepEqual(page.items.filter(item => item.kind === "entry").map(item => item.entry.text), ["prior user work", "Claude history",
+      "This is your startup check. Do not start work, call tools, or delegate. Respond with READY and wait for your first instruction."]);
+    assert.deepEqual(claude.historyReads, ["claude-thread"]);
+    assert.deepEqual(codex.historyReads, ["codex-thread-1"]);
+    const sentHistory = await callLocalService(runner.endpoint, token, master.id, "list_messages") as { messages: Array<{ text: string }> };
+    assert.deepEqual(sentHistory.messages.map(message => message.text), ["delivered before switch"]);
+    assert.ok(claude.historyReads.includes("claude-thread"), "an old delivery is decoded by its saved Claude session provider");
+  } finally { await runner.close(); await rm(root, { recursive: true, force: true }); }
+});
+
+test("runtime switch refuses active turns before stopping the source", async () => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "nemo-runtime-switch-busy-"));
+  const claude = new SwitchRuntime("claude");
+  const codex = new SwitchRuntime("codex");
+  const runner = makeRunner(root, claude, codex);
+  try {
+    await runner.start();
+    const { master, lead } = createTeam(runner, root, "claude", "claude-thread");
+    claude.live.add(lead.id);
+    runner.store.updateAgent(lead.id, { status: "working" });
+    const token = runner.ipc.registerAgent(master.id);
+    await assert.rejects(callLocalService(runner.endpoint, token, master.id, "change_runtime",
+      { agentId: lead.id, to: "codex", dry_run: false }), /must be idle/);
+    assert.equal(claude.stopCalls, 0);
+    assert.equal(runner.store.getAgent(lead.id)?.provider, "claude");
+  } finally { await runner.close(); await rm(root, { recursive: true, force: true }); }
+});
+
+test("runtime switch dry-run and live validation refuse Codex workspaces outside the configured root before stopping the source", async () => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "nemo-runtime-switch-workspace-"));
+  const data = path.join(root, "data");
+  const nemoWorkspace = path.join(root, "nemo-workspace");
+  const outsideWorkspace = path.join(root, "outside-workspace");
+  await mkdir(nemoWorkspace);
+  await mkdir(outsideWorkspace);
+  const claude = new SwitchRuntime("claude");
+  const codex = new SwitchRuntime("codex");
+  const runner = makeRunner(data, claude, codex);
+  try {
+    await runner.start();
+    const master = runner.store.createAgent({ id: "master", name: "Control", provider: "claude", role: "master", teamId: null, workspace: nemoWorkspace, providerConversationId: "master-thread", permissionProfile: "command" });
+    const team = runner.store.createTeam("team", "Team");
+    const lead = runner.store.createTeamLead({ id: "lead", name: "Lead", provider: "claude", role: "lead", teamId: team.id, workspace: outsideWorkspace, providerConversationId: "claude-thread", permissionProfile: "command" });
+    claude.live.add(lead.id);
+    const token = runner.ipc.registerAgent(master.id);
+
+    const preview = await callLocalService(runner.endpoint, token, master.id, "change_runtime",
+      { agentId: lead.id, to: "codex" }) as Record<string, unknown>;
+    assert.match(String(preview.safety_verdict), /would refuse: Codex guard setup refused workspace outside Nemo's workspace/);
+    await assert.rejects(callLocalService(runner.endpoint, token, master.id, "change_runtime",
+      { agentId: lead.id, to: "codex", dry_run: false }), /Codex guard setup refused workspace outside Nemo's workspace/);
+    assert.equal(claude.stopCalls, 0);
+    assert.equal(claude.live.has(lead.id), true);
+    assert.equal(codex.openOptions.length, 0);
+    assert.equal(runner.store.getAgent(lead.id)?.provider, "claude");
+  } finally { await runner.close(); await rm(root, { recursive: true, force: true }); }
+});
+
+test("runtime switch rolls back after target startup failure and reports failed source recovery", async () => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "nemo-runtime-switch-rollback-"));
+  const claude = new SwitchRuntime("claude");
+  const codex = new SwitchRuntime("codex");
+  codex.failOpen = true;
+  codex.openFailureMessage = "Codex target startup failed api_key=synthetic-codex-secret";
+  const runner = makeRunner(root, claude, codex);
+  try {
+    await runner.start();
+    const { master, lead } = createTeam(runner, root, "claude", "claude-thread");
+    claude.live.add(lead.id);
+    const token = runner.ipc.registerAgent(master.id);
+    await assert.rejects(callLocalService(runner.endpoint, token, master.id, "change_runtime",
+      { agentId: lead.id, to: "codex", dry_run: false }), error => {
+      assert.match((error as Error).message, /original claude session was restored/);
+      assert.match((error as Error).message, /Codex target startup failed api_key=\[redacted\]/);
+      assert.doesNotMatch((error as Error).message, /synthetic-codex-secret/);
+      return true;
+    });
+    assert.equal(runner.store.getAgent(lead.id)?.provider, "claude");
+    assert.equal(runner.store.getAgent(lead.id)?.providerConversationId, "claude-thread");
+    assert.deepEqual(runner.store.nativeSessionsFor(lead.id).map(session => [session.provider, session.sessionId]), [["claude", "claude-thread"]]);
+    assert.equal(claude.live.has(lead.id), true);
+    assert.equal(claude.submissions.length, 0, "restoring the saved source session does not replay prior messages");
+
+    codex.failOpen = true;
+    claude.failOpen = true;
+    claude.openFailureMessage = "Claude source recovery failed api_key=synthetic-claude-secret";
+    await assert.rejects(callLocalService(runner.endpoint, token, master.id, "change_runtime",
+      { agentId: lead.id, to: "codex", dry_run: false }), error => {
+      const message = (error as Error).message;
+      assert.match(message, /Codex target startup failed api_key=\[redacted\]/);
+      assert.match(message, /original claude session could not be restored: Claude source recovery failed api_key=\[redacted\]/);
+      assert.doesNotMatch(message, /synthetic-(?:codex|claude)-secret/);
+      return true;
+    });
+    assert.equal(runner.store.getAgent(lead.id)?.provider, "claude");
+    assert.equal(claude.live.has(lead.id), false);
+
+    claude.beforeStop = async () => { runner.store.updateAgent(lead.id, { status: "working" }); };
+    await assert.rejects(callLocalService(runner.endpoint, token, master.id, "change_runtime",
+      { agentId: lead.id, to: "codex", dry_run: false }), error => {
+      const message = (error as Error).message;
+      assert.match(message, /failed before target start: The agent became active or its turn state became unresolved before the runtime switch/);
+      assert.match(message, /original claude session could not be restored: Claude source recovery failed api_key=\[redacted\]/);
+      assert.doesNotMatch(message, /synthetic-claude-secret/);
+      return true;
+    });
+  } finally { await runner.close(); await rm(root, { recursive: true, force: true }); }
+});
+
+test("runtime switch IPC preserves control authorization and explicit self-switch opt-in", async () => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "nemo-runtime-switch-auth-"));
+  const claude = new SwitchRuntime("claude");
+  const codex = new SwitchRuntime("codex");
+  const runner = makeRunner(root, claude, codex);
+  try {
+    await runner.start();
+    const { master, lead } = createTeam(runner, root, "claude", "claude-thread");
+    const masterToken = runner.ipc.registerAgent(master.id);
+    const leadToken = runner.ipc.registerAgent(lead.id);
+    await assert.rejects(callLocalService(runner.endpoint, leadToken, lead.id, "change_runtime",
+      { agentId: lead.id, to: "codex" }), /allow_self_switch=true/);
+    await assert.rejects(callLocalService(runner.endpoint, leadToken, lead.id, "change_runtime",
+      { agentId: master.id, to: "codex" }), /not permitted/);
+    runner.store.updateAgent(lead.id, { permissionProfile: "read-only" });
+    await assert.rejects(callLocalService(runner.endpoint, leadToken, lead.id, "change_runtime",
+      { agentId: lead.id, to: "codex", allow_self_switch: true }), /read-only/);
+    runner.store.updateAgent(lead.id, { permissionProfile: "command" });
+    const selfPreview = await callLocalService(runner.endpoint, leadToken, lead.id, "change_runtime",
+      { agentId: lead.id, to: "codex", allow_self_switch: true }) as Record<string, unknown>;
+    assert.equal(selfPreview.safety_verdict, "would pass");
+    assert.equal(runner.store.getAgent(lead.id)?.provider, "claude");
+    await assert.rejects(callLocalService(runner.endpoint, masterToken, master.id, "change_runtime",
+      { agentId: lead.id, to: "claude", dry_run: "false" }), /dry_run must be a boolean/);
+    runner.store.updateAgentPreferences(lead.id, { model: "explicit-pin" });
+    const pinned = await callLocalService(runner.endpoint, masterToken, master.id, "change_runtime",
+      { agentId: lead.id, to: "codex" }) as Record<string, unknown>;
+    assert.equal(pinned.model, "explicit-pin");
+    assert.equal(pinned.modelOverride, true);
+  } finally { await runner.close(); await rm(root, { recursive: true, force: true }); }
+});
+
+function makeRunner(root: string, claude: SwitchRuntime, codex: SwitchRuntime): NemoRunner {
+  return new NemoRunner({ dataDirectory: root, runtimes: { claude, codex }, prepareRuntimeConfig: async () => ({ mcpConfigPath: "mcp", hookConfigPath: "hooks",
+    mcpServerPath: "server", guardHookPath: "guard", ipcEndpoint: "endpoint", agentToken: "token", privateConfigRoot: "private",
+    guardEvidencePath: "evidence", codexGuardStatePath: "state" }) });
+}
+
+function createTeam(runner: NemoRunner, workspace: string, provider: Provider, sessionId: string) {
+  const master = runner.store.createAgent({ id: "master", name: "Control", provider: "claude", role: "master", teamId: null, workspace, providerConversationId: "master-thread", permissionProfile: "command" });
+  const team = runner.store.createTeam("team", "Team");
+  const lead = runner.store.createTeamLead({ id: "lead", name: "Lead", provider, role: "lead", teamId: team.id, workspace, providerConversationId: sessionId, permissionProfile: "command" });
+  return { master, lead };
+}
+
+class SwitchRuntime implements RuntimeAdapter {
+  readonly historyReads: string[] = [];
+  readonly submissions: Array<{ agentId: string; prompt: string }> = [];
+  readonly openOptions: TurnOptions[] = [];
+  readonly histories = new Map<string, NativeHistoryItem[]>();
+  readonly live = new Set<string>();
+  stopCalls = 0;
+  failOpen = false;
+  openFailureMessage?: string;
+  beforeStop?: () => Promise<void>;
+
+  constructor(readonly provider: Provider) {}
+  async runTurn(): Promise<TurnResult> { throw new Error("unexpected direct turn"); }
+  async openSession(options: TurnOptions): Promise<"idle"> {
+    if (this.failOpen) throw new Error(this.openFailureMessage ?? `${this.provider} startup failure`);
+    this.live.add(options.agentId);
+    this.openOptions.push(options);
+    return "idle";
+  }
+  async submitMessage(agentId: string, prompt: string, _onToolCall?: (tool: import("../types.js").ToolCallUpdate) => void, clientMessageId?: string) {
+    this.live.add(agentId);
+    this.submissions.push({ agentId, prompt });
+    const nativeSessionId = `${this.provider}-thread-1`;
+    this.histories.set(nativeSessionId, [historyItem(nativeSessionId, `${nativeSessionId}-input`, "user", prompt, clientMessageId)]);
+    return { clientMessageId: `client-${this.submissions.length}`, nativeSessionId,
+      completion: Promise.resolve({ turnId: `turn-${this.submissions.length}`, conversationId: nativeSessionId, text: "READY", usage: null, plan,
+        guardEvidence: { evaluations: 0, denials: 0, failures: 0 }, exitCode: 0 }) };
+  }
+  async stop(agentId: string): Promise<void> { this.stopCalls++; await this.beforeStop?.(); this.live.delete(agentId); }
+  hasLiveSession(agentId: string): boolean { return this.live.has(agentId); }
+  async readHistoryPage(sessionId: string): Promise<{ items: NativeHistoryItem[]; nextCursor: string | null }> {
+    this.historyReads.push(sessionId);
+    return { items: this.histories.get(sessionId) ?? [historyItem(sessionId, `${sessionId}-item`, "assistant", `${this.provider} history`)], nextCursor: null };
+  }
+  async close(): Promise<void> { this.live.clear(); }
+}
+
+function historyItem(sessionId: string, id: string, role: NativeHistoryItem["role"], text: string, clientMessageId?: string,
+  delivery?: NativeHistoryItem["delivery"]): NativeHistoryItem {
+  return { id, sessionId, role, kind: "message", text, createdAtMs: 1, toolCall: null,
+    ...(clientMessageId ? { clientMessageId } : {}), ...(delivery ? { delivery } : {}) };
+}

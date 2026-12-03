@@ -1,0 +1,90 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="description" content="Run Claude Code and Codex agents from a local workspace with Nemo.">
+  <title>Nemo — A local workspace for AI agents</title>
+  <link rel="icon" href="site/nemo-helmet.png">
+  <link rel="stylesheet" href="site/nemo.css">
+  <script src="site/videos.js" defer></script>
+</head>
+<body>
+  <header class="masthead wrap">
+    <a class="brand" href="./"><img src="site/nemo-helmet.png" alt="" width="34" height="34"> Nemo</a>
+    <nav aria-label="Primary">
+      <a href="#videos">Video guide</a>
+      <a href="https://github.com/johanstromquist/nemo-public">GitHub ↗</a>
+    </nav>
+  </header>
+  <main>
+    <section class="hero wrap" aria-labelledby="headline">
+      <img class="helmet" src="site/nemo-helmet.png" alt="" width="114" height="114">
+      <h1 id="headline">A local workspace<br>for AI agents.</h1>
+      <p>Run Claude Code and Codex side by side. Give agents a workspace, organize them into teams, and follow their chats, tool calls, and output in one dashboard.</p>
+      <div class="actions">
+        <a class="button primary" href="https://github.com/johanstromquist/nemo-public#quick-start">Get started <span aria-hidden="true">↗</span></a>
+        <a class="button" href="#videos">Explore the video guide <span aria-hidden="true">↓</span></a>
+      </div>
+      <p class="platform">macOS and Windows 11 · Runs locally with your provider CLIs</p>
+    </section>
+    <section class="guide wrap" id="videos" aria-labelledby="guide-title">
+      <div class="intro">
+        <h2 id="guide-title">Learn Nemo, one task at a time</h2>
+        <p>Start with setup or jump to the task you want to try. Each video has English captions and a link to the written guide.</p>
+      </div>
+      <div class="episodes">
+        <article class="episode" id="setup">
+          <h3>Set up Nemo</h3><p>Choose your project root, choose role defaults, and start Nemo Control.</p>
+          <a href="https://github.com/johanstromquist/nemo-public/blob/main/docs/tutorials/first-run.md">First-run guide ↗</a>
+        </article>
+        <article class="episode" id="team-control">
+          <h3>Ask Nemo Control to build a team</h3><p>Give Nemo Control a team brief and verify the lead and workers it creates.</p>
+          <a href="https://github.com/johanstromquist/nemo-public/blob/main/docs/reference/mcp-tools.md#create_team">Team tools ↗</a>
+        </article>
+        <article class="episode" id="team-ui">
+          <h3>Build a team in the dashboard</h3><p>Create a team, add its lead, and give a worker an initial task.</p>
+          <a href="https://github.com/johanstromquist/nemo-public/blob/main/docs/tutorials/first-run.md">Dashboard guide ↗</a>
+        </article>
+        <article class="episode" id="mcp">
+          <h3>Get agents to use Nemo’s tools</h3><p>Ask a lead to delegate a task and follow the worker’s result back to the lead.</p>
+          <a href="https://github.com/johanstromquist/nemo-public/blob/main/docs/reference/mcp-tools.md">MCP tool reference ↗</a>
+        </article>
+        <article class="episode" id="artefacts">
+          <h3>Publish and preview an artefact</h3><p>Ask an agent to publish a workspace file, then preview and download it.</p>
+          <a href="https://github.com/johanstromquist/nemo-public/blob/main/docs/reference/workspace-inspector.md">Workspace inspector ↗</a>
+        </article>
+        <article class="episode" id="workspace">
+          <h3>Set up your workspace and roles</h3><p>Find workspace settings and choose the defaults new seats will use.</p>
+          <a href="https://github.com/johanstromquist/nemo-public/blob/main/docs/how-to/configure-workspaces-and-data.md">Workspace guide ↗</a>
+        </article>
+        <article class="episode" id="models">
+          <h3>Change a seat’s harness and model</h3><p>Switch an idle seat, or save a model change for after its current turn.</p>
+          <a href="https://github.com/johanstromquist/nemo-public/blob/main/docs/how-to/change-agent-runtime.md">Runtime switching guide ↗</a>
+        </article>
+        <article class="episode" id="chat">
+          <h3>Follow a chat through restart</h3><p>Read Markdown and tool results, load older messages, and reopen the same conversation.</p>
+          <a href="https://github.com/johanstromquist/nemo-public/blob/main/docs/explanation/native-history.md">Native history ↗</a>
+        </article>
+        <article class="episode" id="history-access">
+          <h3>Read a worker’s native history</h3><p>Ask a supervising lead to read a page of the worker’s conversation.</p>
+          <a href="https://github.com/johanstromquist/nemo-public/blob/main/docs/reference/mcp-tools.md#read_agent_history">History tool reference ↗</a>
+        </article>
+        <article class="episode" id="usage">
+          <h3>Read the Usage tab</h3><p>See what the harness reports about token usage and plan limits.</p>
+          <a href="https://github.com/johanstromquist/nemo-public/blob/main/docs/reference/workspace-inspector.md">Usage reference ↗</a>
+        </article>
+        <article class="episode" id="compaction">
+          <h3>Resume after harness compaction</h3><p>See how a native checkpoint lets the same conversation continue.</p>
+          <a href="https://github.com/johanstromquist/nemo-public/blob/main/docs/explanation/native-history.md">Compaction and history ↗</a>
+        </article>
+        <article class="episode" id="archive">
+          <h3>Archive and recover older context</h3><p>Watch Nemo rotate an eligible transcript, then ask the agent to recover an archived detail.</p>
+          <a href="https://github.com/johanstromquist/nemo-public/blob/main/docs/how-to/archive-agent-history.md">Archive guide ↗</a>
+        </article>
+      </div>
+    </section>
+  </main>
+  <footer class="wrap footer"><a href="https://github.com/johanstromquist/nemo-public">Nemo on GitHub ↗</a></footer>
+</body>
+</html>

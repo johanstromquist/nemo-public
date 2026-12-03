@@ -1,0 +1,14 @@
+WEBVTT
+
+00:00:02.700 --> 00:00:06.920
+A lead can ask Nemo to read a supervised
+worker's native history.
+
+00:00:07.520 --> 00:00:13.160
+Ask the lead to call Read Agent History for
+that worker and expand the result.
+
+00:00:13.680 --> 00:00:20.180
+If Nemo returns a continuation cursor, pass it
+back with the same worker to read an older
+page.

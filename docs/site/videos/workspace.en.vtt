@@ -1,0 +1,17 @@
+WEBVTT
+
+00:00:02.700 --> 00:00:06.320
+The project root is where new seats work by
+default.
+
+00:00:06.800 --> 00:00:10.060
+Open the Setup wizard from Settings to find
+it.
+
+00:00:10.220 --> 00:00:14.580
+Then open the Workspace Inspector to edit the
+role defaults.
+
+00:00:14.800 --> 00:00:19.520
+You can still supply an explicit workspace
+when you create a seat.

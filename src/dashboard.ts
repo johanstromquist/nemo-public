@@ -1,0 +1,629 @@
+import { DuplicateAgentNameError, DuplicateTeamNameError } from "./store.js";
+import { canAssignRoleToAgent, defaultProviderForRole, modelForRole, resolveSpawnRole } from "./roles.js";
+import { randomBytes } from "node:crypto";
+import { createReadStream } from "node:fs";
+import { readFile, realpath, stat } from "node:fs/promises";
+import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+import { isWithinPath } from "./paths.js";
+import { classifyArtifact } from "./artifacts.js";
+import { AgentStoppedError, type NemoRunner } from "./runner.js";
+import { dashboardPage } from "./dashboard-page.js";
+import { diffDashboardState, readDashboardState, type DashboardState } from "./dashboard-state.js";
+import { redactSecretShaped } from "./provider/diagnostics.js";
+import { MAX_MESSAGE_LENGTH } from "./message-limits.js";
+import { setupConfirmationsMatch, setupRolesReady } from "./setup-wizard.js";
+
+const MAX_REQUEST_BYTES = 256 * 1024;
+const here = path.dirname(fileURLToPath(import.meta.url));
+const dashboardIcons = new Map([
+  ["/icons/nemo-helmet-16.png", "nemo-helmet-16.png"],
+  ["/icons/nemo-helmet-32.png", "nemo-helmet-32.png"],
+  ["/icons/nemo-helmet-header-1x.png", "nemo-helmet-header-1x.png"],
+  ["/icons/nemo-helmet-header-2x.png", "nemo-helmet-header-2x.png"],
+]);
+
+class DashboardClientError extends Error {
+  constructor(readonly status: number, message: string) { super(message); }
+}
+
+/** Serves the dashboard and its authenticated local HTTP API on loopback. */
+export class NemoDashboard {
+  private readonly server: Server;
+  private readonly sessionToken = randomBytes(32).toString("base64url");
+  private readonly pageNonce = randomBytes(18).toString("base64url");
+  private readonly sockets = new Set<import("node:net").Socket>();
+  private readonly stateSubscribers = new Set<(state: DashboardState, changedAgentId?: string) => void>();
+  private unsubscribeStoreState: (() => void) | null = null;
+  private unsubscribeModelCatalogs: (() => void) | null = null;
+  private modelInfo: Awaited<ReturnType<NemoRunner["providerModelDisplayInfo"]>> | null = null;
+  private modelInfoGeneration = -1;
+  private modelInfoPromise: Promise<void> | null = null;
+  private catalogGeneration = 0;
+  private subscriptionGeneration = 0;
+  private storeGeneration = 0;
+  private projectedState: DashboardState | null = null;
+  private projectedCatalogGeneration = -1;
+  private projectedStoreGeneration = -1;
+  private portValue: number | null = null;
+  private setupFinishedThisRun = false;
+  private startingControl = false;
+
+  constructor(private readonly runner: NemoRunner, private readonly portOverride?: number,
+    private readonly startup?: { workspace: string; permissionProfile: "command" | "read-only"; prompt: string }) {
+    this.server = createServer((request, response) => { void this.handle(request, response); });
+    this.server.on("connection", socket => {
+      this.sockets.add(socket);
+      socket.once("close", () => this.sockets.delete(socket));
+    });
+  }
+
+  /** Returns the loopback dashboard URL after the server has started. */
+  get url(): string {
+    if (this.portValue === null) throw new Error("Nemo dashboard has not started.");
+    return `http://127.0.0.1:${this.portValue}/`;
+  }
+
+  /** Binds the dashboard to loopback, using NEMO_PORT when configured. */
+  async start(): Promise<void> {
+    if (this.server.listening) return;
+    const requestedPort = this.portOverride ?? dashboardPortFromEnvironment();
+    await new Promise<void>((resolve, reject) => {
+      const onError = (error: NodeJS.ErrnoException): void => {
+        this.server.off("error", onError);
+        reject(error.code === "EADDRINUSE" && requestedPort !== 0
+          ? new Error(`Nemo dashboard port ${requestedPort} is already in use.`)
+          : error);
+      };
+      this.server.once("error", onError);
+      this.server.listen(requestedPort, "127.0.0.1", () => { this.server.off("error", onError); resolve(); });
+    });
+    const address = this.server.address();
+    if (!address || typeof address === "string") throw new Error("Nemo dashboard did not receive a TCP port.");
+    this.portValue = address.port;
+  }
+
+  /** Closes connected clients and releases state subscriptions and the listener. */
+  async close(): Promise<void> {
+    if (!this.server.listening) return;
+    for (const socket of this.sockets) socket.destroy();
+    await new Promise<void>((resolve, reject) => this.server.close(error => error ? reject(error) : resolve()));
+    this.clearStateSubscriptions();
+    this.portValue = null;
+  }
+
+  private subscribeState(listener: (state: DashboardState, changedAgentId?: string) => void): () => void {
+    if (this.stateSubscribers.size === 0) {
+      this.unsubscribeStoreState = this.runner.store.subscribe(changedAgentId => this.storeStateChanged(changedAgentId));
+      this.unsubscribeModelCatalogs = this.runner.subscribeModelCatalogChanges(() => this.modelCatalogChanged());
+    }
+    this.stateSubscribers.add(listener);
+    return () => {
+      this.stateSubscribers.delete(listener);
+      if (this.stateSubscribers.size === 0) this.clearStateSubscriptions();
+    };
+  }
+
+  private clearStateSubscriptions(): void {
+    this.unsubscribeStoreState?.();
+    this.unsubscribeModelCatalogs?.();
+    this.unsubscribeStoreState = null;
+    this.unsubscribeModelCatalogs = null;
+    this.subscriptionGeneration++;
+    this.invalidateModelInfo();
+    this.invalidateProjectedState();
+  }
+
+  private invalidateModelInfo(): void {
+    this.catalogGeneration++;
+    this.modelInfo = null;
+    this.modelInfoGeneration = -1;
+    this.modelInfoPromise = null;
+  }
+
+  private invalidateProjectedState(): void {
+    this.projectedState = null;
+    this.projectedCatalogGeneration = -1;
+    this.projectedStoreGeneration = -1;
+  }
+
+  private storeStateChanged(changedAgentId?: string): void {
+    this.storeGeneration++;
+    this.invalidateProjectedState();
+    if (this.modelInfo) this.publishSharedState(changedAgentId);
+  }
+
+  private modelCatalogChanged(): void {
+    this.invalidateModelInfo();
+    this.invalidateProjectedState();
+    void this.refreshSharedModelInfo();
+  }
+
+  private async ensureModelInfo(): Promise<Awaited<ReturnType<NemoRunner["providerModelDisplayInfo"]>> | null> {
+    const subscriptionGeneration = this.subscriptionGeneration;
+    while (!this.modelInfo || this.modelInfoGeneration !== this.catalogGeneration) {
+      if (subscriptionGeneration !== this.subscriptionGeneration || !this.stateSubscribers.size) return null;
+      const generation = this.catalogGeneration;
+      let pending = this.modelInfoPromise;
+      if (!pending) {
+        pending = this.runner.providerModelDisplayInfo().then(info => {
+          if (generation === this.catalogGeneration && subscriptionGeneration === this.subscriptionGeneration && this.stateSubscribers.size) {
+            this.modelInfo = info;
+            this.modelInfoGeneration = generation;
+          }
+        });
+        this.modelInfoPromise = pending;
+      }
+      try { await pending; }
+      finally { if (this.modelInfoPromise === pending) this.modelInfoPromise = null; }
+      if (subscriptionGeneration !== this.subscriptionGeneration || !this.stateSubscribers.size) return null;
+    }
+    return this.modelInfo;
+  }
+
+  private async refreshSharedModelInfo(): Promise<void> {
+    const modelInfo = await this.ensureModelInfo();
+    if (modelInfo && this.stateSubscribers.size) this.publishSharedState();
+  }
+
+  private readSharedState(): DashboardState {
+    const modelInfo = this.modelInfo;
+    if (!modelInfo) throw new Error("Dashboard state model metadata is not ready.");
+    if (this.projectedState && this.projectedCatalogGeneration === this.modelInfoGeneration
+      && this.projectedStoreGeneration === this.storeGeneration) return this.projectedState;
+    const state = readDashboardState(this.runner.store, modelInfo.defaults, modelInfo.names, this.runner.dashboardLastErrors,
+      this.runner.dashboardUsage, this.runner.dashboardPlans);
+    this.projectedState = state;
+    this.projectedCatalogGeneration = this.modelInfoGeneration;
+    this.projectedStoreGeneration = this.storeGeneration;
+    return state;
+  }
+
+  private publishSharedState(changedAgentId?: string): void {
+    if (!this.stateSubscribers.size || !this.modelInfo) return;
+    const state = this.readSharedState();
+    for (const listener of this.stateSubscribers) {
+      try { listener(state, changedAgentId); } catch {}
+    }
+  }
+
+  private async handle(request: IncomingMessage, response: ServerResponse): Promise<void> {
+    this.headers(response);
+    try {
+      if (!this.isLocalHost(request.headers.host)) { this.fail(response, 403, "Local dashboard host required."); return; }
+      const url = new URL(request.url ?? "/", this.url);
+      if (request.method === "GET" && url.pathname === "/") {
+        response.setHeader("Content-Type", "text/html; charset=utf-8");
+        response.setHeader("X-Frame-Options", "DENY");
+        response.setHeader("Content-Security-Policy", `default-src 'self'; script-src 'self' 'nonce-${this.pageNonce}'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; media-src 'self'; connect-src 'self'; frame-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'`);
+        response.end(dashboardPage(this.sessionToken, this.pageNonce)); return;
+      }
+      const icon = request.method === "GET" ? dashboardIcons.get(url.pathname) : undefined;
+      if (icon) {
+        const file = path.resolve(here, "../src/assets", icon);
+        const info = await stat(file).catch(() => null);
+        if (!info?.isFile()) { this.fail(response, 404, "Dashboard icon was not found."); return; }
+        response.setHeader("Content-Type", "image/png");
+        response.setHeader("Cache-Control", "public, max-age=3600");
+        createReadStream(file).on("error", error => response.destroy(error)).pipe(response); return;
+      }
+      if (request.method === "GET" && url.pathname === "/dashboard.js") {
+        response.setHeader("Content-Type", "text/javascript; charset=utf-8");
+        response.end(await readFile(path.join(here, "dashboard-client.js"))); return;
+      }
+      if (request.method === "GET" && url.pathname === "/dashboard-settings.js") {
+        response.setHeader("Content-Type", "text/javascript; charset=utf-8");
+        response.end(await readFile(path.join(here, "dashboard-settings.js"))); return;
+      }
+      if (request.method === "GET" && url.pathname === "/composer-drafts.js") {
+        response.setHeader("Content-Type", "text/javascript; charset=utf-8");
+        response.end(await readFile(path.join(here, "composer-drafts.js"))); return;
+      }
+      if (request.method === "GET" && url.pathname === "/conversation-timeline.js") {
+        response.setHeader("Content-Type", "text/javascript; charset=utf-8");
+        response.end(await readFile(path.join(here, "conversation-timeline.js"))); return;
+      }
+      if (request.method === "GET" && url.pathname === "/markdown.js") {
+        response.setHeader("Content-Type", "text/javascript; charset=utf-8");
+        response.end(await readFile(path.join(here, "markdown.js"))); return;
+      }
+      if (request.method === "GET" && url.pathname === "/harness.js") {
+        response.setHeader("Content-Type", "text/javascript; charset=utf-8");
+        response.end(await readFile(path.join(here, "harness.js"))); return;
+      }
+      if (request.method === "GET" && url.pathname === "/model-display.js") {
+        response.setHeader("Content-Type", "text/javascript; charset=utf-8");
+        response.end(await readFile(path.join(here, "model-display.js"))); return;
+      }
+      if (request.method === "GET" && url.pathname === "/model-viewer.js") {
+        response.setHeader("Content-Type", "text/javascript; charset=utf-8");
+        response.end(await readFile(path.join(here, "model-viewer.js"))); return;
+      }
+      if (request.method === "GET" && url.pathname === "/setup-wizard.js") {
+        response.setHeader("Content-Type", "text/javascript; charset=utf-8");
+        response.end(await readFile(path.join(here, "setup-wizard.js"))); return;
+      }
+      if (request.method === "GET" && url.pathname === "/dashboard-model-options.js") {
+        response.setHeader("Content-Type", "text/javascript; charset=utf-8");
+        response.end(await readFile(path.join(here, "dashboard-model-options.js"))); return;
+      }
+      if (request.method === "GET" && url.pathname.startsWith("/vendor/three/")) { await this.serveThreeModule(url.pathname, response); return; }
+      // GET /api/state returns the current agent, role, usage, plan, and diagnostic projection.
+      if (request.method === "GET" && url.pathname === "/api/state") {
+        const modelInfo = await this.runner.providerModelDisplayInfo();
+        this.json(response, 200, readDashboardState(this.runner.store, modelInfo.defaults, modelInfo.names, this.runner.dashboardLastErrors,
+          this.runner.dashboardUsage, this.runner.dashboardPlans)); return;
+      }
+      // GET /api/setup returns provider readiness, saved project root, and wizard visibility state.
+      if (request.method === "GET" && url.pathname === "/api/setup") {
+        const setup = await this.runner.setupStatus();
+        const needsControl = Boolean(this.startup && !this.runner.store.getMaster());
+        const projectRoot = this.runner.store.getProjectRoot() ?? this.runner.store.getMaster()?.workspace ?? "";
+        this.json(response, 200, { ...setup, projectRoot, needsControl, shouldOpen: needsControl || (!this.setupFinishedThisRun && setup.modelsUnset) }); return;
+      }
+      // GET /api/setup/codex-login reports Codex login status without exposing credentials.
+      if (request.method === "GET" && url.pathname === "/api/setup/codex-login") {
+        this.json(response, 200, this.runner.codexLoginState()); return;
+      }
+      // GET /api/models/{claude|codex} returns the cached catalog, populated on first read and refreshed explicitly after Codex login.
+      const models = /^\/api\/models\/(claude|codex)$/.exec(url.pathname);
+      if (request.method === "GET" && models) {
+        this.json(response, 200, await this.runner.listProviderModels(models[1] as "claude" | "codex")); return;
+      }
+      // GET /api/agents/:id/talk returns one native-history page. Cursor continuation may return an empty page.
+      const conversation = /^\/api\/agents\/([^/]+)\/talk$/.exec(url.pathname);
+      if (request.method === "GET" && conversation) {
+        const agentId = decodeURIComponent(conversation[1]!);
+        if (!this.runner.store.getAgent(agentId)) { this.fail(response, 404, "Nemo agent was not found."); return; }
+        const cursor = url.searchParams.get("cursor");
+        let page;
+        try { page = await this.runner.conversationHistoryPage(agentId, cursor); }
+        catch (error) {
+          if (error instanceof Error && /cursor is invalid|cursor no longer matches/i.test(error.message)) { throw new DashboardClientError(400, error.message); }
+          if (error instanceof Error && /Native transcript history is unavailable for this existing chat/.test(error.message)) {
+            throw new DashboardClientError(409, error.message);
+          }
+          throw error;
+        }
+        this.json(response, 200, { agentId, ...page }); return;
+      }
+      // GET /events streams an initial state snapshot followed by scoped dashboard patches.
+      if (request.method === "GET" && url.pathname === "/events") { await this.streamState(request, response); return; }
+      // GET /api/artifacts/:id serves only files recorded in Nemo's artefact library.
+      if (request.method === "GET" && url.pathname.startsWith("/api/artifacts/")) {
+        await this.serveArtifact(url.pathname, response); return;
+      }
+      // Every POST requires the same-origin dashboard session token before parsing its body.
+      if (request.method === "POST") {
+        if (!this.authorizedMutation(request)) { this.fail(response, 403, "Dashboard session check failed."); return; }
+        const body = await readJsonBody(request);
+        // POST /api/setup/codex-login starts the provider's interactive login flow.
+        if (url.pathname === "/api/setup/codex-login") {
+          this.json(response, 200, await this.runner.startCodexLogin()); return;
+        }
+        // POST /api/setup/project-root saves an existing canonical directory as the new-agent default.
+        if (url.pathname === "/api/setup/project-root") {
+          if (typeof body.projectRoot !== "string" || !body.projectRoot.trim()) { this.fail(response, 400, "Project root is required."); return; }
+          const resolved = await realpath(path.resolve(body.projectRoot.trim())).catch(() => null);
+          const info = resolved ? await stat(resolved).catch(() => null) : null;
+          if (!resolved || !info?.isDirectory()) { this.fail(response, 400, "Project root must be an existing directory."); return; }
+          this.runner.store.setProjectRoot(resolved);
+          this.json(response, 200, { projectRoot: resolved }); return;
+        }
+        // POST /api/setup/finish validates current signed-in model choices before starting a missing master.
+        if (url.pathname === "/api/setup/finish") {
+          const needsControl = Boolean(this.startup && !this.runner.store.getMaster());
+          if (needsControl && this.startingControl) { this.fail(response, 409, "Nemo Control is already starting."); return; }
+          if (needsControl) this.startingControl = true;
+          try {
+            const setup = await this.runner.setupStatus();
+            const projectRoot = this.runner.store.getProjectRoot() ?? this.runner.store.getMaster()?.workspace;
+            if (!projectRoot || !setupRolesReady(setup.roles, setup.providers)
+              || !setupConfirmationsMatch(setup.roles, setup.providers, body.confirmedChoices)) {
+              this.fail(response, 400, "Confirm the current model for every signed-in provider and the default harness for every role before finishing setup."); return;
+            }
+            if (needsControl) {
+              const role = setup.roles.find(item => item.key === "nemo-control")!;
+              const provider = defaultProviderForRole(role);
+              const status = provider && setup.providers[provider];
+              if (!provider || !status || !status.installed || status.signedIn !== true || !modelForRole(provider, role)) {
+                this.fail(response, 400, "Choose a default model from a signed-in provider for Nemo Control."); return;
+              }
+              await this.runner.startMaster(provider, projectRoot, this.startup!.prompt, this.startup!.permissionProfile);
+            }
+            this.setupFinishedThisRun = true;
+            this.json(response, 200, { finished: true }); return;
+          } finally {
+            if (needsControl) this.startingControl = false;
+          }
+        }
+        // POST /api/teams creates an unassigned team and returns 409 if the name is taken.
+        if (url.pathname === "/api/teams") {
+          if (typeof body.name !== "string" || !body.name.trim()) { this.fail(response, 400, "Team name is required."); return; }
+          this.json(response, 201, this.runner.createDashboardTeam(body.name)); return;
+        }
+        // POST /api/roles creates one custom worker role from its model and instruction settings.
+        if (url.pathname === "/api/roles") {
+          const role = roleInput(body);
+          if (!role.key || !role.name) { this.fail(response, 400, "Custom role name is required."); return; }
+          const saved = this.runner.store.saveCustomRole(role);
+          this.json(response, 201, saved); return;
+        }
+        // POST /api/roles/:key updates a custom role or an editable built-in role.
+        const roleMatch = /^\/api\/roles\/([a-z0-9-]+)$/.exec(url.pathname);
+        if (roleMatch) {
+          const current = this.runner.store.getRoleDefinition(roleMatch[1]!);
+          if (!current) { this.fail(response, 404, "Role was not found."); return; }
+          const values = roleInput(body);
+          const saved = current.kind === "custom-worker"
+            ? this.runner.store.saveCustomRole({ ...values, key: current.key, name: values.name || current.name })
+            : this.runner.store.updateBuiltinRole({ key: current.key, claudeModel: values.claudeModel, codexModel: values.codexModel, instructions: values.instructions, ...(values.defaultProvider ? { defaultProvider: values.defaultProvider } : {}) });
+          this.json(response, 200, saved); return;
+        }
+        // POST /api/agents creates a lead or worker and submits its required initial task.
+        if (url.pathname === "/api/agents") {
+          const { name, provider, role, model, teamRole, teamId, workspace, prompt } = body;
+          const defaultWorkspace = this.runner.store.getProjectRoot() ?? this.runner.store.getMaster()?.workspace;
+          const selectedWorkspace = workspace === undefined ? defaultWorkspace : workspace;
+          if (typeof name !== "string" || !name.trim() || (provider !== undefined && provider !== "claude" && provider !== "codex")
+            || (role !== undefined && typeof role !== "string") || (model !== undefined && typeof model !== "string")
+            || (teamRole !== undefined && teamRole !== "lead" && teamRole !== "worker")
+            || typeof teamId !== "string" || !teamId || typeof selectedWorkspace !== "string" || !selectedWorkspace.trim()
+            || typeof prompt !== "string" || !prompt.trim() || prompt.length > MAX_MESSAGE_LENGTH || name.length > 200) {
+            this.fail(response, 400, "Agent name, team, workspace and initial task are required. Provider override, role and model must be valid if supplied."); return;
+          }
+          if (role === undefined && model === undefined) { this.fail(response, 400, "Set a role or model to spawn an agent."); return; }
+          let selection: ReturnType<typeof resolveSpawnRole>;
+          try { selection = resolveSpawnRole(provider, { role, model, teamRole }, this.runner.store.listRoleDefinitions()); }
+          catch (error) { this.fail(response, 400, error instanceof Error ? error.message : "Choose a valid agent role and model."); return; }
+          if (!this.runner.store.getTeam(teamId)) { this.fail(response, 404, "Team was not found."); return; }
+          const agent = await this.runner.spawnDashboardAgent({ name, teamId, workspace: selectedWorkspace, prompt, ...(provider ? { provider } : {}),
+            ...(typeof role === "string" ? { role } : {}), ...(typeof model === "string" ? { model } : {}),
+            ...(teamRole === "lead" || teamRole === "worker" ? { teamRole } : {}) }, selection);
+          this.json(response, 201, agent); return;
+        }
+        // A harness and model change use the same verified stop/start and rollback as MCP.
+        const runtimeSwitch = /^\/api\/agents\/([^/]+)\/runtime$/.exec(url.pathname);
+        if (runtimeSwitch) {
+          if ((body.provider !== "claude" && body.provider !== "codex") ||
+            (body.model !== null && (typeof body.model !== "string" || !body.model.trim() || body.model.length > 200))) {
+            this.fail(response, 400, "Choose a harness and model."); return;
+          }
+          this.json(response, 200, await this.runner.changeAgentRuntime(decodeURIComponent(runtimeSwitch[1]!),
+            body.provider, false, typeof body.model === "string" ? body.model.trim() : null));
+          return;
+        }
+        // POST /api/agents/:id/preferences saves role/model choices and applies the next eligible model.
+        const preferences = /^\/api\/agents\/([^/]+)\/preferences$/.exec(url.pathname);
+        if (preferences) {
+          if ((body.assignedRole !== undefined && typeof body.assignedRole !== "string")
+            || (body.model !== undefined && body.model !== null && (typeof body.model !== "string" || !body.model.trim() || body.model.length > 200))
+            || (body.assignedRole === undefined && body.model === undefined)) {
+            this.fail(response, 400, "Choose a role or model preference."); return;
+          }
+          const agentId = decodeURIComponent(preferences[1]!);
+          const current = this.runner.store.getAgent(agentId);
+          if (!current) { this.fail(response, 404, "Nemo agent was not found."); return; }
+          if (typeof body.assignedRole === "string" && !canAssignRoleToAgent(current.role, this.runner.store.getRoleDefinition(body.assignedRole))) {
+            this.fail(response, 400, "The selected role is not available for this agent position."); return;
+          }
+          const agent = await this.runner.updateAgentPreferences(agentId, {
+            ...(typeof body.assignedRole === "string" ? { assignedRole: body.assignedRole } : {}),
+            ...(body.model === null || typeof body.model === "string" ? { model: body.model } : {}),
+          });
+          this.json(response, 200, agent); return;
+        }
+        // POST /api/agents/:id/talk submits native input and returns the accepted entry with HTTP 202.
+        const talk = /^\/api\/agents\/([^/]+)\/talk$/.exec(url.pathname);
+        if (talk) {
+          if (typeof body.text !== "string" || !body.text.trim() || body.text.length > MAX_MESSAGE_LENGTH) { this.fail(response, 400, "Message text is required and must be within the supported size limit."); return; }
+          const agentId = decodeURIComponent(talk[1]!);
+          if (!this.runner.store.getAgent(agentId)) { this.fail(response, 404, "Nemo agent was not found."); return; }
+          const entry = await this.runner.talkToAgent(agentId, body.text);
+          this.json(response, 202, { entry }); return;
+        }
+        // POST /api/agents/:id/stop stops and decommissions the agent while retaining its conversation.
+        const stop = /^\/api\/agents\/([^/]+)\/stop$/.exec(url.pathname);
+        if (stop) {
+          const agentId = decodeURIComponent(stop[1]!);
+          if (!this.runner.store.getAgent(agentId)) { this.fail(response, 404, "Nemo agent was not found."); return; }
+          await this.runner.stopAgent(agentId); this.json(response, 200, { stopped: true }); return;
+        }
+      }
+      // DELETE /api/roles/:key removes a custom worker role. Built-in roles cannot be deleted.
+      if (request.method === "DELETE" && url.pathname.startsWith("/api/roles/")) {
+        if (!this.authorizedMutation(request)) { this.fail(response, 403, "Dashboard session check failed."); return; }
+        const match = /^\/api\/roles\/([a-z0-9-]+)$/.exec(url.pathname);
+        if (!match) { this.fail(response, 404, "Dashboard resource was not found."); return; }
+        this.runner.store.deleteCustomRole(match[1]!); this.json(response, 200, { removed: true }); return;
+      }
+      this.fail(response, 404, "Dashboard resource was not found.");
+    } catch (error) {
+      if (response.headersSent) { response.destroy(error instanceof Error ? error : undefined); return; }
+      if (error instanceof AgentStoppedError) {
+        this.fail(response, 409, "This agent is stopped and cannot receive messages.");
+        return;
+      }
+      if (error instanceof DuplicateAgentNameError || error instanceof DuplicateTeamNameError) {
+        this.fail(response, 409, error.message);
+        return;
+      }
+      if (error instanceof DashboardClientError) {
+        this.fail(response, error.status, error.message);
+      } else {
+        this.fail(response, 500, safeDashboardFailure(error));
+      }
+    }
+  }
+
+  private async serveArtifact(urlPath: string, response: ServerResponse): Promise<void> {
+    const resourceMatch = /^\/api\/artifacts\/([0-9a-f-]{36})\/files\/(.+)$/i.exec(urlPath);
+    if (resourceMatch) {
+      const artifact = this.runner.store.getArtifact(resourceMatch[1]!);
+      if (!artifact) { this.fail(response, 404, "Artefact was not found."); return; }
+      const root = path.join(path.dirname(artifact.storagePath), "files");
+      const candidate = path.resolve(root, resourceMatch[2]!);
+      if (!isWithinPath(candidate, root)) { this.fail(response, 403, "Artefact resource path is outside its stored package."); return; }
+      const resolvedRoot = await realpath(root).catch(() => null);
+      const actual = await realpath(candidate).catch(() => null);
+      if (!actual || !resolvedRoot) { this.fail(response, 404, "Artefact resource was not found."); return; }
+      if (!isWithinPath(actual, resolvedRoot)) { this.fail(response, 403, "Artefact resource path is outside its stored package."); return; }
+      const info = await stat(actual).catch(() => null);
+      if (!info?.isFile()) { this.fail(response, 404, "Artefact resource is not a file."); return; }
+      response.setHeader("Content-Type", classifyArtifact(actual).mediaType);
+      response.setHeader("Content-Length", info.size);
+      response.setHeader("Content-Disposition", `inline; filename="${safeHeaderName(path.basename(actual))}"`);
+      createReadStream(actual).on("error", error => response.destroy(error)).pipe(response); return;
+    }
+    const match = /^\/api\/artifacts\/([0-9a-f-]{36})\/(content|download)$/i.exec(urlPath);
+    if (!match) { this.fail(response, 404, "Artefact was not found."); return; }
+    const artifact = this.runner.store.getArtifact(match[1]!);
+    if (!artifact) { this.fail(response, 404, "Artefact was not found."); return; }
+    const info = await stat(artifact.storagePath).catch(() => null);
+    if (!info?.isFile()) { this.fail(response, 404, "Artefact file is missing."); return; }
+    const download = match[2] === "download" || artifact.preview === "download";
+    const disposition = download ? "attachment" : "inline";
+    response.setHeader("Content-Type", artifact.mediaType);
+    response.setHeader("Content-Length", info.size);
+    response.setHeader("Content-Disposition", `${disposition}; filename="${safeHeaderName(artifact.name)}"; filename*=UTF-8''${encodeURIComponent(artifact.name)}`);
+    if (artifact.preview === "html") {
+      response.setHeader("Content-Security-Policy", "sandbox; default-src 'none'; style-src 'unsafe-inline'; img-src data: blob:; media-src data: blob:; object-src 'none'; base-uri 'none'; frame-ancestors 'self'");
+    }
+    createReadStream(artifact.storagePath).on("error", error => response.destroy(error)).pipe(response);
+  }
+
+  private async serveThreeModule(urlPath: string, response: ServerResponse): Promise<void> {
+    const vendorRoot = path.resolve(here, "../node_modules/three");
+    const relative = urlPath.slice("/vendor/three/".length);
+    if (!relative.endsWith(".js") || relative.includes("\\")) { this.fail(response, 404, "Viewer module was not found."); return; }
+    const file = path.resolve(vendorRoot, relative);
+    if (!isWithinPath(file, vendorRoot)) { this.fail(response, 404, "Viewer module was not found."); return; }
+    const info = await stat(file).catch(() => null);
+    if (!info?.isFile()) { this.fail(response, 404, "Viewer module was not found."); return; }
+    response.setHeader("Content-Type", "text/javascript; charset=utf-8");
+    response.setHeader("Cache-Control", "public, max-age=3600");
+    createReadStream(file).on("error", error => response.destroy(error)).pipe(response);
+  }
+
+  private async streamState(request: IncomingMessage, response: ServerResponse): Promise<void> {
+    response.writeHead(200, { "Content-Type": "text/event-stream; charset=utf-8", "Cache-Control": "no-cache, no-transform", Connection: "keep-alive" });
+    let previous: DashboardState | null = null;
+    let closed = response.destroyed;
+    let cleaned = false;
+    let unsubscribe = (): void => {};
+    const cleanup = (): void => {
+      if (cleaned) return;
+      cleaned = true;
+      closed = true;
+      unsubscribe();
+    };
+    const publishState = (current: DashboardState, changedAgentId?: string): void => {
+      // Ignore changes until the initial snapshot establishes the diff baseline.
+      if (closed || !previous) return;
+      const patch = diffDashboardState(previous, current);
+      previous = current;
+      if (Object.keys(patch).length || changedAgentId) response.write(`data: ${JSON.stringify({ type: "patch", state: patch, ...(changedAgentId ? { changedAgentId } : {}) })}\n\n`);
+    };
+    response.once("close", cleanup);
+    if (closed) { cleanup(); return; }
+    // Subscribe before provider metadata loads so a catalog change cannot be missed at stream startup.
+    unsubscribe = this.subscribeState(publishState);
+    try {
+      const modelInfo = await this.ensureModelInfo();
+      if (closed || !modelInfo) { cleanup(); return; }
+      previous = this.readSharedState();
+      response.write(`data: ${JSON.stringify({ type: "snapshot", state: previous })}\n\n`);
+    } catch (error) {
+      cleanup();
+      throw error;
+    }
+  }
+
+  /** Accepts writes only from this loopback origin with the page's per-run session token. */
+  private authorizedMutation(request: IncomingMessage): boolean {
+    const host = request.headers.host;
+    const origin = request.headers.origin;
+    const token = request.headers["x-nemo-session"];
+    return this.isLocalHost(host) && origin === `http://${host}` && typeof token === "string" && token === this.sessionToken;
+  }
+
+  private isLocalHost(host: string | undefined): boolean {
+    return host === `127.0.0.1:${this.portValue}` || host === `localhost:${this.portValue}`;
+  }
+
+  private headers(response: ServerResponse): void {
+    response.setHeader("X-Content-Type-Options", "nosniff");
+    response.setHeader("Referrer-Policy", "no-referrer");
+    response.setHeader("Cache-Control", "no-store");
+  }
+
+  private json(response: ServerResponse, status: number, value: unknown): void {
+    response.writeHead(status, { "Content-Type": "application/json; charset=utf-8" }); response.end(JSON.stringify(value));
+  }
+
+  private fail(response: ServerResponse, status: number, message: string): void {
+    this.json(response, status, { error: message });
+  }
+}
+
+/** Uses an OS-selected port when unset. A configured port must be an integer from 1 through 65535. */
+function dashboardPortFromEnvironment(): number {
+  const value = process.env.NEMO_PORT;
+  if (value === undefined) return 0;
+  if (!/^[0-9]+$/.test(value)) throw new Error("NEMO_PORT must be an integer between 1 and 65535.");
+  const port = Number(value);
+  if (!Number.isSafeInteger(port) || port < 1 || port > 65535) throw new Error("NEMO_PORT must be an integer between 1 and 65535.");
+  return port;
+}
+
+async function readJsonBody(request: IncomingMessage): Promise<Record<string, unknown>> {
+  const chunks: Buffer[] = []; let size = 0;
+  for await (const chunk of request) {
+    const bytes = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+    size += bytes.length;
+    if (size > MAX_REQUEST_BYTES) throw new DashboardClientError(413, "Dashboard request is too large.");
+    chunks.push(bytes);
+  }
+  let parsed: unknown;
+  try { parsed = JSON.parse(Buffer.concat(chunks).toString("utf8")); }
+  catch { throw new DashboardClientError(400, "Dashboard request must contain valid JSON."); }
+  if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) throw new DashboardClientError(400, "Dashboard request must be a JSON object.");
+  return parsed as Record<string, unknown>;
+}
+
+function roleInput(body: Record<string, unknown>): { key: string; name: string; claudeModel: string; codexModel: string; instructions: string; defaultProvider?: "claude" | "codex" } {
+  const key = typeof body.key === "string" ? body.key.trim() : "";
+  const name = typeof body.name === "string" ? body.name.trim() : "";
+  const claudeModel = typeof body.claudeModel === "string" ? body.claudeModel.trim() : "";
+  const codexModel = typeof body.codexModel === "string" ? body.codexModel.trim() : "";
+  const instructions = typeof body.instructions === "string" ? body.instructions : "";
+  if ((key && !/^[a-z0-9][a-z0-9-]{1,63}$/.test(key)) || name.length > 80 || claudeModel.length > 200 || codexModel.length > 200 || instructions.length > 20_000) {
+    throw new DashboardClientError(400, "Role key, name, model or instructions exceed the supported format.");
+  }
+  if ([body.key, body.name, body.claudeModel, body.codexModel, body.instructions].some(value => value !== undefined && typeof value !== "string")) {
+    throw new DashboardClientError(400, "Role fields must be strings.");
+  }
+  const defaultProvider = body.defaultProvider;
+  if (defaultProvider !== undefined && defaultProvider !== "claude" && defaultProvider !== "codex") {
+    throw new DashboardClientError(400, "Default provider must be Claude or Codex.");
+  }
+  if ((defaultProvider === "claude" && !claudeModel) || (defaultProvider === "codex" && !codexModel)) {
+    throw new DashboardClientError(400, "Choose a model for the default provider.");
+  }
+  return { key, name, claudeModel, codexModel, instructions, ...(defaultProvider ? { defaultProvider } : {}) };
+}
+
+function safeDashboardFailure(error: unknown): string {
+  const raw = error instanceof Error ? error.message : "Unknown dashboard failure.";
+  const safe = redactSecretShaped(raw)
+    .replace(/(?:[A-Za-z]:\\(?:[^\\\s]+\\)*[^\\\s]*|\/(?:[^\s/:]+\/)*[^\s/:]+)/g, "[path]")
+    .replace(/[\r\n\t]+/g, " ")
+    .slice(0, 400)
+    .trim();
+  return `${safe || "Dashboard operation failed."} Retry the request; if it persists, inspect Nemo's local log.`;
+}
+
+function safeHeaderName(value: string): string {
+  return value.replace(/[\r\n"\\]/g, "_").replace(/[^\x20-\x7e]/g, "_").slice(0, 180) || "artifact";
+}

@@ -1,0 +1,280 @@
+import type { NemoMessageMarker } from "./message-marker.js";
+
+export type Provider = "claude" | "codex";
+export type PermissionProfile = "command" | "read-only";
+/** `finished` means the seat cannot accept new work and must be resurrected before reuse. */
+export type AgentStatus = "idle" | "working" | "finished";
+export type AgentRole = "master" | "lead" | "worker";
+export type RoleKind = "nemo-control" | "team-lead" | "default-worker" | "custom-worker";
+/** Saved model, default-provider, and instruction settings for a structural or custom worker role. */
+export interface RoleDefinition {
+  key: string;
+  name: string;
+  kind: RoleKind;
+  defaultProvider?: Provider;
+  claudeModel: string;
+  codexModel: string;
+  instructions: string;
+}
+/** Provider catalog choice. `resolvedModel` identifies the concrete model behind an alias. */
+export interface ProviderModelOption {
+  value: string;
+  displayName: string;
+  resolvedModel?: string;
+  isDefault?: boolean;
+}
+/** Provider-reported model choices and default. Model ordering is preserved as returned. */
+export interface ProviderModelCatalog {
+  models: ProviderModelOption[];
+  defaultModel: string | null;
+}
+/** Team identity and current lead. Member IDs are added only by team-with-members projections. */
+export interface TeamRecord { id: string; name: string; leadId: string | null; }
+/** One direct Nemo delivery with stable database identity and sender/recipient IDs. */
+export interface MessageRecord {
+  id: number;
+  nativeId?: string;
+  senderId: string;
+  recipientId: string;
+  text: string;
+  createdAt: string;
+}
+/** Durable, body-free lookup state for resolving one delivery in its recipient's native history. */
+export interface NativeMessageLocator {
+  id: number;
+  messageId: string;
+  senderId: string;
+  recipientId: string;
+  sessionId: string;
+  createdAt: string;
+  scanCursor: string | null;
+  recordCursor: string | null;
+  located: boolean;
+}
+/** Provider and workspace binding required to reopen or page one native agent session. */
+export interface NativeSessionReference {
+  id: number;
+  agentId: string;
+  provider: Provider;
+  sessionId: string;
+  workspace: string;
+  createdAt: string;
+}
+/** Live or locally reconciled conversation item, including tool activity and submission status. */
+export interface ConversationEntry {
+  id: number;
+  nativeId?: string;
+  agentId: string;
+  role: "user" | "assistant";
+  text: string;
+  status: "queued" | "working" | "complete" | "failed";
+  createdAt: string;
+  kind: "message" | "tool_call";
+  toolCall: ToolCallRecord | null;
+  nativeClientMessageId?: string;
+}
+
+export type ConversationTimelineItem =
+  | { kind: "entry"; entry: ConversationEntry }
+  | { kind: "message"; message: MessageRecord };
+
+/** Ordering tuple used to continue a page without repeating its final item. */
+export interface ConversationTimelineCursor {
+  createdAt: string;
+  kind: ConversationTimelineItem["kind"];
+  id: number;
+}
+
+/** One bounded timeline page. An empty page may still carry a continuation cursor. */
+export interface ConversationTimelinePage {
+  items: ConversationTimelineItem[];
+  nextCursor: string | null;
+}
+
+/** Sanitized tool-call details. Running calls settle independently as done or failed. */
+export interface ToolCallRecord {
+  callId: string;
+  name: string;
+  arguments: unknown;
+  result: unknown;
+  status: "running" | "done" | "failed";
+  resultTruncated: boolean;
+}
+
+/** Provider callback form of a tool call. Nemo decides result truncation during sanitization. */
+export type ToolCallUpdate = Omit<ToolCallRecord, "resultTruncated"> & { resultTruncated?: boolean };
+
+/** Persistent Nemo seat identity and its current provider/session, role, workspace, and status. */
+export interface AgentRecord {
+  id: string;
+  name: string;
+  provider: Provider;
+  role: AgentRole;
+  assignedRole: string;
+  model: string | null;
+  modelOverride?: boolean;
+  reportedModel: string | null;
+  teamId: string | null;
+  /** Derived supervisor. Leads report to Nemo Control and workers report to their current team lead. */
+  parentId: string | null;
+  workspace: string;
+  status: AgentStatus;
+  providerConversationId: string | null;
+  permissionProfile: PermissionProfile;
+  finishedReason: string | null;
+}
+
+/** Per-turn token counts reported by a provider, not cumulative account totals. */
+export interface TokenUsage {
+  input: number;
+  output: number;
+  cacheRead: number;
+  cacheWrite: number;
+}
+
+/** One provider usage window with its latest utilization and reset metadata. */
+export interface PlanWindow {
+  label: string;
+  usedPercent: number;
+  resetsAt: string | null;
+  updatedAt: string;
+  cap: number | null;
+}
+
+/** Latest provider account-plan status available to Nemo. Nullable fields mean unknown. */
+export interface ProviderPlanStatus {
+  available: boolean;
+  reason: string | null;
+  status: "allowed" | "warning" | "rejected" | null;
+  utilizationPercent: number | null;
+  updatedAt: string | null;
+  windows: PlanWindow[];
+}
+
+export type ArtifactCategory = "image" | "audio" | "video" | "model" | "pdf" | "markdown" | "html" | "table" | "text" | "office" | "other";
+export type ArtifactPreview = "image" | "audio" | "video" | "model" | "pdf" | "html" | "table" | "text" | "download";
+
+/** Public artefact metadata that intentionally excludes the private storage path. */
+export interface ArtifactRecord {
+  id: string;
+  agentId: string;
+  teamId: string | null;
+  name: string;
+  extension: string;
+  mediaType: string;
+  category: ArtifactCategory;
+  preview: ArtifactPreview;
+  sizeBytes: number;
+  createdAt: string;
+}
+
+/** Completed provider turn with its native IDs, output, usage, plan, and guard evidence. */
+export interface TurnResult {
+  turnId: string;
+  conversationId: string;
+  text: string;
+  usage: TokenUsage | null;
+  plan: ProviderPlanStatus;
+  guardEvidence: GuardEvidence;
+  guardLaunchDiagnostics?: GuardLaunchTurnDiagnostics;
+  exitCode: number;
+  reportedModel?: string | null;
+  clientMessageIds?: string[];
+}
+
+/** Decoded visible message or tool item from one provider-native transcript. */
+export interface NativeHistoryItem {
+  id: string;
+  sessionId: string;
+  role: "user" | "assistant" | "system";
+  kind: "message" | "tool_call";
+  text: string;
+  createdAtMs: number | null;
+  toolCall: ToolCallRecord | null;
+  delivery?: NemoMessageMarker;
+  clientMessageId?: string;
+}
+
+/** One provider-native history page. `nextCursor` may remain non-null on an empty page. */
+export interface NativeHistoryPage {
+  items: NativeHistoryItem[];
+  nextCursor: string | null;
+}
+
+export interface GuardLaunchCaptureDiagnostic {
+  captureStatus: "captured" | "empty" | "missing";
+  exitCode: number | null;
+  stderr?: string;
+}
+
+/** Guard-hook evaluations and command captures correlated to a Codex turn. */
+export interface GuardLaunchTurnDiagnostics {
+  /** Hook event statuses and launcher captures are separate: Codex exposes no run-id-to-capture-path mapping. */
+  hookStatuses: Array<"completed" | "failed" | "unknown" | "not_observed">;
+  captureAvailability: "available" | "missing" | "unavailable";
+  captures: GuardLaunchCaptureDiagnostic[];
+}
+
+/** Aggregate pre-tool guard evaluations recorded for one agent turn. */
+export interface GuardEvidence {
+  evaluations: number;
+  denials: number;
+  failures: number;
+}
+
+/** Complete per-turn provider launch configuration, including Nemo-owned IPC and guard paths. */
+export interface TurnOptions {
+  agentId: string;
+  workspace: string;
+  prompt: string;
+  conversationId: string | null;
+  permissionProfile: PermissionProfile;
+  model?: string | null;
+  roleInstruction?: string;
+  mcpConfigPath: string;
+  hookConfigPath: string;
+  mcpServerPath: string;
+  guardHookPath: string;
+  ipcEndpoint: string;
+  agentToken: string;
+  privateConfigRoot: string;
+  guardEvidencePath: string;
+  codexGuardStatePath: string;
+}
+
+/** Native input acknowledgement plus a separate promise for the provider turn completion. */
+export interface NativeMessageSubmission {
+  clientMessageId: string;
+  nativeSessionId?: string;
+  completion: Promise<TurnResult>;
+}
+
+/** Provider-observed session state. Null means the adapter could not determine it. */
+export type ProviderSessionStatus = "idle" | "working" | null;
+
+/** Contract implemented by each provider runtime for turns, native sessions, history, and cleanup. */
+export interface RuntimeAdapter {
+  readonly provider: Provider;
+  /** Starts one turn and returns only after its provider completion is known. */
+  runTurn(options: TurnOptions, onText?: (text: string) => void, onToolCall?: (tool: ToolCallUpdate) => void, onModel?: (model: string) => void): Promise<TurnResult>;
+  /** Opens or resumes a saved session without submitting a new user message. */
+  openSession?(options: TurnOptions, onStatus?: (status: Exclude<ProviderSessionStatus, null>) => void, onModel?: (model: string) => void): Promise<ProviderSessionStatus>;
+  /** Submits through the harness native input path and separates acknowledgement from completion. */
+  submitMessage?(agentId: string, text: string, onToolCall?: (tool: ToolCallUpdate) => void, clientMessageId?: string): Promise<NativeMessageSubmission>;
+  /** Stops the owned native session and settles its pending submissions. */
+  stop(agentId: string): Promise<void>;
+  /** Reports whether this adapter currently owns a live session for the Nemo agent. */
+  hasLiveSession(agentId: string): boolean;
+  /** Lists models from the harness when it exposes a catalog. */
+  listModels?(): Promise<ProviderModelCatalog>;
+  /** Reports provider installation and sign-in state without returning credential material. */
+  accountStatus?(): Promise<{ installed: boolean; signedIn: boolean | null }>;
+  /** Reads a bounded page from one saved provider session. */
+  readHistoryPage?(sessionId: string, workspace: string, cursor?: string | null, pageSize?: number): Promise<NativeHistoryPage>;
+  /** Resolves the native transcript path for an owned session when the provider exposes it. */
+  transcriptPath?(agentId: string, sessionId: string, workspace: string): Promise<string>;
+  /** Closes all provider processes and resources owned by this adapter. */
+  close(): Promise<void>;
+}
+
+export const zeroUsage = (): TokenUsage => ({ input: 0, output: 0, cacheRead: 0, cacheWrite: 0 });

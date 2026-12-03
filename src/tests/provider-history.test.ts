@@ -1,0 +1,557 @@
+import assert from "node:assert/strict";
+import { mkdir, mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
+import { createHash } from "node:crypto";
+import os from "node:os";
+import path from "node:path";
+import test from "node:test";
+import { decodeClaudeRecord, decodeCodexRecord, mergeOrderedHistoryItems, readJsonlHistoryPage, type NativeHistoryItem } from "../provider/history.js";
+import { markNemoMessage, parseNemoInboundMessage } from "../message-marker.js";
+import { recoverTranscriptArchiveRotation, rotateTranscriptArchive, transcriptArchiveIndexPath } from "../provider/transcript-archive.js";
+
+const sessionId = "history-session-01";
+
+async function transcriptFixture(prefix: string, fileName: string): Promise<{ root: string; data: string; sourcePath: string; cleanup: () => Promise<void> }> {
+  const root = await mkdtemp(path.join(os.tmpdir(), prefix));
+  const data = path.join(root, "data");
+  await mkdir(data, { recursive: true });
+  return { root, data, sourcePath: path.join(root, fileName), cleanup: () => rm(root, { recursive: true, force: true }) };
+}
+
+test("archive rotation stops and resumes the same native session and indexes only removed records", async () => {
+  const fixture = await transcriptFixture("nemo-transcript-rotation-", "session.jsonl");
+  const { root, data, sourcePath } = fixture;
+  const original = [
+    { type: "user", uuid: "old", message: { content: [{ type: "text", text: "archived record" }] } },
+    { type: "system", subtype: "compact_boundary", compactMetadata: { preservedMessages: { allUuids: ["kept"] } } },
+    { type: "assistant", uuid: "kept", isCompactSummary: true, parentUuid: "kept", message: { content: [{ type: "text", text: "checkpoint" }] } },
+    { type: "assistant", uuid: "new", message: { content: [{ type: "text", text: "active record" }] } },
+  ].map(row => `${JSON.stringify(row)}\n`).join("");
+  let live = true;
+  let stops = 0;
+  let resumes = 0;
+  try {
+    await writeFile(sourcePath, original);
+    const result = await rotateTranscriptArchive({ dataDirectory: data, agentId: "worker-1", provider: "claude", sessionId: "session-1", sourcePath,
+      stopWriter: async () => { stops++; live = false; }, writerStopped: () => !live, resumeWriter: async () => { resumes++; live = true; } });
+    assert.equal(result.rotated, true);
+    assert.equal(stops, 1);
+    assert.equal(resumes, 1);
+    assert.equal(live, true);
+    const indexPath = await transcriptArchiveIndexPath(data, "worker-1", "claude", "session-1");
+    assert.ok(indexPath);
+    const index = JSON.parse(await readFile(indexPath, "utf8")) as { segments: string[] };
+    assert.deepEqual(index.segments, ["000001.jsonl"]);
+    const archived = await readFile(path.join(path.dirname(indexPath), index.segments[0]!), "utf8");
+    assert.equal(archived, `${JSON.stringify(JSON.parse(original.split("\n")[0]!))}\n${JSON.stringify(JSON.parse(original.split("\n")[1]!))}\n`);
+    const active = await readFile(sourcePath, "utf8");
+    assert.equal(active, original.split("\n").slice(2).join("\n"));
+    assert.equal(`${archived}${active}`, original, "the production split must preserve the complete source byte sequence");
+    assert.ok(result.archivedBytes > 0);
+    assert.ok(result.retainedBytes < Buffer.byteLength(original));
+  } finally { await fixture.cleanup(); }
+});
+
+test("Codex rotation archives only removed records around retained metadata and checkpoint context", async () => {
+  const fixture = await transcriptFixture("nemo-codex-rotation-", "rollout.jsonl");
+  const { root, data, sourcePath } = fixture;
+  const rows = [
+    { timestamp: "2026-01-01T00:00:00Z", type: "session_meta", payload: { id: "codex-session" } },
+    { timestamp: "2026-01-01T00:00:01Z", type: "turn_context", payload: { context: "required" } },
+    { timestamp: "2026-01-01T00:00:02Z", type: "response_item", payload: { type: "message", role: "user", content: [{ type: "text", text: "archived-1" }] } },
+    { timestamp: "2026-01-01T00:00:03Z", type: "world_state", payload: { state: "required" } },
+    { timestamp: "2026-01-01T00:00:04Z", type: "response_item", payload: { type: "message", role: "assistant", content: [{ type: "text", text: "archived-2" }] } },
+    { timestamp: "2026-01-01T00:00:05Z", type: "compacted", payload: {} },
+    { timestamp: "2026-01-01T00:00:06Z", type: "event_msg", payload: { event: "active" } },
+  ];
+  const original = `${rows.map(row => JSON.stringify(row)).join("\n")}\n`;
+  let live = true;
+  try {
+    await writeFile(sourcePath, original);
+    const result = await rotateTranscriptArchive({ dataDirectory: data, agentId: "codex-worker", provider: "codex", sessionId: "codex-session", sourcePath,
+      stopWriter: async () => { live = false; }, writerStopped: () => !live, resumeWriter: async () => { live = true; } });
+    assert.equal(result.rotated, true);
+    assert.equal(live, true);
+    const indexPath = await transcriptArchiveIndexPath(data, "codex-worker", "codex", "codex-session");
+    assert.ok(indexPath);
+    const index = JSON.parse(await readFile(indexPath, "utf8")) as { segments: string[] };
+    const archived = (await readFile(path.join(path.dirname(indexPath), index.segments[0]!), "utf8")).trim().split("\n");
+    const retained = (await readFile(sourcePath, "utf8")).trim().split("\n");
+    assert.deepEqual(archived.map(line => JSON.parse(line)), [rows[2], rows[4]]);
+    assert.deepEqual(retained.map(line => JSON.parse(line)), [rows[0], rows[1], rows[3], rows[5], rows[6]]);
+    assert.deepEqual([...archived, ...retained].sort(), `${original.trim()}`.split("\n").sort(), "streamed archive and active records must reconstruct every source record without loss or duplication");
+    assert.ok(result.archivedBytes + result.retainedBytes === Buffer.byteLength(original));
+  } finally { await fixture.cleanup(); }
+});
+
+test("Codex rotation refuses unknown records before stopping the native writer", async () => {
+  const fixture = await transcriptFixture("nemo-codex-unsafe-checkpoint-", "rollout.jsonl");
+  const { data, sourcePath } = fixture;
+  const original = `${[
+    { timestamp: "2026-01-01T00:00:00Z", type: "session_meta", payload: { id: "codex-unsafe" } },
+    { timestamp: "2026-01-01T00:00:01Z", type: "turn_context", payload: {} },
+    { timestamp: "2026-01-01T00:00:02Z", type: "future_record", payload: {} },
+    { timestamp: "2026-01-01T00:00:03Z", type: "compacted", payload: {} },
+  ].map(row => JSON.stringify(row)).join("\n")}\n`;
+  let stops = 0;
+  let resumes = 0;
+  try {
+    await writeFile(sourcePath, original);
+    const result = await rotateTranscriptArchive({ dataDirectory: data, agentId: "codex-unsafe-worker", provider: "codex", sessionId: "codex-unsafe", sourcePath,
+      stopWriter: async () => { stops++; }, writerStopped: () => false, resumeWriter: async () => { resumes++; } });
+    assert.equal(result.rotated, false);
+    assert.equal(await readFile(sourcePath, "utf8"), original);
+    assert.equal(stops, 0);
+    assert.equal(resumes, 0);
+    assert.equal(await transcriptArchiveIndexPath(data, "codex-unsafe-worker", "codex", "codex-unsafe"), null);
+  } finally { await fixture.cleanup(); }
+});
+
+test("rotation refuses an unsafe checkpoint before stopping and recovers an interrupted install", async () => {
+  const fixture = await transcriptFixture("nemo-transcript-recovery-", "session.jsonl");
+  const { root, data, sourcePath } = fixture;
+  const originalLines = [
+    JSON.stringify({ type: "user", uuid: "old" }),
+    JSON.stringify({ type: "system", subtype: "compact_boundary", compactMetadata: { preservedMessages: { allUuids: ["missing"] } } }),
+    JSON.stringify({ type: "assistant", uuid: "new" }),
+  ];
+  const original = `${originalLines.join("\n")}\n`;
+  let live = true;
+  let stops = 0;
+  let resumes = 0;
+  try {
+    await writeFile(sourcePath, original);
+    const noCheckpoint = await rotateTranscriptArchive({ dataDirectory: data, agentId: "worker-2", provider: "claude", sessionId: "session-2", sourcePath,
+      stopWriter: async () => { stops++; live = false; }, writerStopped: () => !live, resumeWriter: async () => { resumes++; live = true; } });
+    assert.equal(noCheckpoint.rotated, false);
+    assert.equal(stops, 0);
+    assert.equal(resumes, 0);
+
+    const archiveDirectory = path.join(data, "transcript-archives", "worker-2", "claude", "session-2");
+    await mkdir(archiveDirectory, { recursive: true });
+    const retained = `${originalLines[1]}\n${originalLines[2]}\n`;
+    const archived = `${originalLines[0]}\n`;
+    const hash = (value: string) => createHash("sha256").update(value).digest("hex");
+    const archiveName = "000001.jsonl";
+    const token = "11111111-1111-4111-8111-111111111111";
+    const backupName = `.session.jsonl.${token}.rollback`;
+    await writeFile(sourcePath, retained);
+    await writeFile(path.join(root, backupName), original);
+    await writeFile(path.join(archiveDirectory, archiveName), archived);
+    await writeFile(path.join(archiveDirectory, "rotation.json"), JSON.stringify({ version: 2, state: "prepared", sourcePath,
+      backupName, archiveName, archiveTemporary: `.${archiveName}.${token}.pending`,
+      retainedTemporary: `.session.jsonl.${token}.retained`, beforeHash: hash(original), afterHash: hash(retained), afterBytes: Buffer.byteLength(retained),
+      archiveHash: hash(archived), previousSegments: [] }));
+    await recoverTranscriptArchiveRotation(data, "worker-2", "claude", "session-2", sourcePath);
+    assert.equal(await readFile(sourcePath, "utf8"), original);
+    assert.equal(await transcriptArchiveIndexPath(data, "worker-2", "claude", "session-2"), null);
+    assert.equal(live, true);
+  } finally { await fixture.cleanup(); }
+});
+
+test("failed archive install restores the original transcript and resumes the same session", async () => {
+  const fixture = await transcriptFixture("nemo-transcript-rollback-", "session.jsonl");
+  const { root, data, sourcePath } = fixture;
+  const rows = [
+    { type: "user", uuid: "old" },
+    { type: "system", subtype: "compact_boundary", compactMetadata: { preservedMessages: { allUuids: ["kept"] } } },
+    { type: "assistant", uuid: "kept", isCompactSummary: true, parentUuid: "kept" },
+    { type: "assistant", uuid: "new" },
+  ];
+  const original = `${rows.map(row => JSON.stringify(row)).join("\n")}\n`;
+  let live = true;
+  let stops = 0;
+  let resumes = 0;
+  try {
+    await writeFile(sourcePath, original);
+    await assert.rejects(rotateTranscriptArchive({ dataDirectory: data, agentId: "worker-3", provider: "claude", sessionId: "session-3", sourcePath,
+      stopWriter: async () => { stops++; live = false; }, writerStopped: () => !live, resumeWriter: async () => { resumes++; live = true; },
+      hooks: { afterInstall: () => { throw new Error("simulated interruption"); } } }), /simulated interruption/);
+    assert.equal(await readFile(sourcePath, "utf8"), original);
+    assert.equal(await transcriptArchiveIndexPath(data, "worker-3", "claude", "session-3"), null);
+    assert.equal(stops, 1);
+    assert.equal(resumes, 1);
+    assert.equal(live, true);
+  } finally { await fixture.cleanup(); }
+});
+
+test("committed rotation recovery preserves records appended by the resumed native writer", async () => {
+  const fixture = await transcriptFixture("nemo-transcript-resume-append-", "session.jsonl");
+  const { root, data, sourcePath } = fixture;
+  const rows = [
+    { type: "user", uuid: "old" },
+    { type: "system", subtype: "compact_boundary", compactMetadata: { preservedMessages: { allUuids: ["kept"] } } },
+    { type: "assistant", uuid: "kept", isCompactSummary: true, parentUuid: "kept" },
+    { type: "assistant", uuid: "new" },
+  ];
+  const original = `${rows.map(row => JSON.stringify(row)).join("\n")}\n`;
+  const appended = `${JSON.stringify({ type: "user", uuid: "after-resume" })}\n`;
+  let live = true;
+  let stops = 0;
+  let resumes = 0;
+  try {
+    await writeFile(sourcePath, original);
+    await assert.rejects(rotateTranscriptArchive({ dataDirectory: data, agentId: "worker-resume", provider: "claude", sessionId: "session-resume", sourcePath,
+      stopWriter: async () => { stops++; live = false; }, writerStopped: () => !live,
+      resumeWriter: async () => { resumes++; live = true; },
+      hooks: { afterResume: async () => { await writeFile(sourcePath, appended, { flag: "a" }); throw new Error("simulated crash after resume append"); } } }),
+    /rotation committed; the active file was preserved/);
+    assert.equal(await readFile(sourcePath, "utf8"), `${original.split("\n").slice(2).filter(Boolean).join("\n")}\n${appended}`);
+    assert.equal(live, true);
+    assert.equal(stops, 1);
+    assert.equal(resumes, 1);
+
+    const archiveDirectory = path.join(data, "transcript-archives", "worker-resume", "claude", "session-resume");
+    assert.ok(await readFile(path.join(archiveDirectory, "rotation.json"), "utf8"));
+    await recoverTranscriptArchiveRotation(data, "worker-resume", "claude", "session-resume", sourcePath);
+    assert.equal(await readFile(sourcePath, "utf8"), `${original.split("\n").slice(2).filter(Boolean).join("\n")}\n${appended}`);
+    assert.equal(live, true);
+    assert.equal(stops, 1);
+    assert.equal(resumes, 1);
+    const indexPath = await transcriptArchiveIndexPath(data, "worker-resume", "claude", "session-resume");
+    assert.ok(indexPath);
+    assert.deepEqual(JSON.parse(await readFile(indexPath, "utf8")).segments, ["000001.jsonl"]);
+    await assert.rejects(readFile(path.join(archiveDirectory, "rotation.json")), { code: "ENOENT" });
+    assert.equal((await readdir(root)).some(name => name.endsWith(".rollback")), false);
+  } finally { await fixture.cleanup(); }
+});
+
+test("malformed or unbound rotation journals are refused without changing any files", async () => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "nemo-transcript-journal-binding-"));
+  const data = path.join(root, "data");
+  const rows = [
+    { type: "user", uuid: "old" },
+    { type: "system", subtype: "compact_boundary", compactMetadata: { preservedMessages: { allUuids: ["kept"] } } },
+    { type: "assistant", uuid: "kept", isCompactSummary: true, parentUuid: "kept" },
+  ];
+  const original = `${rows.map(row => JSON.stringify(row)).join("\n")}\n`;
+  const hash = (value: string) => createHash("sha256").update(value).digest("hex");
+  const token = "11111111-1111-4111-8111-111111111111";
+  try {
+    for (const scenario of ["malformed", "inconsistent-token", "unbound"] as const) {
+      const sessionId = `session-${scenario}`;
+      const archiveDirectory = path.join(data, "transcript-archives", `worker-${scenario}`, "claude", sessionId);
+      const sourcePath = path.join(root, `${scenario}-session.jsonl`);
+      const journalSourcePath = scenario === "unbound" ? path.join(root, "other-session.jsonl") : sourcePath;
+      const archiveName = "000001.jsonl";
+      const backupName = `.${path.basename(journalSourcePath)}.${token}.rollback`;
+      const archiveTemporary = scenario === "malformed" ? "../escape.pending"
+        : scenario === "inconsistent-token" ? `.${archiveName}.22222222-2222-4222-8222-222222222222.pending`
+        : `.${archiveName}.${token}.pending`;
+      const retainedTemporary = `.${path.basename(journalSourcePath)}.${token}.retained`;
+      const archiveBody = `${JSON.stringify(rows[0])}\n`;
+      const retained = `${rows.slice(1).map(row => JSON.stringify(row)).join("\n")}\n`;
+      await mkdir(archiveDirectory, { recursive: true });
+      await writeFile(sourcePath, original);
+      if (journalSourcePath !== sourcePath) await writeFile(journalSourcePath, original);
+      const journalBackup = path.join(path.dirname(journalSourcePath), backupName);
+      const retainedTemp = path.join(path.dirname(journalSourcePath), retainedTemporary);
+      const archiveTemp = path.join(archiveDirectory, archiveTemporary);
+      await mkdir(path.dirname(archiveTemp), { recursive: true });
+      await writeFile(journalBackup, original);
+      await writeFile(retainedTemp, retained);
+      await writeFile(archiveTemp, "sentinel archive staging");
+      await writeFile(path.join(archiveDirectory, archiveName), archiveBody);
+      await writeFile(path.join(archiveDirectory, "index.json"), "{\"version\":1,\"segments\":[]}\n");
+      await writeFile(path.join(archiveDirectory, "rotation.json"), JSON.stringify({ version: 2, state: "prepared", sourcePath: journalSourcePath,
+        backupName, archiveName, archiveTemporary, retainedTemporary, beforeHash: hash(original), afterHash: hash(retained),
+        afterBytes: Buffer.byteLength(retained), archiveHash: hash(archiveBody), previousSegments: [] }));
+
+      const paths = [sourcePath, journalSourcePath, journalBackup, retainedTemp, archiveTemp, path.join(archiveDirectory, archiveName),
+        path.join(archiveDirectory, "index.json"), path.join(archiveDirectory, "rotation.json")];
+      const before = await Promise.all(paths.map(file => readFile(file)));
+      await assert.rejects(recoverTranscriptArchiveRotation(data, `worker-${scenario}`, "claude", sessionId, sourcePath), /journal is invalid/);
+      const after = await Promise.all(paths.map(file => readFile(file)));
+      assert.deepEqual(after, before, `${scenario} journal changed files before refusal`);
+    }
+  } finally { await rm(root, { recursive: true, force: true }); }
+});
+
+test("archive leaves the transcript untouched when the native writer does not confirm stop", async () => {
+  const fixture = await transcriptFixture("nemo-transcript-stop-", "session.jsonl");
+  const { data, sourcePath } = fixture;
+  const rows = [
+    { type: "user", uuid: "old" },
+    { type: "system", subtype: "compact_boundary", compactMetadata: { preservedMessages: { allUuids: ["kept"] } } },
+    { type: "assistant", uuid: "kept", isCompactSummary: true, parentUuid: "kept" },
+  ];
+  const original = `${rows.map(row => JSON.stringify(row)).join("\n")}\n`;
+  let resumes = 0;
+  try {
+    await writeFile(sourcePath, original);
+    await assert.rejects(rotateTranscriptArchive({ dataDirectory: data, agentId: "worker-4", provider: "claude", sessionId: "session-4", sourcePath,
+      stopWriter: async () => {}, writerStopped: () => false, resumeWriter: async () => { resumes++; } }), /did not stop/);
+    assert.equal(await readFile(sourcePath, "utf8"), original);
+    assert.equal(resumes, 0);
+    assert.equal(await transcriptArchiveIndexPath(data, "worker-4", "claude", "session-4"), null);
+  } finally { await fixture.cleanup(); }
+});
+
+test("Claude history recognizes only native-id-matched Nemo user and queued-command markers", () => {
+  const marker = { id: "message-01", senderId: "sender-01", recipientId: "recipient-01" };
+  const body = "Message from Lead: inspect the plan";
+  const marked = markNemoMessage(body, marker);
+  const ordinary = decodeClaudeRecord(sessionId, { type: "user", uuid: "ordinary-01", message: { content: [{ type: "text", text: "ordinary input" }] } })[0]!;
+  assert.equal(ordinary.text, "ordinary input");
+  assert.equal(ordinary.delivery, undefined);
+
+  const attachmentOnly = decodeClaudeRecord(sessionId, { type: "attachment", uuid: marker.id,
+    attachment: { type: "queued_command", prompt: marked } })[0]!;
+  assert.equal(attachmentOnly.text, body);
+  assert.deepEqual(attachmentOnly.delivery, marker);
+
+  const userRecord = decodeClaudeRecord(sessionId, { type: "user", uuid: marker.id, message: { content: [{ type: "text", text: marked }] } })[0]!;
+  assert.equal(userRecord.text, body);
+  assert.equal(userRecord.id, attachmentOnly.id);
+  assert.deepEqual(userRecord.delivery, marker);
+  const merged = mergeOrderedHistoryItems([userRecord, attachmentOnly]);
+  assert.equal(merged.length, 1);
+  assert.equal(merged[0]!.text, body);
+  assert.deepEqual(merged[0]!.delivery, marker);
+
+  const quoted = decodeClaudeRecord(sessionId, { type: "user", uuid: "different-native-id", message: { content: [{ type: "text", text: marked }] } })[0]!;
+  assert.equal(quoted.delivery, undefined);
+  assert.equal(parseNemoInboundMessage(quoted.text, "different-native-id"), null);
+});
+
+test("one Nemo delivery stays one item when Claude user and attachment records cross page boundaries", async () => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "nemo-history-delivery-pages-"));
+  const file = path.join(root, "session.jsonl");
+  try {
+    const marker = { id: "message-page-01", senderId: "sender-01", recipientId: "recipient-01" };
+    const prompt = markNemoMessage("Message from Lead: inspect the plan", marker);
+    const rows = [
+      { type: "user", uuid: marker.id, message: { content: [{ type: "text", text: prompt }] } },
+      { type: "attachment", uuid: marker.id, attachment: { type: "queued_command", prompt } },
+    ];
+    await writeFile(file, `${rows.map(row => JSON.stringify(row)).join("\n")}\n`);
+    const decode = (row: unknown) => decodeClaudeRecord(sessionId, row);
+    const newest = await readJsonlHistoryPage({ file, provider: "claude", sessionId, cursor: null, pageSize: 1, decode });
+    assert.equal(newest.items.length, 1);
+    assert.ok(newest.nextCursor);
+    assert.ok(newest.bytesRead <= 1024 * 1024);
+    const older = await readJsonlHistoryPage({ file, provider: "claude", sessionId, cursor: newest.nextCursor, pageSize: 1, decode });
+    assert.equal(older.items.length, 1);
+    assert.equal(older.items[0]!.id, newest.items[0]!.id);
+    assert.ok(older.bytesRead <= 1024 * 1024);
+
+    const combined = mergeOrderedHistoryItems([...older.items, ...newest.items]);
+    assert.equal(combined.length, 1);
+    assert.equal(combined[0]!.text, "Message from Lead: inspect the plan");
+    assert.deepEqual(combined[0]!.delivery, marker);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("Claude JSONL pages count decoded items and correlate a result after its older call loads", async () => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "nemo-history-page-"));
+  const file = path.join(root, "session.jsonl");
+  try {
+    const records = [
+      { type: "user", uuid: "u1", message: { content: [{ type: "text", text: "Message from Lead [NEMO-MESSAGE v1 id=m-01 sender=s-01 recipient=s-02]: marker body" }] } },
+      { type: "assistant", uuid: "a1", message: { content: [{ type: "tool_use", id: "tool-01", name: "Bash", input: { command: "printf ok" } }] } },
+      { type: "user", uuid: "r1", message: { content: [{ type: "tool_result", tool_use_id: "tool-01", content: [{ type: "text", text: "synthetic failure" }], is_error: true }] } },
+      { type: "system", uuid: "c1", subtype: "compact_boundary", message: { subtype: "compact_boundary" } },
+      { type: "assistant", uuid: "a2", message: { content: [{ type: "text", text: "Latest reply." }] } },
+    ];
+    await writeFile(file, `${records.map(value => JSON.stringify(value)).join("\n")}\n{"type":"assistant","uuid":"partial`);
+    const decode = (row: unknown) => decodeClaudeRecord(sessionId, row);
+    const first = await readJsonlHistoryPage({ file, provider: "claude", sessionId, cursor: null, pageSize: 2, decode });
+    assert.equal(first.items.length, 2);
+    assert.deepEqual(first.items.map(item => item.text), ["Context compacted", "Latest reply."]);
+    assert.ok(first.ignoredTrailingBytes > 0);
+
+    const second = await readJsonlHistoryPage({ file, provider: "claude", sessionId, cursor: first.nextCursor, pageSize: 2, decode });
+    assert.equal(second.items.length, 2);
+    assert.deepEqual(second.items.map(item => item.kind), ["message", "tool_call"]);
+    assert.match(second.items[0]!.text, /NEMO-MESSAGE v1 id=m-01/);
+    assert.equal(second.items[1]!.toolCall!.name, "Bash");
+    assert.equal(second.items[1]!.toolCall!.status, "failed");
+    assert.deepEqual(second.items[1]!.toolCall!.result, [{ type: "text", text: "synthetic failure" }]);
+
+    const merged = mergeOrderedHistoryItems([...second.items.slice(1), ...first.items]);
+    assert.equal(merged.filter(item => item.id === "claude:tool:tool-01").length, 1);
+    assert.equal(new Set([...first.items, ...second.items].map(item => item.id)).size, 4);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("one Claude record can be split across exact decoded-item page boundaries", async () => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "nemo-history-record-"));
+  const file = path.join(root, "session.jsonl");
+  try {
+    const record = { type: "assistant", uuid: "multi", message: { content: [
+      { type: "text", text: "one" }, { type: "tool_use", id: "t1", name: "Tool A", input: {} },
+      { type: "text", text: "two" }, { type: "tool_use", id: "t2", name: "Tool B", input: {} },
+      { type: "text", text: "three" },
+    ] } };
+    await writeFile(file, `${JSON.stringify(record)}\n`);
+    const decode = (row: unknown) => decodeClaudeRecord(sessionId, row);
+    const pages = [];
+    let cursor: string | null = null;
+    do {
+      const page = await readJsonlHistoryPage({ file, provider: "claude", sessionId, cursor, pageSize: 2, decode });
+      assert.ok(page.items.length <= 2);
+      pages.unshift(page.items);
+      cursor = page.nextCursor;
+    } while (cursor);
+    const items = pages.flat();
+    assert.deepEqual(items.map(item => item.text), ["one", "Tool A", "two", "Tool B", "three"]);
+    assert.equal(new Set(items.map(item => item.id)).size, 5);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("Codex JSONL decoder preserves native user, tool status/output, and compaction items", () => {
+  const decode = (payloadType: string, item: Record<string, unknown>) => decodeCodexRecord(sessionId, { type: "event_msg", payload: { type: payloadType, item } });
+  const user = decode("item_completed", { id: "u-01", type: "UserMessage", content: [{ type: "text", text: "synthetic marker" }] })[0]!;
+  assert.equal(user.role, "user");
+  assert.equal(user.text, "synthetic marker");
+  const started = decode("item_started", { id: "cmd-01", type: "CommandExecution", command: "pwd", cwd: "/workspace", status: "inProgress" })[0]!;
+  const completed = decode("item_completed", { id: "cmd-01", type: "CommandExecution", command: "pwd", cwd: "/workspace", aggregated_output: "/workspace\n", exit_code: 0, status: "completed" })[0]!;
+  const failed = decode("item_failed", { id: "cmd-02", type: "CommandExecution", command: "false", cwd: "/workspace", aggregated_output: "synthetic failure", exit_code: 1, status: "failed" })[0]!;
+  assert.equal(started.toolCall!.status, "running");
+  assert.equal(completed.toolCall!.status, "done");
+  assert.equal(completed.toolCall!.result, "/workspace\n");
+  assert.equal(failed.toolCall!.status, "failed");
+  assert.equal(failed.toolCall!.result, "synthetic failure");
+  const compact = decode("item_completed", { id: "compact-01", type: "ContextCompaction" })[0]!;
+  assert.equal(compact.role, "system");
+  assert.equal(compact.text, "Context compacted");
+  const merged = mergeOrderedHistoryItems([started, completed]);
+  assert.equal(merged.length, 1);
+  assert.equal(merged[0]!.toolCall!.status, "done");
+});
+
+test("Codex marked delivery binds to the persisted client id, not the provider item id", () => {
+  const marker = { id: "client-message-01", senderId: "sender-01", recipientId: "recipient-01" };
+  const marked = markNemoMessage("Message from Lead: inspect the plan", marker);
+  const decode = (type: string, fields: Record<string, unknown> = {}) => decodeCodexRecord(sessionId, {
+    type: "event_msg", payload: { type: "item_completed", item: { id: "native-item-01", type, content: [{ type: "text", text: marked }], ...fields } },
+  })[0]!;
+
+  const delivered = decode("UserMessage", { client_id: marker.id });
+  assert.equal(delivered.text, "Message from Lead: inspect the plan");
+  assert.deepEqual(delivered.delivery, marker);
+  assert.equal(delivered.id, `nemo:message:${marker.id}`);
+
+  const mismatchedClientId = decodeCodexRecord(sessionId, {
+    type: "event_msg", payload: { type: "item_completed", item: { id: "native-item-02", type: "UserMessage", client_id: "other-client-id", content: [{ type: "text", text: marked }] } },
+  })[0]!;
+  assert.equal(mismatchedClientId.delivery, undefined);
+
+  const assistantEcho = decode("AgentMessage");
+  assert.equal(assistantEcho.role, "assistant");
+  assert.equal(assistantEcho.kind, "message");
+  assert.equal(assistantEcho.toolCall, null);
+  assert.equal(assistantEcho.delivery, undefined);
+  assert.equal(assistantEcho.text, marked);
+});
+
+test("tail reads remain bounded as JSONL history grows and cursors stay session-scoped", async () => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "nemo-history-scale-"));
+  const file = path.join(root, "session.jsonl");
+  try {
+    const rows = Array.from({ length: 10_000 }, (_, index) => JSON.stringify({ type: "user", uuid: `u-${index}`, message: { content: [{ type: "text", text: `line ${index}` }] } }));
+    await writeFile(file, `${rows.join("\n")}\n`);
+    const page = await readJsonlHistoryPage({ file, provider: "claude", sessionId, cursor: null, pageSize: 20,
+      decode: row => decodeClaudeRecord(sessionId, row) });
+    assert.equal(page.items.length, 20);
+    assert.ok(page.bytesRead < page.fileSize / 100);
+    await assert.rejects(readJsonlHistoryPage({ file, provider: "claude", sessionId: "another-session", cursor: page.nextCursor, pageSize: 20,
+      decode: row => decodeClaudeRecord("another-session", row) }), /cursor/);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("sparse and malformed records return empty bounded pages with advancing cursors", async () => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "nemo-history-sparse-budget-"));
+  const file = path.join(root, "session.jsonl");
+  try {
+    const oldest = JSON.stringify({ type: "user", uuid: "oldest", message: { content: [{ type: "text", text: "oldest" }] } });
+    const ignored = `${JSON.stringify({ type: "progress", uuid: "ignored" })}\nnot-json\n`.repeat(50_000);
+    await writeFile(file, `${oldest}\n${ignored}`);
+    const decode = (row: unknown) => decodeClaudeRecord(sessionId, row);
+    const first = await readJsonlHistoryPage({ file, provider: "claude", sessionId, cursor: null, pageSize: 1, decode });
+    assert.equal(first.items.length, 0);
+    assert.ok(first.nextCursor);
+    assert.ok(first.bytesRead <= 1024 * 1024);
+    const offsets = [JSON.parse(Buffer.from(first.nextCursor!, "base64url").toString("utf8")).offset as number];
+    assert.ok(offsets[0]! > 0 && offsets[0]! < first.fileSize);
+    const items = [...first.items];
+    let cursor: string | null = first.nextCursor;
+    let pages = 0;
+    while (cursor && pages++ < 4) {
+      const page = await readJsonlHistoryPage({ file, provider: "claude", sessionId, cursor, pageSize: 1, decode });
+      assert.ok(page.bytesRead <= 1024 * 1024);
+      items.push(...page.items);
+      if (page.nextCursor) {
+        const offset = JSON.parse(Buffer.from(page.nextCursor, "base64url").toString("utf8")).offset as number;
+        assert.ok(offset < offsets.at(-1)!);
+        offsets.push(offset);
+      }
+      cursor = page.nextCursor;
+    }
+    assert.equal(cursor, null);
+    assert.deepEqual(items.map(item => item.text), ["oldest"]);
+    assert.ok(pages >= 2);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("unterminated tails larger than a chunk are parsed or ignored without blocking older-page continuation", async () => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "nemo-history-long-tail-"));
+  const file = path.join(root, "session.jsonl");
+  try {
+    const oldest = { type: "user", uuid: "oldest", message: { content: [{ type: "text", text: "older" }] } };
+    const newest = { type: "assistant", uuid: "newest", message: { content: [{ type: "text", text: "n".repeat(20_000) }] } };
+    await writeFile(file, `${JSON.stringify(oldest)}\n${JSON.stringify(newest)}`);
+    const decode = (row: unknown) => decodeClaudeRecord(sessionId, row);
+    const first = await readJsonlHistoryPage({ file, provider: "claude", sessionId, cursor: null, pageSize: 1, decode });
+    assert.equal(first.items.length, 1);
+    assert.equal(first.items[0]!.text.length, 20_000);
+    assert.ok(first.nextCursor);
+    assert.equal(first.ignoredTrailingBytes, 0);
+    assert.ok(first.bytesRead <= 1024 * 1024);
+    const second = await readJsonlHistoryPage({ file, provider: "claude", sessionId, cursor: first.nextCursor, pageSize: 1, decode });
+    assert.deepEqual(second.items.map(item => item.text), ["older"]);
+    assert.equal(second.nextCursor, null);
+
+    await writeFile(file, `${JSON.stringify(oldest)}\n{"type":"assistant","uuid":"partial","message":{"content":[{"type":"text","text":"${"x".repeat(20_000)}`);
+    const malformedTail = await readJsonlHistoryPage({ file, provider: "claude", sessionId, cursor: null, pageSize: 1, decode });
+    assert.deepEqual(malformedTail.items.map(item => item.text), ["older"]);
+    assert.ok(malformedTail.ignoredTrailingBytes > 20_000);
+    assert.equal(malformedTail.nextCursor, null);
+    assert.ok(malformedTail.bytesRead <= 1024 * 1024);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("valid records larger than the per-request budget fail explicitly instead of being skipped", async () => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "nemo-history-oversized-record-"));
+  const file = path.join(root, "session.jsonl");
+  try {
+    const oversized = { type: "user", uuid: "large", message: { content: [{ type: "text", text: "x".repeat(1024 * 1024 + 128) }] } };
+    await writeFile(file, JSON.stringify(oversized));
+    await assert.rejects(readJsonlHistoryPage({ file, provider: "claude", sessionId, cursor: null, pageSize: 1,
+      decode: row => decodeClaudeRecord(sessionId, row) }), /could not be safely bounded within the 1 MiB per-request read limit; no record was skipped/);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("Codex standalone tool outputs correlate with older calls after page merge", () => {
+  const call: NativeHistoryItem = { id: "codex:item:call-1", sessionId: "codex-session", role: "assistant", kind: "tool_call", text: "Run command", createdAtMs: 1,
+    toolCall: { callId: "call-1", name: "Run command", arguments: { command: "pwd" }, result: null, status: "running", resultTruncated: false } };
+  const result: NativeHistoryItem = { ...call, createdAtMs: 2, toolCall: { ...call.toolCall!, name: "Tool result", arguments: null, result: "/workspace", status: "done" } };
+  const merged = mergeOrderedHistoryItems([call, result]);
+  assert.equal(merged.length, 1);
+  assert.equal(merged[0]!.toolCall!.name, "Run command");
+  assert.equal(merged[0]!.toolCall!.result, "/workspace");
+  assert.equal(merged[0]!.toolCall!.status, "done");
+});

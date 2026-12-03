@@ -1,0 +1,865 @@
+import { callLocalService } from "../ipc.js";
+import assert from "node:assert/strict";
+import { chmod, mkdtemp, mkdir, readFile, rm, writeFile } from "node:fs/promises";
+import { createServer } from "node:net";
+import os from "node:os";
+import path from "node:path";
+import test from "node:test";
+import Database from "better-sqlite3";
+import type { DashboardState } from "../dashboard-state.js";
+import { NemoDashboard } from "../dashboard.js";
+import { publishWorkspaceArtifact } from "../artifacts.js";
+import { NemoRunner } from "../runner.js";
+import { CodexGuardUnavailableError } from "../provider/codex-project-guard.js";
+import type { NativeHistoryItem, Provider, RuntimeAdapter, TurnOptions, TurnResult } from "../types.js";
+import { MAX_MESSAGE_LENGTH } from "../message-limits.js";
+import { parseNemoInboundMessage } from "../message-marker.js";
+
+test("dashboard honors NEMO_PORT and fails clearly when that port is occupied", async () => {
+  const reservation = createServer();
+  await new Promise<void>((resolve, reject) => {
+    reservation.once("error", reject);
+    reservation.listen(0, "127.0.0.1", resolve);
+  });
+  const address = reservation.address();
+  assert.ok(address && typeof address !== "string");
+  const port = address.port;
+  await new Promise<void>((resolve, reject) => reservation.close(error => error ? reject(error) : resolve()));
+
+  const previousPort = process.env.NEMO_PORT;
+  process.env.NEMO_PORT = String(port);
+  const root = await mkdtemp(path.join(os.tmpdir(), "nemo-dashboard-port-"));
+  const runner = new NemoRunner({ dataDirectory: root, runtimes: { claude: fakeRuntime("claude"), codex: fakeRuntime("codex") } });
+  const dashboard = new NemoDashboard(runner);
+  const occupiedDashboard = new NemoDashboard(runner);
+  try {
+    await runner.start();
+    await dashboard.start();
+    assert.equal(new URL(dashboard.url).port, String(port));
+    await assert.rejects(occupiedDashboard.start(), new Error(`Nemo dashboard port ${port} is already in use.`));
+  } finally {
+    await dashboard.close();
+    await occupiedDashboard.close();
+    await runner.close();
+    await rm(root, { recursive: true, force: true });
+    if (previousPort === undefined) delete process.env.NEMO_PORT;
+    else process.env.NEMO_PORT = previousPort;
+  }
+});
+
+test("dashboard SSE sends an initial snapshot and event-triggered state patches", async () => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "nemo-dashboard-events-"));
+  const runner = new NemoRunner({ dataDirectory: root, runtimes: { claude: fakeRuntime("claude"), codex: fakeRuntime("codex") } });
+  const dashboard = new NemoDashboard(runner);
+  const controller = new AbortController();
+  try {
+    await runner.start();
+    runner.store.createAgent({ id: "master", name: "master", provider: "claude", role: "master", teamId: null, workspace: root, providerConversationId: null, permissionProfile: "command" });
+    await dashboard.start();
+    const response = await fetch(new URL("events", dashboard.url), { signal: controller.signal });
+    assert.equal(response.status, 200);
+    const reader = response.body!.getReader();
+    const buffer = { value: "" };
+    const snapshot = await nextSseEvent(reader, buffer) as { type: string; state: DashboardState };
+    assert.equal(snapshot.type, "snapshot");
+    assert.equal(snapshot.state.agents[0]?.status, "idle");
+
+    runner.store.updateAgent("master", { status: "working" });
+    const patch = await nextSseEvent(reader, buffer) as { type: string; changedAgentId: string; state: Partial<DashboardState> };
+    assert.equal(patch.type, "patch");
+    assert.equal(patch.changedAgentId, "master");
+    assert.deepEqual(Object.keys(patch.state).sort(), ["agents", "counts"]);
+    assert.equal(patch.state.agents?.[0]?.status, "working");
+
+    runner.store.notifyAgentChanged("master");
+    const messageInvalidation = await nextSseEvent(reader, buffer) as { type: string; changedAgentId: string; state: Partial<DashboardState> };
+    assert.equal(messageInvalidation.type, "patch");
+    assert.equal(messageInvalidation.changedAgentId, "master");
+    assert.deepEqual(messageInvalidation.state, {});
+  } finally {
+    controller.abort();
+    await dashboard.close();
+    await runner.close();
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("default talk route honors the provider page-size cap and continues beyond 100 items", async () => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "nemo-dashboard-history-page-cap-"));
+  const sessionId = "history-page-cap-session";
+  const history: NativeHistoryItem[] = Array.from({ length: 101 }, (_, index) => ({ id: `page-item-${index}`, sessionId,
+    role: "assistant", kind: "message", text: `history-${index}`, createdAtMs: index + 1, toolCall: null }));
+  const pageSizes: number[] = [];
+  const runtime: RuntimeAdapter = {
+    provider: "claude",
+    async runTurn(): Promise<TurnResult> { throw new Error("unexpected provider turn"); },
+    async readHistoryPage(_session, _workspace, cursor = null, pageSize = 100) {
+      assert.ok(pageSize <= 100, "provider history page requests never exceed the supported limit");
+      pageSizes.push(pageSize);
+      const end = cursor === null ? history.length : Number(cursor);
+      const start = Math.max(0, end - pageSize);
+      return { items: history.slice(start, end), nextCursor: start > 0 ? String(start) : null };
+    },
+    async stop() {}, hasLiveSession() { return false; }, async close() {},
+  };
+  const runner = new NemoRunner({ dataDirectory: root, runtimes: { claude: runtime } });
+  const dashboard = new NemoDashboard(runner);
+  try {
+    await runner.start();
+    runner.store.createAgent({ id: "history-agent", name: "History agent", provider: "claude", role: "master", teamId: null,
+      workspace: root, providerConversationId: sessionId, permissionProfile: "command" });
+    await dashboard.start();
+
+    const firstResponse = await fetch(new URL("api/agents/history-agent/talk", dashboard.url));
+    assert.equal(firstResponse.status, 200, await firstResponse.clone().text());
+    const first = await firstResponse.json() as { items: Array<{ entry?: { text: string } }>; nextCursor: string | null };
+    assert.equal(first.items.length, 100);
+    assert.equal(first.items[0]?.entry?.text, "history-1");
+    assert.equal(first.items.at(-1)?.entry?.text, "history-100");
+    assert.ok(first.nextCursor);
+
+    const secondResponse = await fetch(new URL(`api/agents/history-agent/talk?cursor=${encodeURIComponent(first.nextCursor)}`, dashboard.url));
+    assert.equal(secondResponse.status, 200, await secondResponse.clone().text());
+    const second = await secondResponse.json() as { items: Array<{ entry?: { text: string } }>; nextCursor: string | null };
+    assert.deepEqual(second.items.map(item => item.entry?.text), ["history-0"]);
+    assert.equal(second.nextCursor, null);
+    assert.deepEqual(pageSizes, [100, 100]);
+  } finally { await dashboard.close(); await runner.close(); await rm(root, { recursive: true, force: true }); }
+});
+
+test("catalog reload updates open dashboard streams and fresh state reads", async () => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "nemo-dashboard-catalog-refresh-"));
+  const claude = fakeRuntime("claude");
+  let catalog = { defaultModel: "claude-v1", models: [{ value: "claude-v1", displayName: "Claude One" }] };
+  claude.listModels = async () => catalog;
+  const runner = new NemoRunner({ dataDirectory: root, runtimes: { claude, codex: fakeRuntime("codex") } });
+  const dashboard = new NemoDashboard(runner);
+  const controllers = [new AbortController(), new AbortController(), new AbortController()];
+  let stateProjections = 0;
+  const listTeams = runner.store.listTeams.bind(runner.store);
+  runner.store.listTeams = () => { stateProjections++; return listTeams(); };
+  try {
+    await runner.start();
+    runner.store.createAgent({ id: "master", name: "master", provider: "claude", role: "master", teamId: null, workspace: root, providerConversationId: null, permissionProfile: "command" });
+    runner.store.createAgent({ id: "worker", name: "worker", provider: "claude", role: "worker", teamId: null, workspace: root, providerConversationId: null, permissionProfile: "command" });
+    await dashboard.start();
+    const streams = await Promise.all(controllers.map(async controller => {
+      const response = await fetch(new URL("events", dashboard.url), { signal: controller.signal });
+      assert.equal(response.status, 200);
+      const reader = response.body!.getReader();
+      const buffer = { value: "" };
+      const snapshot = await nextSseEvent(reader, buffer) as { state: DashboardState };
+      assert.equal(snapshot.state.providerDefaults.claude, "claude-v1");
+      assert.equal(snapshot.state.providerModelNames.claude["claude-v1"], "Claude One");
+      return { reader, buffer };
+    }));
+
+    stateProjections = 0;
+    catalog = { defaultModel: "claude-v2", models: [{ value: "claude-v2", displayName: "Claude Two" }] };
+    await runner.reloadProviderModels("claude");
+
+    for (const stream of streams) {
+      const event = await nextSseEvent(stream.reader, stream.buffer) as { type: string; state: Partial<DashboardState> };
+      assert.equal(event.type, "patch");
+      assert.equal(event.state.providerDefaults?.claude, "claude-v2");
+      assert.equal(event.state.providerModelNames?.claude["claude-v2"], "Claude Two");
+      assert.equal(event.state.providerModelNames?.claude["claude-v1"], undefined);
+    }
+    assert.equal(stateProjections, 1);
+
+    controllers[0]!.abort();
+    await new Promise(resolve => setTimeout(resolve, 20));
+    stateProjections = 0;
+    runner.store.updateAgent("master", { status: "working" });
+    const singleClientPatch = await nextSseEvent(streams[1]!.reader, streams[1]!.buffer) as { changedAgentId: string; state: Partial<DashboardState> };
+    assert.equal(singleClientPatch.changedAgentId, "master");
+    assert.equal(singleClientPatch.state.agents?.[0]?.status, "working");
+    assert.equal(stateProjections, 1);
+
+    const reconnectResponse = await fetch(new URL("events", dashboard.url), { signal: controllers[2]!.signal });
+    assert.equal(reconnectResponse.status, 200);
+    const reconnectReader = reconnectResponse.body!.getReader();
+    const reconnectBuffer = { value: "" };
+    const reconnectSnapshot = await nextSseEvent(reconnectReader, reconnectBuffer) as { type: string; state: DashboardState };
+    assert.equal(reconnectSnapshot.type, "snapshot");
+    assert.equal(reconnectSnapshot.state.agents[0]?.status, "working");
+    assert.equal(reconnectSnapshot.state.providerDefaults.claude, "claude-v2");
+    assert.equal(reconnectSnapshot.state.providerModelNames.claude["claude-v2"], "Claude Two");
+
+    stateProjections = 0;
+    runner.store.notifyAgentChanged("master");
+    runner.store.notifyAgentChanged("worker");
+    for (const stream of [streams[1]!, { reader: reconnectReader, buffer: reconnectBuffer }]) {
+      for (const changedAgentId of ["master", "worker"]) {
+        const event = await nextSseEvent(stream.reader, stream.buffer) as { changedAgentId: string; state: Partial<DashboardState> };
+        assert.equal(event.changedAgentId, changedAgentId);
+        assert.deepEqual(event.state, {});
+      }
+    }
+    assert.equal(stateProjections, 2);
+
+    const response = await fetch(new URL("api/state", dashboard.url));
+    assert.equal(response.status, 200);
+    const state = await response.json() as DashboardState;
+    assert.equal(state.providerDefaults.claude, "claude-v2");
+    assert.equal(state.providerModelNames.claude["claude-v2"], "Claude Two");
+    assert.equal(state.providerModelNames.claude["claude-v1"], undefined);
+  } finally {
+    controllers.forEach(controller => controller.abort());
+    await dashboard.close();
+    await runner.close();
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("catalog reload during SSE bootstrap includes the newest metadata in its first snapshot", async () => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "nemo-dashboard-catalog-bootstrap-"));
+  const claude = fakeRuntime("claude");
+  let catalog = { defaultModel: "claude-v1", models: [{ value: "claude-v1", displayName: "Claude One" }] };
+  let releaseInitial!: (value: typeof catalog) => void;
+  let initialStarted!: () => void;
+  const initialCatalog = new Promise<typeof catalog>(resolve => { releaseInitial = resolve; });
+  const started = new Promise<void>(resolve => { initialStarted = resolve; });
+  let listCalls = 0;
+  claude.listModels = async () => {
+    listCalls++;
+    if (listCalls === 1) { initialStarted(); return await initialCatalog; }
+    return catalog;
+  };
+  const runner = new NemoRunner({ dataDirectory: root, runtimes: { claude, codex: fakeRuntime("codex") } });
+  const dashboard = new NemoDashboard(runner);
+  const controller = new AbortController();
+  try {
+    await runner.start();
+    await dashboard.start();
+    const responsePromise = fetch(new URL("events", dashboard.url), { signal: controller.signal });
+    await started;
+    catalog = { defaultModel: "claude-v2", models: [{ value: "claude-v2", displayName: "Claude Two" }] };
+    await runner.reloadProviderModels("claude");
+    releaseInitial({ defaultModel: "claude-v1", models: [{ value: "claude-v1", displayName: "Claude One" }] });
+    const response = await responsePromise;
+    assert.equal(response.status, 200);
+    const reader = response.body!.getReader();
+    const buffer = { value: "" };
+    const snapshot = await nextSseEvent(reader, buffer) as { type: string; state: DashboardState };
+    assert.equal(snapshot.type, "snapshot");
+    assert.equal(snapshot.state.providerDefaults.claude, "claude-v2");
+    assert.equal(snapshot.state.providerModelNames.claude["claude-v2"], "Claude Two");
+    assert.equal(snapshot.state.providerModelNames.claude["claude-v1"], undefined);
+    const state = await (await fetch(new URL("api/state", dashboard.url))).json() as DashboardState;
+    assert.equal(state.providerDefaults.claude, "claude-v2");
+    assert.equal(listCalls, 2);
+  } finally {
+    controller.abort();
+    releaseInitial(catalog);
+    await dashboard.close();
+    await runner.close();
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("catalog lookup abandoned after the last SSE disconnect cannot overwrite a later reload", async () => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "nemo-dashboard-catalog-reconnect-race-"));
+  const claude = fakeRuntime("claude");
+  let catalog = { defaultModel: "claude-v1", models: [{ value: "claude-v1", displayName: "Claude One" }] };
+  let releaseInitial!: (value: typeof catalog) => void;
+  let initialStarted!: () => void;
+  const initialCatalog = new Promise<typeof catalog>(resolve => { releaseInitial = resolve; });
+  const started = new Promise<void>(resolve => { initialStarted = resolve; });
+  let listCalls = 0;
+  claude.listModels = async () => {
+    listCalls++;
+    if (listCalls === 1) { initialStarted(); return await initialCatalog; }
+    return catalog;
+  };
+  const runner = new NemoRunner({ dataDirectory: root, runtimes: { claude, codex: fakeRuntime("codex") } });
+  const dashboard = new NemoDashboard(runner);
+  const controller = new AbortController();
+  const reconnected = new AbortController();
+  try {
+    await runner.start();
+    await dashboard.start();
+    const firstResponsePromise = fetch(new URL("events", dashboard.url), { signal: controller.signal });
+    await started;
+    controller.abort();
+    await assert.rejects(firstResponsePromise, error => error instanceof Error && error.name === "AbortError");
+    await new Promise<void>(resolve => setImmediate(resolve));
+
+    catalog = { defaultModel: "claude-v2", models: [{ value: "claude-v2", displayName: "Claude Two" }] };
+    await runner.reloadProviderModels("claude");
+
+    const responseResult = await Promise.race([
+      fetch(new URL("events", dashboard.url), { signal: reconnected.signal }).then(response => ({ response })),
+      new Promise<{ timedOut: true }>(resolve => setTimeout(() => resolve({ timedOut: true }), 250)),
+    ]);
+    assert.ok("response" in responseResult, "reconnected SSE should not reuse the abandoned model lookup");
+    const response = responseResult.response;
+    assert.equal(response.status, 200);
+    const reader = response.body!.getReader();
+    const buffer = { value: "" };
+    const snapshotResult = await Promise.race([
+      nextSseEvent(reader, buffer).then(event => ({ event })),
+      new Promise<{ timedOut: true }>(resolve => setTimeout(() => resolve({ timedOut: true }), 250)),
+    ]);
+    assert.ok("event" in snapshotResult, "reconnected SSE should not wait for the abandoned model lookup");
+    const snapshot = snapshotResult.event as { type: string; state: DashboardState };
+    assert.equal(snapshot.type, "snapshot");
+    assert.equal(snapshot.state.providerDefaults.claude, "claude-v2");
+    assert.equal(snapshot.state.providerModelNames.claude["claude-v2"], "Claude Two");
+    assert.equal(snapshot.state.providerModelNames.claude["claude-v1"], undefined);
+    assert.equal(listCalls, 2);
+    releaseInitial({ defaultModel: "claude-v1", models: [{ value: "claude-v1", displayName: "Claude One" }] });
+    await new Promise<void>(resolve => setImmediate(resolve));
+    const latest = await (await fetch(new URL("api/state", dashboard.url))).json() as DashboardState;
+    assert.equal(latest.providerDefaults.claude, "claude-v2");
+  } finally {
+    controller.abort();
+    reconnected.abort();
+    releaseInitial(catalog);
+    await dashboard.close();
+    await runner.close();
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("catalog lookup stops retrying after its last SSE subscriber disconnects", async () => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "nemo-dashboard-catalog-abandoned-"));
+  const claude = fakeRuntime("claude");
+  let catalog = { defaultModel: "claude-v1", models: [{ value: "claude-v1", displayName: "Claude One" }] };
+  let releaseInitial!: (value: typeof catalog) => void;
+  let initialStarted!: () => void;
+  const initialCatalog = new Promise<typeof catalog>(resolve => { releaseInitial = resolve; });
+  const started = new Promise<void>(resolve => { initialStarted = resolve; });
+  let listCalls = 0;
+  claude.listModels = async () => {
+    listCalls++;
+    if (listCalls === 1) { initialStarted(); return await initialCatalog; }
+    return catalog;
+  };
+  const runner = new NemoRunner({ dataDirectory: root, runtimes: { claude, codex: fakeRuntime("codex") } });
+  const dashboard = new NemoDashboard(runner);
+  const controller = new AbortController();
+  const reconnected = new AbortController();
+  try {
+    await runner.start();
+    await dashboard.start();
+    const firstResponsePromise = fetch(new URL("events", dashboard.url), { signal: controller.signal });
+    await started;
+    controller.abort();
+    await assert.rejects(firstResponsePromise, error => error instanceof Error && error.name === "AbortError");
+    await new Promise<void>(resolve => setImmediate(resolve));
+
+    releaseInitial({ defaultModel: "claude-v1", models: [{ value: "claude-v1", displayName: "Claude One" }] });
+    await new Promise<void>(resolve => setImmediate(resolve));
+    assert.equal(listCalls, 1, "disconnected lookup must not retry without a subscriber");
+
+    catalog = { defaultModel: "claude-v2", models: [{ value: "claude-v2", displayName: "Claude Two" }] };
+    await runner.reloadProviderModels("claude");
+    assert.equal(listCalls, 2);
+
+    const responseResult = await Promise.race([
+      fetch(new URL("events", dashboard.url), { signal: reconnected.signal }).then(response => ({ response })),
+      new Promise<{ timedOut: true }>(resolve => setTimeout(() => resolve({ timedOut: true }), 250)),
+    ]);
+    assert.ok("response" in responseResult, "new subscriber should read the reloaded catalog");
+    const response = responseResult.response;
+    assert.equal(response.status, 200);
+    const reader = response.body!.getReader();
+    const buffer = { value: "" };
+    const snapshot = await nextSseEvent(reader, buffer) as { type: string; state: DashboardState };
+    assert.equal(snapshot.type, "snapshot");
+    assert.equal(snapshot.state.providerDefaults.claude, "claude-v2");
+    assert.equal(snapshot.state.providerModelNames.claude["claude-v2"], "Claude Two");
+    assert.equal(snapshot.state.providerModelNames.claude["claude-v1"], undefined);
+  } finally {
+    controller.abort();
+    reconnected.abort();
+    releaseInitial(catalog);
+    await dashboard.close();
+    await runner.close();
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("dashboard separates client input errors from safe provider failure responses", async () => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "nemo-dashboard-errors-"));
+  const codex = fakeRuntime("codex");
+  codex.listModels = async () => { throw new Error("ECONNRESET /tmp/private/provider token=sk-12345678901234567890"); };
+  const runner = new NemoRunner({ dataDirectory: root, runtimes: { claude: fakeRuntime("claude"), codex } });
+  const dashboard = new NemoDashboard(runner);
+  try {
+    await runner.start();
+    await dashboard.start();
+    const page = await (await fetch(dashboard.url)).text();
+    const token = /<meta name="nemo-session" content="([A-Za-z0-9_-]+)">/.exec(page)?.[1];
+    assert.ok(token);
+    const headers = { "Content-Type": "application/json", Origin: new URL(dashboard.url).origin, "X-Nemo-Session": token };
+    const invalid = await fetch(new URL("api/roles", dashboard.url), { method: "POST", headers, body: "{" });
+    assert.equal(invalid.status, 400);
+    assert.match((await invalid.json() as { error: string }).error, /valid JSON/);
+
+    const finished = runner.store.createAgent({ id: "finished-agent", name: "Finished agent", provider: "codex", role: "worker",
+      teamId: null, workspace: root, providerConversationId: null, permissionProfile: "command" });
+    runner.store.updateAgent(finished.id, { status: "finished" });
+    const stopped = await fetch(new URL(`api/agents/${finished.id}/talk`, dashboard.url), { method: "POST", headers,
+      body: JSON.stringify({ text: "Please continue." }) });
+    assert.equal(stopped.status, 409);
+    assert.deepEqual(await stopped.json(), { error: "This agent is stopped and cannot receive messages." });
+
+    const failed = await fetch(new URL("api/models/codex", dashboard.url));
+    assert.equal(failed.status, 500);
+    const body = await failed.json() as { error: string };
+    assert.match(body.error, /ECONNRESET/);
+    assert.match(body.error, /Retry the request/);
+    assert.doesNotMatch(body.error, /\/tmp\/private|sk-12345678901234567890|at .*\(/);
+  } finally {
+    await dashboard.close();
+    await runner.close();
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("HTTP and runner message limits preserve raw and trimmed boundary checks", async () => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "nemo-message-limit-api-"));
+  const runner = new NemoRunner({ dataDirectory: root, runtimes: { claude: fakeRuntime("claude"), codex: fakeRuntime("codex") } });
+  const dashboard = new NemoDashboard(runner);
+  try {
+    await runner.start();
+    runner.store.createAgent({ id: "master", name: "master", provider: "claude", role: "master", teamId: null, workspace: root, providerConversationId: null, permissionProfile: "command" });
+    await dashboard.start();
+    const page = await (await fetch(dashboard.url)).text();
+    const token = /<meta name="nemo-session" content="([^\"]+)">/.exec(page)?.[1];
+    assert.ok(token);
+    const headers = { "Content-Type": "application/json", Origin: new URL(dashboard.url).origin, "X-Nemo-Session": token };
+    const post = (text: string) => fetch(new URL("api/agents/master/talk", dashboard.url), {
+      method: "POST", headers, body: JSON.stringify({ text }),
+    });
+
+    for (const text of ["x".repeat(MAX_MESSAGE_LENGTH), ` ${"x".repeat(MAX_MESSAGE_LENGTH - 2)} `]) {
+      const response = await post(text);
+      assert.equal(response.status, 202);
+      await response.json();
+    }
+    for (const text of ["x".repeat(MAX_MESSAGE_LENGTH + 1), ` ${"x".repeat(MAX_MESSAGE_LENGTH - 1)} `]) {
+      const response = await post(text);
+      assert.equal(response.status, 400);
+      assert.deepEqual(await response.json(), { error: "Message text is required and must be within the supported size limit." });
+    }
+
+    const runnerPaddedOverRaw = ` ${"x".repeat(MAX_MESSAGE_LENGTH)} `;
+    assert.ok(runnerPaddedOverRaw.length > MAX_MESSAGE_LENGTH);
+    const entry = await runner.talkToAgent("master", runnerPaddedOverRaw);
+    assert.equal(entry.text.length, MAX_MESSAGE_LENGTH);
+    await assert.rejects(runner.talkToAgent("master", "x".repeat(MAX_MESSAGE_LENGTH + 1)), /Message exceeds the local service size limit\./);
+  } finally {
+    await dashboard.close();
+    await runner.close();
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("provider catalogues cache success for the runner lifetime and retry failures", async () => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "nemo-model-catalog-cache-"));
+  let claudeLookups = 0;
+  let codexLookups = 0;
+  const claude = fakeRuntime("claude");
+  const codex = fakeRuntime("codex");
+  claude.listModels = async () => {
+    claudeLookups++;
+    if (claudeLookups === 1) throw new Error("temporary catalogue failure");
+    return { defaultModel: "claude-sonnet-5-5", models: [
+      { value: "sonnet", displayName: "Sonnet", resolvedModel: "claude-sonnet-5-5" },
+      { value: "fable", displayName: "Fable", resolvedModel: "claude-fable-5-2" },
+      { value: "opus", displayName: "Opus", resolvedModel: "claude-opus-5-5" },
+      { value: "haiku", displayName: "Haiku", resolvedModel: "claude-haiku-5-5" },
+    ] };
+  };
+  codex.listModels = async () => {
+    codexLookups++;
+    return { defaultModel: "gpt-6.2-sol", models: [{ value: "gpt-6.2-sol", displayName: "GPT-6.2 Sol" }] };
+  };
+  const runner = new NemoRunner({ dataDirectory: root, runtimes: { claude, codex } });
+  try {
+    await runner.start();
+    assert.deepEqual(await runner.providerModelDisplayInfo(), {
+      defaults: { claude: null, codex: "gpt-6.2-sol" },
+      names: { claude: {}, codex: { "gpt-6.2-sol": "GPT-6.2 Sol" } },
+    });
+    assert.deepEqual(await runner.providerModelDisplayInfo(), {
+      defaults: { claude: "claude-sonnet-5-5", codex: "gpt-6.2-sol" },
+      names: { claude: {
+        sonnet: "Sonnet 5.5", "claude-sonnet-5-5": "Sonnet 5.5",
+        fable: "Fable 5.2", "claude-fable-5-2": "Fable 5.2",
+        opus: "Opus 5.5", "claude-opus-5-5": "Opus 5.5",
+        haiku: "Haiku 5.5", "claude-haiku-5-5": "Haiku 5.5",
+      }, codex: { "gpt-6.2-sol": "GPT-6.2 Sol" } },
+    });
+    await runner.listProviderModels("claude");
+    await runner.listProviderModels("codex");
+    assert.equal(claudeLookups, 2);
+    assert.equal(codexLookups, 1);
+  } finally { await runner.close(); await rm(root, { recursive: true, force: true }); }
+});
+
+test("dashboard serves state and requires same-origin session authorization for changes", async () => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "nemo-dashboard-http-"));
+  const codexRuns: TurnOptions[] = [];
+  const nativeErrors: string[] = [];
+  const runner = new NemoRunner({ dataDirectory: root, runtimes: { claude: fakeRuntime("claude"), codex: fakeRuntime("codex", options => codexRuns.push(options)) },
+    onError: (_agent, error) => nativeErrors.push(error.message),
+    prepareRuntimeConfig: async () => ({ mcpConfigPath: "mcp", hookConfigPath: "hook", mcpServerPath: "server", guardHookPath: "guard",
+      ipcEndpoint: "endpoint", agentToken: "token", privateConfigRoot: "private", guardEvidencePath: "evidence", codexGuardStatePath: "state" }) });
+  const dashboard = new NemoDashboard(runner);
+  try {
+    await runner.start();
+    runner.store.createAgent({ id: "master", name: "master", provider: "claude", role: "master", teamId: null, workspace: root, providerConversationId: null, permissionProfile: "command" });
+    runner.store.createAgent({ id: "legacy-chat", name: "Legacy chat", provider: "claude", role: "worker", teamId: null, workspace: root, providerConversationId: null, permissionProfile: "command" });
+    const legacySetup = new Database(path.join(root, "nemo.sqlite"));
+    legacySetup.prepare("UPDATE agents SET conversation_id = ? WHERE id = ?").run("old-native-session", "legacy-chat");
+    legacySetup.prepare("INSERT INTO messages (sender_id, recipient_id, text) VALUES (?, ?, ?)").run("master", "legacy-chat", "Retained legacy record.");
+    legacySetup.close();
+    await dashboard.start();
+    const home = await fetch(dashboard.url);
+    const page = await home.text();
+    const token = /<meta name="nemo-session" content="([A-Za-z0-9_-]+)">/.exec(page)?.[1];
+    assert.ok(token);
+    const unsupportedHistory = await fetch(new URL("api/agents/legacy-chat/talk", dashboard.url));
+    assert.equal(unsupportedHistory.status, 409);
+    assert.match((await unsupportedHistory.json() as { error: string }).error, /existing chat.*legacy SQLite history is retained/i);
+    const retainedLegacy = new Database(path.join(root, "nemo.sqlite"));
+    assert.equal((retainedLegacy.prepare("SELECT COUNT(*) AS count FROM messages WHERE recipient_id = ?").get("legacy-chat") as { count: number }).count, 1);
+    retainedLegacy.close();
+    assert.match(home.headers.get("content-security-policy") ?? "", /script-src 'self' 'nonce-[A-Za-z0-9_-]+'/);
+    assert.match(page, /"three\/addons\/":"\/vendor\/three\/examples\/jsm\/"/);
+    assert.match(page, /<script type="module" src="\/dashboard\.js"><\/script>/);
+    assert.match(page, /rel="icon" type="image\/png" sizes="16x16" href="\/icons\/nemo-helmet-16\.png"/);
+    assert.match(page, /rel="icon" type="image\/png" sizes="32x32" href="\/icons\/nemo-helmet-32\.png"/);
+    assert.match(page, /src="\/icons\/nemo-helmet-header-1x\.png" srcset="\/icons\/nemo-helmet-header-2x\.png 2x"/);
+    for (const [iconPath, size] of [
+      ["icons/nemo-helmet-16.png", 16], ["icons/nemo-helmet-32.png", 32],
+      ["icons/nemo-helmet-header-1x.png", 30], ["icons/nemo-helmet-header-2x.png", 60],
+    ] as const) {
+      const iconResponse = await fetch(new URL(iconPath, dashboard.url));
+      assert.equal(iconResponse.status, 200);
+      assert.equal(iconResponse.headers.get("content-type"), "image/png");
+      const bytes = Buffer.from(await iconResponse.arrayBuffer());
+      assert.deepEqual(bytes.subarray(0, 8), Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]));
+      assert.equal(bytes.readUInt32BE(16), size);
+      assert.equal(bytes.readUInt32BE(20), size);
+    }
+    const client = await fetch(new URL("dashboard.js", dashboard.url));
+    assert.equal(client.status, 200);
+    assert.match(await client.text(), /renderMarkdown/);
+    const settings = await fetch(new URL("dashboard-settings.js", dashboard.url));
+    assert.equal(settings.status, 200);
+    assert.equal(settings.headers.get("content-type"), "text/javascript; charset=utf-8");
+    assert.match(await settings.text(), /class DashboardSettings/);
+    const composerDrafts = await fetch(new URL("composer-drafts.js", dashboard.url));
+    assert.equal(composerDrafts.status, 200);
+    assert.equal(composerDrafts.headers.get("content-type"), "text/javascript; charset=utf-8");
+    assert.match(await composerDrafts.text(), /class ComposerDraftState/);
+    assert.equal((await fetch(new URL("model-display.js", dashboard.url))).status, 200);
+    assert.equal((await fetch(new URL("harness.js", dashboard.url))).status, 200);
+    assert.equal((await fetch(new URL("dashboard-model-options.js", dashboard.url))).status, 200);
+    assert.equal((await fetch(new URL("model-viewer.js", dashboard.url))).status, 200);
+    assert.equal((await fetch(new URL("vendor/three/build/three.module.js", dashboard.url))).status, 200);
+    assert.equal((await fetch(new URL("vendor/three/examples/jsm/loaders/STLLoader.js", dashboard.url))).status, 200);
+    const stateResponse = await fetch(new URL("api/state", dashboard.url));
+    const state = await stateResponse.json() as { counts: { total: number; idle: number }; plans: { claude: { available: boolean } }; conversations?: unknown; messages?: unknown; roles: Array<{ key: string }> };
+    assert.deepEqual(state.counts, { total: 2, working: 0, finished: 0, idle: 2 });
+    assert.equal(state.plans.claude.available, false);
+    assert.equal("conversations" in state, false);
+    assert.equal("messages" in state, false);
+    assert.deepEqual(state.roles.map(role => role.key), ["nemo-control", "team-lead", "default-worker"]);
+
+    const missingConversation = await fetch(new URL("api/agents/missing/talk", dashboard.url));
+    assert.equal(missingConversation.status, 404);
+
+    const talk = await fetch(new URL("api/agents/master/talk", dashboard.url), { method: "POST", headers: {
+      "Content-Type": "application/json", Origin: new URL(dashboard.url).origin, "X-Nemo-Session": token,
+    }, body: JSON.stringify({ text: "Continue the review." }) });
+    assert.equal(talk.status, 202, await talk.clone().text());
+    const accepted = (await talk.json() as { entry: { role: string; text: string; status: string } }).entry;
+    assert.deepEqual([accepted.role, accepted.text, accepted.status], ["user", "Continue the review.", "working"]);
+    await waitUntil(() => runner.store.getAgent("master")?.status === "idle" || nativeErrors.length > 0);
+    assert.deepEqual(nativeErrors, []);
+    const legacy = new Database(path.join(root, "nemo.sqlite"));
+    legacy.prepare("INSERT INTO messages (sender_id, recipient_id, text) VALUES (?, ?, ?)").run("master", "master", "Direct-message history.");
+    legacy.close();
+    const conversationResponse = await fetch(new URL("api/agents/master/talk", dashboard.url));
+    assert.equal(conversationResponse.status, 200);
+    const conversation = await conversationResponse.json() as { agentId: string; items: Array<{ kind: string; entry?: { role: string; text: string; status: string }; message?: { text: string } }>; nextCursor: string | null };
+    assert.equal(conversation.agentId, "master");
+    assert.deepEqual(conversation.items.filter(item => item.kind === "entry").map(item => [item.entry?.role, item.entry?.text]), [
+      ["user", "Continue the review."], ["assistant", "offline turn"],
+    ]);
+    assert.equal(conversation.items[0]?.entry?.status, "complete");
+    assert.deepEqual(conversation.items.filter(item => item.kind === "message").map(item => item.message?.text), [],
+      "legacy SQLite message rows are not used as a transcript fallback");
+    assert.equal(conversation.nextCursor, null);
+    const invalidCursor = await fetch(new URL("api/agents/master/talk?cursor=not-a-cursor", dashboard.url));
+    assert.equal(invalidCursor.status, 400);
+
+    await writeFile(path.join(root, "model.bin"), Buffer.from([9, 8, 7]));
+    await writeFile(path.join(root, "model.gltf"), JSON.stringify({ asset: { version: "2.0" }, buffers: [{ uri: "model.bin", byteLength: 3 }] }));
+    const artifact = await publishWorkspaceArtifact(runner.store.getAgent("master")!, "model.gltf", root, runner.store);
+    const stored = runner.store.getArtifact(artifact.id)!;
+    assert.deepEqual(await readFile(path.join(path.dirname(stored.storagePath), "files", "model.bin")), Buffer.from([9, 8, 7]));
+    const resource = await fetch(new URL(`api/artifacts/${artifact.id}/files/model.bin`, dashboard.url));
+    assert.equal(resource.status, 200, await resource.clone().text());
+    assert.deepEqual(Buffer.from(await resource.arrayBuffer()), Buffer.from([9, 8, 7]));
+    await writeFile(path.join(root, "active.html"), "<script>parent.document.body.textContent='changed'</script>");
+    const activeArtifact = await publishWorkspaceArtifact(runner.store.getAgent("master")!, "active.html", root, runner.store);
+    const activeResponse = await fetch(new URL(`api/artifacts/${activeArtifact.id}/content`, dashboard.url));
+    assert.match(activeResponse.headers.get("content-security-policy") ?? "", /sandbox/);
+    assert.equal(activeResponse.headers.get("x-content-type-options"), "nosniff");
+
+    const unauthorized = await fetch(new URL("api/teams", dashboard.url), { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ name: "No" }) });
+    assert.equal(unauthorized.status, 403);
+    const created = await fetch(new URL("api/teams", dashboard.url), { method: "POST", headers: {
+      "Content-Type": "application/json", Origin: new URL(dashboard.url).origin, "X-Nemo-Session": token,
+    }, body: JSON.stringify({ name: "Team A" }) });
+    assert.equal(created.status, 201);
+    const teamId = (await created.json() as { id: string; name: string }).id;
+    runner.store.updateBuiltinRole({ key: "default-worker", claudeModel: "claude-role-model", codexModel: "codex-role-model", instructions: "" });
+    const spawnHeaders = { "Content-Type": "application/json", Origin: new URL(dashboard.url).origin, "X-Nemo-Session": token };
+    const duplicate = await fetch(new URL("api/teams", dashboard.url), { method: "POST", headers: spawnHeaders,
+      body: JSON.stringify({ name: " Team A " }) });
+    assert.equal(duplicate.status, 409);
+    assert.deepEqual(await duplicate.json(), { error: "A team with that name already exists." });
+    assert.deepEqual(runner.store.listTeams().map(team => team.id), [teamId]);
+    const missingRoleAndModel = await fetch(new URL("api/agents", dashboard.url), { method: "POST", headers: spawnHeaders,
+      body: JSON.stringify({ name: "missing-choice", provider: "claude", teamId, workspace: root, prompt: "Do work" }) });
+    assert.equal(missingRoleAndModel.status, 400);
+    assert.match(await missingRoleAndModel.text(), /Set a role or model/);
+    runner.store.saveCustomRole({ key: "research-worker", name: "Research Worker", claudeModel: "claude-research", codexModel: "codex-research", instructions: "Use reproducible evidence." });
+    const spawn = async (role: "lead" | "worker", provider: Provider, name: string, targetTeamId = teamId) => await fetch(new URL("api/agents", dashboard.url), { method: "POST", headers: {
+      "Content-Type": "application/json", Origin: new URL(dashboard.url).origin, "X-Nemo-Session": token,
+    }, body: JSON.stringify({ name, provider, role, teamId: targetTeamId, workspace: root, prompt: `Work for ${name}` }) });
+    const leadResponse = await spawn("lead", "claude", "lead-a");
+    assert.equal(leadResponse.status, 201, await leadResponse.clone().text());
+    const lead = await leadResponse.json() as { id: string };
+    const workerResponse = await spawn("worker", "codex", "worker-a");
+    assert.equal(workerResponse.status, 201, await workerResponse.clone().text());
+    const worker = await workerResponse.json() as { id: string; assignedRole: string; model: string | null };
+    const otherTeam = runner.createDashboardTeam("Team B");
+    const duplicateSeat = await spawn("lead", "claude", " worker-a ", otherTeam.id);
+    assert.equal(duplicateSeat.status, 409);
+    assert.deepEqual(await duplicateSeat.json(), { error: "A seat with that name already exists." });
+    assert.equal(runner.store.getTeam(otherTeam.id)?.leadId, null);
+    assert.equal(worker.assignedRole, "default-worker");
+    assert.equal(worker.model, "codex-role-model");
+    const preferenceUrl = new URL(`api/agents/${worker.id}/preferences`, dashboard.url);
+    const updatePreferences = (body: unknown) => fetch(preferenceUrl, { method: "POST", headers: spawnHeaders, body: JSON.stringify(body) });
+    const disallowedRole = await updatePreferences({ assignedRole: "nemo-control" });
+    assert.equal(disallowedRole.status, 400);
+    assert.match(await disallowedRole.text(), /not available for this agent position/);
+    assert.equal(runner.store.getAgent(worker.id)?.assignedRole, "default-worker");
+    const explicitPreference = await updatePreferences({ model: "codex-user-selected" });
+    assert.equal(explicitPreference.status, 200, await explicitPreference.clone().text());
+    const explicitlyModeled = await explicitPreference.json() as { model: string; modelOverride: boolean };
+    assert.equal(explicitlyModeled.model, "codex-user-selected");
+    assert.equal(explicitlyModeled.modelOverride, true);
+    const customRole = await updatePreferences({ assignedRole: "research-worker" });
+    assert.equal(customRole.status, 200, await customRole.clone().text());
+    const customRoleAgent = await customRole.json() as { assignedRole: string; model: string; modelOverride: boolean };
+    assert.deepEqual([customRoleAgent.assignedRole, customRoleAgent.model, customRoleAgent.modelOverride], ["research-worker", "codex-user-selected", true]);
+    const useRoleModel = await updatePreferences({ model: null });
+    assert.equal(useRoleModel.status, 200, await useRoleModel.clone().text());
+    const roleMode = await useRoleModel.json() as { model: string; modelOverride: boolean };
+    assert.deepEqual([roleMode.model, roleMode.modelOverride], ["codex-research", false]);
+    const savedProjectRoot = path.join(root, "configured-project-root");
+    runner.store.setProjectRoot(savedProjectRoot);
+    const modelOnlyResponse = await fetch(new URL("api/agents", dashboard.url), { method: "POST", headers: spawnHeaders,
+      body: JSON.stringify({ name: "model-only", provider: "codex", model: "codex-only-model", teamId, prompt: "Use this model" }) });
+    assert.equal(modelOnlyResponse.status, 201, await modelOnlyResponse.clone().text());
+    const modelOnly = await modelOnlyResponse.json() as { assignedRole: string; model: string | null; workspace: string };
+    assert.equal(modelOnly.assignedRole, "default-worker");
+    assert.equal(modelOnly.model, "codex-only-model");
+    assert.equal(modelOnly.workspace, savedProjectRoot);
+    const roleModelResponse = await fetch(new URL("api/agents", dashboard.url), { method: "POST", headers: spawnHeaders,
+      body: JSON.stringify({ name: "researcher", provider: "codex", role: "research-worker", teamId, workspace: root, prompt: "Research" }) });
+    assert.equal(roleModelResponse.status, 201, await roleModelResponse.clone().text());
+    const roleModel = await roleModelResponse.json() as { id: string; assignedRole: string; model: string | null };
+    assert.equal(roleModel.assignedRole, "research-worker");
+    assert.equal(roleModel.model, "codex-research");
+    const roleAgentId = roleModel.id;
+    await waitUntil(() => codexRuns.filter(options => options.agentId === roleAgentId).length === 2);
+    const [startup, work] = codexRuns.filter(options => options.agentId === roleAgentId);
+    assert.match(startup!.roleInstruction!, /^You are a Nemo worker/);
+    assert.match(startup!.roleInstruction!, /Use reproducible evidence\.$/);
+    assert.match(startup!.prompt, /Respond with READY/);
+    assert.doesNotMatch(startup!.prompt, /Message from/);
+    assert.match(work!.prompt, /Message from/);
+    const explicitModelResponse = await fetch(new URL("api/agents", dashboard.url), { method: "POST", headers: spawnHeaders,
+      body: JSON.stringify({ name: "worker-override", provider: "codex", role: "research-worker", model: "codex-explicit-model", teamId, workspace: root, prompt: "Use the explicit model" }) });
+    assert.equal(explicitModelResponse.status, 201, await explicitModelResponse.clone().text());
+    const explicitModel = await explicitModelResponse.json() as { assignedRole: string; model: string | null };
+    assert.equal(explicitModel.assignedRole, "research-worker");
+    assert.equal(explicitModel.model, "codex-explicit-model");
+    await waitUntil(() => runner.store.getAgent(worker.id)?.status === "idle");
+    const workerHistory = await runner.conversationHistoryPage(worker.id);
+    assert.ok(workerHistory.items.some(item => item.kind === "entry" && item.entry.role === "assistant" && item.entry.text === "offline turn"));
+    const stop = await fetch(new URL(`api/agents/${worker.id}/stop`, dashboard.url), { method: "POST", headers: {
+      "Content-Type": "application/json", Origin: new URL(dashboard.url).origin, "X-Nemo-Session": token,
+    }, body: "{}" });
+    assert.equal(stop.status, 200);
+    assert.equal(runner.store.getAgent(lead.id)?.role, "lead");
+    assert.equal(runner.store.getAgent(worker.id)?.status, "finished");
+  } finally {
+    await dashboard.close(); await runner.close(); await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("Codex guard setup failure returns the agent to retryable idle and exposes lastError", async () => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "nemo-dashboard-guard-failure-"));
+  const message = `Codex guard setup refused workspace outside Nemo's workspace: ${path.join(root, "outside")}`;
+  const runner = new NemoRunner({ dataDirectory: root, runtimes: { claude: fakeRuntime("claude"), codex: fakeRuntime("codex", () => { throw new CodexGuardUnavailableError(message); }) } });
+  const dashboard = new NemoDashboard(runner);
+  try {
+    await runner.start();
+    const agent = runner.store.createAgent({ id: "codex", name: "codex-worker", provider: "codex", role: "worker", teamId: null, workspace: root, providerConversationId: null, permissionProfile: "command" });
+    await assert.rejects(runner.runAgent(agent, "Try the turn"), /Codex guard setup refused/);
+    assert.equal(runner.store.getAgent(agent.id)?.status, "idle");
+    await dashboard.start();
+    const response = await fetch(new URL("api/state", dashboard.url));
+    const state = await response.json() as { agents: Array<{ id: string; lastError: string | null }> };
+    assert.equal(state.agents.find(item => item.id === agent.id)?.lastError, message);
+  } finally { await dashboard.close(); await runner.close(); await rm(root, { recursive: true, force: true }); }
+});
+
+test("missing and unreadable Codex workspaces leave agents idle with path-specific lastError", async () => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "nemo-dashboard-workspace-errors-"));
+  const unreadable = path.join(root, "unreadable");
+  const runner = new NemoRunner({ dataDirectory: path.join(root, "data"), runtimes: { claude: fakeRuntime("claude"), codex: fakeRuntime("codex") } });
+  const dashboard = new NemoDashboard(runner);
+  try {
+    await runner.start();
+    await mkdir(unreadable);
+    const master = runner.store.createAgent({ id: "master", name: "Nemo Control", provider: "codex", role: "master", teamId: null, workspace: root, providerConversationId: null, permissionProfile: "command", assignedRole: "nemo-control" });
+    await dashboard.start();
+    await chmod(unreadable, 0);
+    for (const [id, workspace] of [["missing", path.join(root, "missing")], ["unreadable", unreadable]] as const) {
+      const agent = runner.store.createAgent({ id, name: id, provider: "codex", role: "worker", teamId: null, workspace, providerConversationId: null, permissionProfile: "command", assignedRole: "default-worker" });
+      await assert.rejects(runner.runAgent(agent, "Try the turn"), /Codex guard setup failed/);
+      assert.equal(runner.store.getAgent(id)?.status, "idle");
+      const response = await fetch(new URL("api/state", dashboard.url));
+      const state = await response.json() as { agents: Array<{ id: string; lastError: string | null }> };
+      assert.match(state.agents.find(item => item.id === id)?.lastError ?? "", new RegExp(workspace.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")));
+    }
+  } finally {
+    await chmod(unreadable, 0o700).catch(() => {});
+    await dashboard.close(); await runner.close(); await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("decommission hides a seat from the dashboard and an authorized agent can resurrect it", async () => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "nemo-resurrect-"));
+  const turns: TurnOptions[] = [];
+  const runner = new NemoRunner({ dataDirectory: root, runtimes: { claude: fakeRuntime("claude", turn => turns.push(turn)) } });
+  const dashboard = new NemoDashboard(runner, 0);
+  try {
+    await runner.start();
+    await dashboard.start();
+    const sender = runner.store.createAgent({ id: "control", name: "Nemo Control", provider: "claude", role: "master", teamId: null, workspace: root, providerConversationId: "control-conversation", permissionProfile: "command" });
+    const team = runner.store.createTeam("demo", "Demo");
+    const agent = runner.store.createTeamLead({ id: "lead", name: "Demo Lead", provider: "claude", role: "lead", teamId: team.id, workspace: root, providerConversationId: "claude-conversation", permissionProfile: "command" });
+    const legacy = new Database(path.join(root, "nemo.sqlite"));
+    const historical = legacy.prepare("INSERT INTO messages (sender_id, recipient_id, text) VALUES (?, ?, ?)").run(sender.id, agent.id, "Unconfirmed task");
+    legacy.close();
+    const page = await (await fetch(dashboard.url)).text();
+    const token = /<meta name="nemo-session" content="([^"]+)">/.exec(page)?.[1];
+    assert.ok(token);
+    const post = (action: string) => fetch(new URL(`api/agents/${agent.id}/${action}`, dashboard.url), {
+      method: "POST", body: "{}", headers: { "Content-Type": "application/json", Origin: new URL(dashboard.url).origin, "X-Nemo-Session": token },
+    });
+    const agentToken = runner.ipc.registerAgent(sender.id);
+    const resurrect = () => callLocalService(runner.endpoint, agentToken, sender.id, "resurrect_agent", { agentId: agent.id });
+    await assert.rejects(resurrect(), /Only a stopped Nemo agent/);
+    assert.equal((await post("stop")).status, 200);
+    assert.equal(runner.store.getAgent(agent.id)?.status, "finished");
+    const hidden = await (await fetch(new URL("api/state", dashboard.url))).json() as DashboardState;
+    assert.equal(hidden.agents.some(item => item.id === agent.id), false);
+    assert.equal(hidden.teams.some(item => item.id === team.id), false);
+    const visibleToControl = await callLocalService(runner.endpoint, agentToken, sender.id, "list_agents") as Array<{ id: string }>;
+    assert.ok(visibleToControl.some(item => item.id === agent.id));
+    await resurrect();
+    await waitUntil(() => turns.length === 1 && runner.store.getAgent(agent.id)?.status === "idle");
+    assert.equal(turns[0]!.conversationId, "claude-conversation");
+    assert.doesNotMatch(turns[0]!.prompt, /Unconfirmed task/);
+    const history = new Database(path.join(root, "nemo.sqlite"), { readonly: true });
+    try { assert.equal((history.prepare("SELECT text FROM messages WHERE id = ?").get(Number(historical.lastInsertRowid)) as { text: string })?.text, "Unconfirmed task"); }
+    finally { history.close(); }
+  } finally {
+    await dashboard.close();
+    await runner.close();
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+function fakeRuntime(provider: Provider, onRun?: (options: TurnOptions) => void): RuntimeAdapter {
+  const sessions = new Map<string, TurnOptions>();
+  const histories = new Map<string, NativeHistoryItem[]>();
+  let turnNumber = 0;
+  return {
+    provider,
+    async runTurn(options: TurnOptions): Promise<TurnResult> {
+      onRun?.(options);
+      const conversationId = options.conversationId ?? `${provider}-conversation-${options.agentId}`;
+      sessions.set(options.agentId, { ...options, conversationId });
+      return { turnId: `${provider}-turn-${++turnNumber}`, conversationId, text: "offline turn", usage: null,
+        plan: { available: false, reason: "offline test", status: null, utilizationPercent: null, updatedAt: null, windows: [] },
+        guardEvidence: { evaluations: 0, denials: 0, failures: 0 }, exitCode: 0 };
+    },
+    async openSession(options, onStatus) {
+      const conversationId = options.conversationId ?? `${provider}-conversation-${options.agentId}`;
+      sessions.set(options.agentId, { ...options, conversationId }); onStatus?.("idle"); return "idle";
+    },
+    async submitMessage(agentId, text, _onToolCall, clientMessageId) {
+      const options = sessions.get(agentId);
+      if (!options) throw new Error("No fake session is open.");
+      const messageId = clientMessageId ?? `${provider}-${Date.now()}`;
+      const completion = this.runTurn({ ...options, prompt: text }).then(result => {
+        const history = histories.get(result.conversationId) ?? [];
+        const delivered = parseNemoInboundMessage(text, messageId);
+        history.push({ id: `${result.turnId}:user`, sessionId: result.conversationId, role: "user", kind: "message",
+          text: delivered?.text ?? text, createdAtMs: Date.now(), toolCall: null, clientMessageId: messageId,
+          ...(delivered ? { delivery: delivered.marker } : {}) });
+        history.push({ id: `${result.turnId}:assistant`, sessionId: result.conversationId, role: "assistant", kind: "message",
+          text: result.text, createdAtMs: Date.now() + 1, toolCall: null });
+        histories.set(result.conversationId, history);
+        return result;
+      });
+      return { clientMessageId: messageId, nativeSessionId: options.conversationId ?? `${provider}-conversation-${agentId}`, completion };
+    },
+    async readHistoryPage(sessionId, _workspace, cursor = null, pageSize = 100) {
+      const history = histories.get(sessionId) ?? [];
+      const end = cursor === null ? history.length : Number(cursor);
+      const start = Math.max(0, end - pageSize);
+      return { items: history.slice(start, end), nextCursor: start > 0 ? String(start) : null };
+    },
+    async stop(agentId) { sessions.delete(agentId); }, hasLiveSession(agentId) { return sessions.has(agentId); }, async close() {},
+  };
+}
+
+async function waitUntil(predicate: () => boolean): Promise<void> {
+  const deadline = Date.now() + 3000;
+  while (!predicate()) {
+    if (Date.now() >= deadline) throw new Error("Timed out waiting for the offline dashboard agent turn.");
+    await new Promise(resolve => setTimeout(resolve, 5));
+  }
+}
+
+async function nextSseEvent(reader: ReadableStreamDefaultReader<Uint8Array>, buffer: { value: string }): Promise<unknown> {
+  while (!buffer.value.includes("\n\n")) {
+    const next = await reader.read();
+    if (next.done) throw new Error("Dashboard SSE stream ended before the next event.");
+    buffer.value += new TextDecoder().decode(next.value, { stream: true });
+  }
+  const separator = buffer.value.indexOf("\n\n");
+  const frame = buffer.value.slice(0, separator);
+  buffer.value = buffer.value.slice(separator + 2);
+  const data = frame.split("\n").find(line => line.startsWith("data: "))?.slice(6);
+  if (!data) throw new Error("Dashboard SSE frame has no data field.");
+  return JSON.parse(data) as unknown;
+}

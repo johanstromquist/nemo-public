@@ -1,0 +1,16 @@
+WEBVTT
+
+00:00:02.700 --> 00:00:05.920
+Open the Workspace Inspector and choose Usage.
+
+00:00:06.560 --> 00:00:11.860
+After a turn, the provider may report input,
+output, cache reads, and cache writes.
+
+00:00:13.120 --> 00:00:16.060
+Plan limits are shown when the provider
+supplies them.
+
+00:00:17.100 --> 00:00:20.220
+The token totals here describe this run of
+Nemo.

@@ -1,0 +1,496 @@
+import Database from "better-sqlite3";
+import { mkdirSync } from "node:fs";
+import path from "node:path";
+import type { AgentRecord, AgentRole, ArtifactRecord, NativeMessageLocator, NativeSessionReference, Provider, RoleDefinition, RoleKind, TeamRecord } from "./types.js";
+import { canAssignRoleToAgent, modelForRole } from "./roles.js";
+import { initializeStoreSchema } from "./store-schema.js";
+
+/** Signals that the requested team name is already in use. */
+export class DuplicateTeamNameError extends Error {
+  constructor() {
+    super("A team with that name already exists.");
+  }
+}
+
+/** Signals that the requested seat name is already in use. */
+export class DuplicateAgentNameError extends Error {
+  constructor() {
+    super("A seat with that name already exists.");
+  }
+}
+
+/** Internal store record retaining the private path used to serve an artefact. */
+export interface StoredArtifact extends ArtifactRecord { storagePath: string; }
+type AgentCreateInput = Omit<AgentRecord, "status" | "finishedReason" | "parentId" | "assignedRole" | "model" | "reportedModel" | "modelOverride">
+  & Partial<Pick<AgentRecord, "assignedRole" | "model" | "reportedModel" | "modelOverride">>;
+const masterAgentIdQuery = "SELECT id FROM agents WHERE role = 'master' ORDER BY created_at, name, id LIMIT 1";
+
+// The team table owns worker supervision, so team moves and lead changes take effect on the next read.
+const agentSelect = `SELECT agents.*, CASE agents.role
+  WHEN 'lead' THEN (${masterAgentIdQuery})
+  WHEN 'worker' THEN (SELECT lead_id FROM teams WHERE id = agents.team_id)
+  END AS effective_parent_id FROM agents`;
+
+export const MESSAGE_PAGE_SIZE = 100;
+
+export function isDecommissioned(agent: AgentRecord | undefined): boolean {
+  return agent?.status === "finished" && ["Decommissioned", "Stopped by dashboard", "Stopped by Nemo agent"].includes(agent.finishedReason ?? "");
+}
+
+/** Persists Nemo seat state, native references, and notifications for committed writes. */
+export class AgentStore {
+  private readonly db: Database.Database;
+  private readonly listeners = new Set<(changedAgentId?: string) => void>();
+  private notificationDepth = 0;
+  private readonly pendingChanges = new Set<string>();
+  private pendingGlobalChange = false;
+
+  constructor(filename: string) {
+    mkdirSync(path.dirname(filename), { recursive: true });
+    this.db = new Database(filename);
+    this.db.pragma("journal_mode = WAL");
+    this.db.pragma("foreign_keys = ON");
+    initializeStoreSchema(this.db);
+  }
+
+  /** Subscribes to committed writes. Notifications include an agent ID when scoped and omit it for global changes. */
+  subscribe(listener: (changedAgentId?: string) => void): () => void {
+    this.listeners.add(listener);
+    return () => this.listeners.delete(listener);
+  }
+
+  notifyAgentChanged(agentId: string): void { this.publish(agentId); }
+
+  private publish(changedAgentId?: string): void {
+    if (this.notificationDepth) {
+      if (changedAgentId === undefined) this.pendingGlobalChange = true;
+      else this.pendingChanges.add(changedAgentId);
+      return;
+    }
+    for (const listener of this.listeners) {
+      try { listener(changedAgentId); } catch { /* observers cannot invalidate a committed store write */ }
+    }
+  }
+
+  private batch<T>(work: () => T): T {
+    this.notificationDepth++;
+    try {
+      const result = work();
+      this.notificationDepth--;
+      if (this.notificationDepth === 0) this.flushNotifications();
+      return result;
+    } catch (error) {
+      this.notificationDepth--;
+      if (this.notificationDepth === 0) { this.pendingChanges.clear(); this.pendingGlobalChange = false; }
+      throw error;
+    }
+  }
+
+  private flushNotifications(): void {
+    if (this.pendingGlobalChange) this.publish();
+    else for (const id of this.pendingChanges) this.publish(id);
+    this.pendingChanges.clear();
+    this.pendingGlobalChange = false;
+  }
+
+  /** Creates a seat with a name unique across the installation. */
+  createAgent(agent: AgentCreateInput): AgentRecord {
+    const assignedRole = agent.role === "master" ? "nemo-control" : agent.role === "lead" ? "team-lead" : agent.assignedRole ?? "default-worker";
+    const model = agent.model ?? null;
+    const result = this.db.prepare(`INSERT INTO agents
+      (id, name, provider, role, team_id, workspace, status, conversation_id, permission_profile, assigned_role, model, model_override)
+      VALUES (@id, @name, @provider, @role, @teamId, @workspace, 'idle', @providerConversationId, @permissionProfile, @assignedRole, @model, @modelOverride)
+      ON CONFLICT(name) DO NOTHING`)
+      .run({ ...agent, name: agent.name.trim(), assignedRole, model, modelOverride: agent.modelOverride ? 1 : 0 });
+    if (result.changes === 0) throw new DuplicateAgentNameError();
+    if (agent.providerConversationId) this.recordNativeSession(agent.id, agent.provider, agent.providerConversationId, agent.workspace);
+    this.publish(agent.id);
+    return this.getAgent(agent.id)!;
+  }
+
+  createTeamLead(agent: AgentCreateInput): AgentRecord {
+    const teamId = agent.teamId;
+    if (agent.role !== "lead" || !teamId) throw new Error("A team lead must be assigned to a team.");
+    return this.batch(() => this.db.transaction(() => {
+      this.createAgent(agent);
+      this.setTeamLead(teamId, agent.id);
+      return this.getAgent(agent.id)!;
+    })());
+  }
+
+  createSpawnedAgent(agent: AgentCreateInput): AgentRecord {
+    if (agent.role === "lead") return this.createTeamLead(agent);
+    if (agent.role !== "worker") throw new Error("Only team leads and workers can be spawned.");
+    return this.createAgent(agent);
+  }
+
+  /** Creates an unassigned team and rejects a name already in use. */
+  createTeam(id: string, name: string): TeamRecord {
+    const trimmedName = name.trim();
+    if (!trimmedName) throw new Error("Team name is required.");
+    const result = this.db.prepare("INSERT INTO teams (id, name) VALUES (?, ?) ON CONFLICT(name) DO NOTHING").run(id, trimmedName);
+    if (result.changes === 0) throw new DuplicateTeamNameError();
+    this.publish();
+    return { id, name: trimmedName, leadId: null };
+  }
+
+  listRoleDefinitions(): RoleDefinition[] {
+    return (this.db.prepare("SELECT role_key, name, kind, claude_model, codex_model, instructions, default_provider FROM role_definitions ORDER BY CASE kind WHEN 'nemo-control' THEN 0 WHEN 'team-lead' THEN 1 WHEN 'default-worker' THEN 2 ELSE 3 END, name").all() as RoleDefinitionRow[]).map(roleFromRow);
+  }
+
+  getRoleDefinition(key: string): RoleDefinition | undefined {
+    const row = this.db.prepare("SELECT role_key, name, kind, claude_model, codex_model, instructions, default_provider FROM role_definitions WHERE role_key = ?").get(key) as RoleDefinitionRow | undefined;
+    return row ? roleFromRow(row) : undefined;
+  }
+
+  getProjectRoot(): string | undefined {
+    return (this.db.prepare("SELECT setting_value FROM app_settings WHERE setting_key = 'project_root'").get() as { setting_value: string } | undefined)?.setting_value;
+  }
+
+  setProjectRoot(workspace: string): void {
+    const root = workspace.trim();
+    if (!root) throw new Error("Project root is required.");
+    this.db.prepare("INSERT INTO app_settings (setting_key, setting_value) VALUES ('project_root', ?) ON CONFLICT(setting_key) DO UPDATE SET setting_value = excluded.setting_value").run(root);
+    this.publish();
+  }
+
+  saveCustomRole(role: Pick<RoleDefinition, "key" | "name" | "claudeModel" | "codexModel" | "instructions">): RoleDefinition {
+    const saved = this.batch(() => this.db.transaction(() => {
+    const current = this.getRoleDefinition(role.key);
+    this.db.prepare(`INSERT INTO role_definitions (role_key, name, kind, claude_model, codex_model, instructions, built_in)
+      VALUES (@key, @name, 'custom-worker', @claudeModel, @codexModel, @instructions, 0)
+      ON CONFLICT(role_key) DO UPDATE SET name = excluded.name, claude_model = excluded.claude_model,
+        codex_model = excluded.codex_model, instructions = excluded.instructions WHERE role_definitions.built_in = 0`).run(role);
+    const saved = this.getRoleDefinition(role.key);
+    if (!saved || saved.kind !== "custom-worker") throw new Error("Role key is reserved for a built-in role.");
+    if (current) this.propagateRoleModels(saved);
+    return saved;
+    })());
+    this.publish();
+    return saved;
+  }
+
+  deleteCustomRole(key: string): void {
+    const role = this.getRoleDefinition(key);
+    if (!role || role.kind !== "custom-worker") throw new Error("Custom worker role was not found.");
+    if ((this.db.prepare("SELECT COUNT(*) AS count FROM agents WHERE assigned_role = ?").get(key) as { count: number }).count > 0) {
+      throw new Error("This role is assigned to agents. Reassign them before removing it.");
+    }
+    this.db.prepare("DELETE FROM role_definitions WHERE role_key = ? AND built_in = 0").run(key);
+    this.publish();
+  }
+
+  updateBuiltinRole(role: Pick<RoleDefinition, "key" | "claudeModel" | "codexModel" | "instructions" | "defaultProvider">): RoleDefinition {
+    const saved = this.batch(() => this.db.transaction(() => {
+      const result = this.db.prepare(`UPDATE role_definitions SET claude_model = @claudeModel, codex_model = @codexModel, instructions = @instructions, default_provider = CASE COALESCE(@defaultProvider, default_provider)
+          WHEN 'claude' THEN CASE WHEN @claudeModel <> '' THEN 'claude' END
+          WHEN 'codex' THEN CASE WHEN @codexModel <> '' THEN 'codex' END END WHERE role_key = @key AND built_in = 1`)
+        .run({ ...role, defaultProvider: role.defaultProvider ?? null });
+      if (result.changes !== 1) throw new Error("Built-in role was not found.");
+      const saved = this.getRoleDefinition(role.key)!;
+      this.propagateRoleModels(saved);
+      return saved;
+    })());
+    this.publish();
+    return saved;
+  }
+
+  private propagateRoleModels(role: RoleDefinition): void {
+    for (const [provider, model] of [["claude", role.claudeModel], ["codex", role.codexModel]] as const) {
+      this.db.prepare("UPDATE agents SET model = ? WHERE assigned_role = ? AND provider = ? AND model_override = 0")
+        .run(model.trim() || null, role.key, provider);
+    }
+  }
+
+  setTeamLead(teamId: string, agentId: string): void {
+    const agent = this.getAgent(agentId);
+    if (!agent || agent.role !== "lead" || agent.teamId !== teamId) throw new Error("Team lead must be a lead agent assigned to this team.");
+    const result = this.db.prepare("UPDATE teams SET lead_id = ? WHERE id = ? AND lead_id IS NULL").run(agentId, teamId);
+    if (result.changes !== 1) throw new Error("Team was not found or already has a lead.");
+    this.publish(agentId);
+  }
+
+  setTeamLeadRole(teamId: string, agentId: string): TeamRecord & { memberIds: string[] } {
+    const updated = this.batch(() => this.db.transaction(() => {
+      const team = this.getTeam(teamId);
+      if (!team) throw new Error("Team was not found.");
+      const nextLead = this.getAgent(agentId);
+      if (!nextLead || nextLead.teamId !== teamId || nextLead.role === "master") throw new Error("Team lead must be a non-master agent assigned to this team.");
+      const master = this.getMaster();
+      if (!master) throw new Error("Nemo master agent is unavailable.");
+      if (team.leadId && team.leadId !== agentId) {
+        this.db.prepare("UPDATE agents SET role = 'worker', assigned_role = 'default-worker' WHERE id = ?").run(team.leadId);
+      }
+      this.db.prepare("UPDATE agents SET role = 'lead', assigned_role = 'team-lead' WHERE id = ?").run(agentId);
+      this.db.prepare("UPDATE teams SET lead_id = ? WHERE id = ?").run(agentId, teamId);
+      return this.getTeamWithMembers(teamId)!;
+    })());
+    this.publish();
+    return updated;
+  }
+
+  getMaster(): AgentRecord | undefined { return this.listAgents().find(agent => agent.role === "master"); }
+
+  getTeam(teamId: string): TeamRecord | undefined {
+    const row = this.db.prepare("SELECT id, name, lead_id FROM teams WHERE id = ?").get(teamId) as { id: string; name: string; lead_id: string | null } | undefined;
+    return row ? { id: row.id, name: row.name, leadId: row.lead_id } : undefined;
+  }
+
+  listTeams(): TeamRecord[] {
+    return (this.db.prepare("SELECT id, name, lead_id FROM teams ORDER BY created_at, name").all() as Array<{ id: string; name: string; lead_id: string | null }>).map(row => ({ id: row.id, name: row.name, leadId: row.lead_id }));
+  }
+
+  getTeamWithMembers(teamId: string): (TeamRecord & { memberIds: string[] }) | undefined {
+    const team = this.getTeam(teamId);
+    if (!team) return undefined;
+    const memberIds = (this.db.prepare("SELECT id FROM agents WHERE team_id = ? ORDER BY created_at, name").all(teamId) as Array<{ id: string }>).map(row => row.id);
+    return { ...team, memberIds };
+  }
+
+  listTeamsWithMembers(): Array<TeamRecord & { memberIds: string[] }> {
+    const teams = this.listTeams();
+    const members = new Map(teams.map(team => [team.id, [] as string[]]));
+    const rows = this.db.prepare("SELECT id, team_id FROM agents WHERE team_id IS NOT NULL ORDER BY created_at, name")
+      .all() as Array<{ id: string; team_id: string }>;
+    for (const row of rows) members.get(row.team_id)?.push(row.id);
+    return teams.map(team => ({ ...team, memberIds: members.get(team.id)! }));
+  }
+
+  listVisibleAgents(agentId: string): AgentRecord[] {
+    const agents = this.listAgents();
+    const caller = agents.find(agent => agent.id === agentId);
+    if (!caller) throw new Error("Nemo agent identity is unavailable.");
+    if (caller.role === "master") return agents;
+    const ids = new Set<string>([caller.id]);
+    if (caller.teamId) {
+      for (const agent of agents) if (agent.teamId === caller.teamId) ids.add(agent.id);
+    }
+    if (caller.parentId) ids.add(caller.parentId);
+    return agents.filter(agent => ids.has(agent.id));
+  }
+
+  recordNativeMessageLocator(locator: Pick<NativeMessageLocator, "messageId" | "senderId" | "recipientId" | "sessionId" | "createdAt">): NativeMessageLocator {
+    this.db.prepare(`INSERT OR IGNORE INTO native_message_index (message_id, sender_id, recipient_id, session_id, created_at)
+      VALUES (?, ?, ?, ?, ?)`).run(locator.messageId, locator.senderId, locator.recipientId, locator.sessionId, locator.createdAt);
+    const row = this.db.prepare("SELECT id, message_id, sender_id, recipient_id, session_id, created_at, history_scan_cursor, history_record_cursor, history_located FROM native_message_index WHERE message_id = ?")
+      .get(locator.messageId) as NativeMessageLocatorRow;
+    this.publish(locator.senderId);
+    this.publish(locator.recipientId);
+    return nativeMessageLocatorFromRow(row);
+  }
+
+  updateNativeMessageScanCursor(id: number, cursor: string | null): void {
+    this.db.prepare("UPDATE native_message_index SET history_scan_cursor = ?, history_record_cursor = NULL, history_located = 0 WHERE id = ?")
+      .run(cursor, id);
+  }
+
+  markNativeMessageLocated(id: number, cursor: string | null): void {
+    this.db.prepare("UPDATE native_message_index SET history_scan_cursor = NULL, history_record_cursor = ?, history_located = 1 WHERE id = ?")
+      .run(cursor, id);
+  }
+
+  resetNativeMessageHistoryLocator(id: number): void {
+    this.db.prepare("UPDATE native_message_index SET history_scan_cursor = NULL, history_record_cursor = NULL, history_located = 0 WHERE id = ?")
+      .run(id);
+  }
+
+  private recordNativeSession(agentId: string, provider: Provider, sessionId: string, workspace: string): void {
+    this.db.prepare("INSERT OR IGNORE INTO native_agent_sessions (agent_id, provider, session_id, workspace) VALUES (?, ?, ?, ?)")
+      .run(agentId, provider, sessionId, workspace);
+  }
+
+  nativeSessionsFor(agentId: string): NativeSessionReference[] {
+    // Insertion order is the stable cross-provider history order, independent of provider timestamps.
+    return (this.db.prepare("SELECT id, agent_id, provider, session_id, workspace, created_at FROM native_agent_sessions WHERE agent_id = ? ORDER BY id")
+      .all(agentId) as NativeSessionReferenceRow[]).map(row => ({ id: row.id, agentId: row.agent_id, provider: row.provider,
+        sessionId: row.session_id, workspace: row.workspace, createdAt: row.created_at }));
+  }
+
+  nativeMessageLocatorsPageFor(agentId: string, afterId = 0): { messages: NativeMessageLocator[]; nextCursor: number | null } {
+    const peers = this.nativeMessagePeerIds(agentId);
+    if (!peers.length) return { messages: [], nextCursor: null };
+    const placeholders = peers.map(() => "?").join(",");
+    const rows = this.db.prepare(`SELECT id, message_id, sender_id, recipient_id, session_id, created_at, history_scan_cursor, history_record_cursor, history_located FROM native_message_index
+      WHERE id > ? AND ((sender_id = ? AND recipient_id IN (${placeholders})) OR (recipient_id = ? AND sender_id IN (${placeholders})))
+      ORDER BY id LIMIT ?`).all(afterId, agentId, ...peers, agentId, ...peers, MESSAGE_PAGE_SIZE + 1) as NativeMessageLocatorRow[];
+    const hasMore = rows.length > MESSAGE_PAGE_SIZE;
+    const messages = rows.slice(0, MESSAGE_PAGE_SIZE).map(nativeMessageLocatorFromRow);
+    return { messages, nextCursor: hasMore ? messages.at(-1)!.id : null };
+  }
+
+  nativeOutgoingLocatorsPageFor(agentId: string, beforeId: number | null = null, pageSize = MESSAGE_PAGE_SIZE): {
+    messages: NativeMessageLocator[]; hasMore: boolean;
+  } {
+    const limit = Math.max(1, Math.min(MESSAGE_PAGE_SIZE, Math.floor(pageSize)));
+    const peers = this.nativeMessagePeerIds(agentId);
+    if (!peers.length) return { messages: [], hasMore: false };
+    const placeholders = peers.map(() => "?").join(",");
+    const maxRow = beforeId === null ? this.db.prepare(`SELECT MAX(id) AS id FROM native_message_index WHERE sender_id = ? AND recipient_id IN (${placeholders})`)
+      .get(agentId, ...peers) as { id: number | null } : null;
+    const endId = beforeId ?? maxRow?.id ?? 0;
+    const rows = this.db.prepare(`SELECT id, message_id, sender_id, recipient_id, session_id, created_at, history_scan_cursor, history_record_cursor, history_located FROM native_message_index
+      WHERE sender_id = ? AND recipient_id IN (${placeholders}) AND id <= ? ORDER BY id DESC LIMIT ?`)
+      .all(agentId, ...peers, endId, limit + 1) as NativeMessageLocatorRow[];
+    const hasMore = rows.length > limit;
+    const messages = rows.slice(0, limit).map(nativeMessageLocatorFromRow);
+    return { messages, hasMore };
+  }
+
+  private nativeMessagePeerIds(agentId: string): string[] {
+    const caller = this.getAgent(agentId);
+    if (!caller) throw new Error("Nemo agent identity is unavailable.");
+    return caller.role === "master"
+      ? (this.db.prepare(`SELECT id FROM agents WHERE role = 'lead' AND ? = (${masterAgentIdQuery})`).all(agentId) as Array<{ id: string }>).map(row => row.id)
+      : (this.db.prepare("SELECT id FROM agents WHERE id != ? AND ((? IS NOT NULL AND id = ?) OR (? IS NOT NULL AND team_id = ?))")
+        .all(agentId, caller.parentId, caller.parentId, caller.teamId, caller.teamId) as Array<{ id: string }>).map(row => row.id);
+  }
+
+  getAgent(id: string): AgentRecord | undefined {
+    const row = this.db.prepare(`${agentSelect} WHERE agents.id = ?`).get(id) as AgentRow | undefined;
+    return row ? fromRow(row) : undefined;
+  }
+
+  listAgents(): AgentRecord[] {
+    return (this.db.prepare(`${agentSelect} ORDER BY created_at, name, id`).all() as AgentRow[]).map(fromRow);
+  }
+
+  updateAgent(id: string, update: Partial<Pick<AgentRecord, "status" | "providerConversationId" | "permissionProfile" | "finishedReason" | "reportedModel">>): void {
+    if (update.providerConversationId) {
+      const current = this.getAgent(id);
+      if (current && current.providerConversationId !== update.providerConversationId) {
+        this.recordNativeSession(id, current.provider, update.providerConversationId, current.workspace);
+      }
+    }
+    const columns: Record<string, unknown> = {
+      status: update.status,
+      conversation_id: update.providerConversationId,
+      permission_profile: update.permissionProfile,
+      finished_reason: update.finishedReason,
+      reported_model: update.reportedModel,
+    };
+    const entries = Object.entries(columns).filter(([, value]) => value !== undefined);
+    if (entries.length === 0) return;
+    const assignment = entries.map(([column]) => `${column} = @${column}`).join(", ");
+    this.db.prepare(`UPDATE agents SET ${assignment} WHERE id = @id`).run(Object.fromEntries([...entries, ["id", id]]));
+    this.publish(id);
+  }
+
+  switchAgentRuntime(id: string, provider: Provider, model: string | null, providerConversationId: string | null = null, modelOverride?: boolean): AgentRecord {
+    const saved = this.db.transaction(() => {
+      const current = this.getAgent(id);
+      if (!current) throw new Error("Nemo agent was not found.");
+      if (current.providerConversationId) this.recordNativeSession(id, current.provider, current.providerConversationId, current.workspace);
+      if (providerConversationId) this.recordNativeSession(id, provider, providerConversationId, current.workspace);
+      this.db.prepare(`UPDATE agents SET provider = ?, conversation_id = ?, model = ?, reported_model = NULL,
+        status = 'idle', finished_reason = NULL, model_override = ? WHERE id = ?`).run(provider, providerConversationId, model, Number(modelOverride ?? current.modelOverride), id);
+      return this.getAgent(id)!;
+    })();
+    this.publish(id);
+    return saved;
+  }
+
+  updateAgentModel(id: string, model: string | null): void {
+    this.db.prepare("UPDATE agents SET model = ? WHERE id = ? AND model_override = 0").run(model, id);
+    this.publish(id);
+  }
+
+  updateAgentPreferences(id: string, update: { assignedRole?: string; model?: string | null }): AgentRecord {
+    const saved = this.db.transaction(() => {
+      const agent = this.getAgent(id);
+      if (!agent) throw new Error("Nemo agent was not found.");
+      const assignedRole = update.assignedRole ?? agent.assignedRole;
+      const role = this.getRoleDefinition(assignedRole);
+      if (update.assignedRole !== undefined && !canAssignRoleToAgent(agent.role, role)) {
+        throw new Error("Role is not available for this agent position.");
+      }
+      if (!role) throw new Error("Agent role was not found.");
+
+      let model = agent.model;
+      let modelOverride = Boolean(agent.modelOverride);
+      if (update.model !== undefined) {
+        if (update.model === null) {
+          modelOverride = false;
+          model = modelForRole(agent.provider, role);
+        } else {
+          const selected = update.model.trim();
+          if (!selected || selected.length > 200) throw new Error("Model must be a non-empty model name up to 200 characters.");
+          model = selected;
+          modelOverride = true;
+        }
+      } else if (update.assignedRole !== undefined && !modelOverride) {
+        model = modelForRole(agent.provider, role);
+      }
+
+      this.db.prepare("UPDATE agents SET assigned_role = ?, model = ?, model_override = ? WHERE id = ?")
+        .run(assignedRole, model, modelOverride ? 1 : 0, id);
+      return this.getAgent(id)!;
+    })();
+    this.publish(id);
+    return saved;
+  }
+
+  setAgentTeam(id: string, teamId: string | null): AgentRecord {
+    this.db.prepare("UPDATE agents SET team_id = ? WHERE id = ?").run(teamId, id);
+    this.publish(id);
+    return this.getAgent(id)!;
+  }
+
+  recordArtifact(artifact: StoredArtifact): ArtifactRecord {
+    this.db.prepare(`INSERT INTO artifacts
+      (id, agent_id, team_id, name, extension, media_type, category, preview, size_bytes, storage_path)
+      VALUES (@id, @agentId, @teamId, @name, @extension, @mediaType, @category, @preview, @sizeBytes, @storagePath)`)
+      .run(artifact);
+    this.publish(artifact.agentId);
+    const { storagePath: _storagePath, ...publicRecord } = artifact;
+    return publicRecord;
+  }
+
+  getArtifact(id: string): StoredArtifact | undefined {
+    const row = this.db.prepare("SELECT * FROM artifacts WHERE id = ?").get(id) as ArtifactRow | undefined;
+    return row ? artifactFromRow(row) : undefined;
+  }
+
+  listArtifacts(): ArtifactRecord[] {
+    return (this.db.prepare("SELECT * FROM artifacts ORDER BY created_at DESC, id").all() as ArtifactRow[])
+      .map(row => {
+        const { storagePath: _storagePath, ...record } = artifactFromRow(row);
+        return record;
+      });
+  }
+
+
+  close(): void { this.db.close(); this.listeners.clear(); }
+}
+
+interface AgentRow {
+  id: string; name: string; provider: Provider; role: AgentRole; team_id: string | null; effective_parent_id: string | null;
+  workspace: string; status: AgentRecord["status"]; conversation_id: string | null;
+  permission_profile: AgentRecord["permissionProfile"]; finished_reason: string | null; assigned_role: string; model: string | null; model_override: number; reported_model: string | null;
+}
+interface RoleDefinitionRow { default_provider: Provider | null; role_key: string; name: string; kind: RoleKind; claude_model: string; codex_model: string; instructions: string; }
+interface NativeMessageLocatorRow { id: number; message_id: string; sender_id: string; recipient_id: string; session_id: string; created_at: string;
+  history_scan_cursor: string | null; history_record_cursor: string | null; history_located: number; }
+interface NativeSessionReferenceRow { id: number; agent_id: string; provider: Provider; session_id: string; workspace: string; created_at: string; }
+function nativeMessageLocatorFromRow(row: NativeMessageLocatorRow): NativeMessageLocator {
+  return { id: row.id, messageId: row.message_id, senderId: row.sender_id, recipientId: row.recipient_id,
+    sessionId: row.session_id, createdAt: row.created_at, scanCursor: row.history_scan_cursor,
+    recordCursor: row.history_record_cursor, located: Boolean(row.history_located) };
+}
+interface ArtifactRow {
+  id: string; agent_id: string; team_id: string | null; name: string; extension: string; media_type: string;
+  category: ArtifactRecord["category"]; preview: ArtifactRecord["preview"]; size_bytes: number; storage_path: string; created_at: string;
+}
+function artifactFromRow(row: ArtifactRow): StoredArtifact {
+  return { id: row.id, agentId: row.agent_id, teamId: row.team_id, name: row.name, extension: row.extension,
+    mediaType: row.media_type, category: row.category, preview: row.preview, sizeBytes: row.size_bytes,
+    storagePath: row.storage_path, createdAt: row.created_at };
+}
+function fromRow(row: AgentRow): AgentRecord {
+  return { id: row.id, name: row.name, provider: row.provider, role: row.role, teamId: row.team_id, parentId: row.effective_parent_id,
+    assignedRole: row.assigned_role, model: row.model, modelOverride: Boolean(row.model_override), reportedModel: row.reported_model,
+    workspace: row.workspace, status: row.status, providerConversationId: row.conversation_id,
+    permissionProfile: row.permission_profile, finishedReason: row.finished_reason };
+}
+function roleFromRow(row: RoleDefinitionRow): RoleDefinition {
+  return { key: row.role_key, name: row.name, kind: row.kind, claudeModel: row.claude_model, codexModel: row.codex_model, instructions: row.instructions, ...(row.default_provider ? { defaultProvider: row.default_provider } : {}) };
+}

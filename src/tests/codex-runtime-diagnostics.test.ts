@@ -1,0 +1,261 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
+import { CodexRuntime, parseCodexThreadStatus } from "../provider/codex.js";
+import { windowsCodexGuardShim } from "../provider/codex-guard-shim.js";
+import { StderrTail } from "../provider/diagnostics.js";
+import type { TurnOptions } from "../types.js";
+
+test("Codex session restoration trusts the thread status returned by the harness", () => {
+  assert.equal(parseCodexThreadStatus({ thread: { status: { type: "active" } } }), "working");
+  assert.equal(parseCodexThreadStatus({ thread: { status: { type: "idle" } } }), "idle");
+  assert.equal(parseCodexThreadStatus({ thread: { turns: [{ status: "inProgress" }] } }), "working");
+  assert.equal(parseCodexThreadStatus({ thread: { turns: [{ status: "completed" }] } }), "idle");
+  assert.equal(parseCodexThreadStatus({ thread: { status: { type: "notLoaded" } } }), null);
+});
+
+test("Codex usage updates are correlated by turn id and use per-turn last totals", () => {
+  const runtime = new CodexRuntime();
+  const internals = runtime as unknown as {
+    handleNativeQueueEvent(session: { threadId: string }, event: { method: string; params: unknown }): void;
+    turnUsage: Map<string, { threadId: string; usage: { input: number; output: number; cacheRead: number; cacheWrite: number } }>;
+    takeTurnUsage(threadId: string, turnId: string): { input: number; output: number; cacheRead: number; cacheWrite: number } | null;
+    clearSessionTurnUsage(threadId: string): void;
+  };
+  const session = { threadId: "thread-1" };
+  internals.handleNativeQueueEvent(session, { method: "thread/tokenUsage/updated", params: {
+    threadId: "thread-1", turnId: "turn-second",
+    tokenUsage: { last: { inputTokens: 7, outputTokens: 3, cachedInputTokens: 2, cacheWriteInputTokens: 1 },
+      total: { inputTokens: 700, outputTokens: 300, cachedInputTokens: 200, cacheWriteInputTokens: 100 } },
+  } });
+  internals.handleNativeQueueEvent(session, { method: "thread/tokenUsage/updated", params: {
+    threadId: "thread-1", turnId: "turn-first", tokenUsage: { last: { inputTokens: 4, outputTokens: 5 } },
+  } });
+  internals.handleNativeQueueEvent(session, { method: "thread/tokenUsage/updated", params: {
+    threadId: "another-thread", turnId: "turn-second", tokenUsage: { last: { inputTokens: 999 } },
+  } });
+  internals.handleNativeQueueEvent({ threadId: "another-thread" }, { method: "thread/tokenUsage/updated", params: {
+    threadId: "another-thread", turnId: "turn-second", tokenUsage: { last: { inputTokens: 9 } },
+  } });
+  assert.deepEqual(internals.turnUsage.get("thread-1\u0000turn-first"), { threadId: "thread-1", usage: { input: 4, output: 5, cacheRead: 0, cacheWrite: 0 } });
+  assert.deepEqual(internals.turnUsage.get("thread-1\u0000turn-second"), { threadId: "thread-1", usage: { input: 7, output: 3, cacheRead: 2, cacheWrite: 1 } });
+  assert.deepEqual(internals.turnUsage.get("another-thread\u0000turn-second")?.usage, { input: 9, output: 0, cacheRead: 0, cacheWrite: 0 });
+  assert.equal(internals.takeTurnUsage("thread-1", "turn-first")?.input, 4);
+  assert.equal(internals.turnUsage.has("thread-1\u0000turn-first"), false);
+  internals.clearSessionTurnUsage("thread-1");
+  assert.equal(internals.turnUsage.has("thread-1\u0000turn-second"), false);
+  assert.equal(internals.turnUsage.has("another-thread\u0000turn-second"), true);
+});
+
+test("Codex failed turns release only the matching turn usage and ignore another thread's completion", () => {
+  const runtime = new CodexRuntime();
+  const internals = runtime as unknown as {
+    handleNativeQueueEvent(session: unknown, event: { method: string; params: unknown }): void;
+    turnUsage: Map<string, unknown>;
+  };
+  const failure: Error[] = [];
+  const session = {
+    threadId: "thread-a", nativeActiveId: "message-a", restoredStatus: "working", onStatusChange: (_status: string) => {},
+    turnOptions: turnOptions("/tmp", "agent-a", "/tmp/guard", "/tmp/state"), guardLaunchPaths: undefined,
+    nativeMessages: new Map([[
+      "message-a", { turnId: "turn-a", output: "", resolve: () => {}, reject: (error: Error) => failure.push(error) },
+    ]]),
+  };
+  internals.handleNativeQueueEvent(session, { method: "thread/tokenUsage/updated", params: {
+    threadId: "thread-a", turnId: "turn-a", tokenUsage: { last: { inputTokens: 7 } },
+  } });
+  internals.handleNativeQueueEvent(session, { method: "turn/completed", params: {
+    threadId: "thread-b", turn: { id: "turn-a", status: "failed" },
+  } });
+  assert.equal(session.restoredStatus, "working");
+  assert.equal(session.nativeMessages.has("message-a"), true);
+  assert.equal(internals.turnUsage.has("thread-a\u0000turn-a"), true);
+
+  internals.handleNativeQueueEvent(session, { method: "turn/completed", params: {
+    threadId: "thread-a", turn: { id: "turn-a", status: "failed", error: { message: "synthetic failure" } },
+  } });
+  assert.equal(session.restoredStatus, "idle");
+  assert.equal(session.nativeMessages.has("message-a"), false);
+  assert.equal(internals.turnUsage.has("thread-a\u0000turn-a"), false);
+  assert.match(failure[0]?.message ?? "", /Codex turn failed: synthetic failure/);
+});
+
+test("direct and queued Codex paths share tool field decoding but retain their event filters", async () => {
+  const workspace = await mkdtemp(path.join(os.tmpdir(), "nemo-codex-tool-events-"));
+  const runtime = new CodexRuntime();
+  const sessions = new Map<string, ReturnType<typeof fakeSession>>();
+  (runtime as unknown as { getSession(options: TurnOptions): Promise<unknown> }).getSession = async options => {
+    let session = sessions.get(options.agentId);
+    if (!session) { session = fakeSession(false, true); sessions.set(options.agentId, session); }
+    return session;
+  };
+  const updates: import("../types.js").ToolCallUpdate[] = [];
+  try {
+    await assert.rejects(runtime.runTurn(turnOptions(workspace, "direct-agent", path.join(workspace, "guard"), path.join(workspace, "state")), undefined,
+      update => updates.push(update)), /Codex turn failed: synthetic failure/);
+
+    const queuedUpdates: import("../types.js").ToolCallUpdate[] = [];
+    const queuedSession = {
+      threadId: "thread-queued", nativeActiveId: null, nativeMessages: new Map([[
+        "message-queued", { turnId: null, output: "", resolve: () => {}, reject: () => {}, onToolCall: (update: import("../types.js").ToolCallUpdate) => queuedUpdates.push(update) },
+      ]]),
+      restoredStatus: "idle", onStatusChange: (_status: string) => {}, turnOptions: undefined, guardLaunchPaths: undefined,
+    };
+    const internals = runtime as unknown as { handleNativeQueueEvent(session: unknown, event: { method: string; params: unknown }): void };
+    internals.handleNativeQueueEvent(queuedSession, { method: "item/started", params: { item: { type: "userMessage", clientId: "message-queued" } } });
+    internals.handleNativeQueueEvent(queuedSession, { method: "item/started", params: { item: { id: "assistant-reply", type: "agentMessage" } } });
+    internals.handleNativeQueueEvent(queuedSession, { method: "item/agentMessage/delta", params: { delta: "Assistant reply text." } });
+    internals.handleNativeQueueEvent(queuedSession, { method: "item/completed", params: { item: { id: "assistant-reply", type: "agentMessage", text: "Assistant reply text." } } });
+    internals.handleNativeQueueEvent(queuedSession, { method: "item/started", params: { item: { id: "shared-tool", type: "commandExecution", command: "printf ok", arguments: { command: "printf ok" } } } });
+    internals.handleNativeQueueEvent(queuedSession, { method: "item/completed", params: { item: { id: "shared-tool", type: "commandExecution", command: "printf ok", arguments: { command: "printf ok" }, aggregatedOutput: "queued aggregate", output: "queued fallback", status: "completed" } } });
+    internals.handleNativeQueueEvent(queuedSession, { method: "item/started", params: { item: { id: "queued-extra", type: "futureTool" } } });
+    internals.handleNativeQueueEvent(queuedSession, { method: "item/started", params: { item: { type: "futureTool" } } });
+    internals.handleNativeQueueEvent(queuedSession, { method: "item/started", params: { item: { id: "queued-output-fallback", type: "commandExecution", command: "printf fallback" } } });
+    internals.handleNativeQueueEvent(queuedSession, { method: "item/completed", params: { item: { id: "queued-output-fallback", type: "commandExecution", command: "printf fallback", output: "fallback output", status: "completed" } } });
+    internals.handleNativeQueueEvent(queuedSession, { method: "item/started", params: { item: { id: "queued-error-fallback", type: "commandExecution", command: "false" } } });
+    internals.handleNativeQueueEvent(queuedSession, { method: "item/completed", params: { item: { id: "queued-error-fallback", type: "commandExecution", command: "false", error: "synthetic command error", status: "failed" } } });
+
+    const sharedCommand = { name: "Run command", arguments: { command: "printf ok", details: { providerTool: "printf ok", providerEventType: "commandExecution", providerArguments: { command: "printf ok" } } } };
+    assert.deepEqual(updates, [
+      { callId: "shared-tool", ...sharedCommand, result: null, status: "running" },
+      { callId: "shared-tool", ...sharedCommand, result: "direct aggregate", status: "done" },
+    ]);
+    assert.deepEqual(queuedUpdates.slice(0, 3), [
+      { callId: "shared-tool", ...sharedCommand, result: null, status: "running" },
+      { callId: "shared-tool", ...sharedCommand, result: "queued aggregate", status: "done" },
+      { callId: "queued-extra", name: "futureTool", arguments: null, result: null, status: "running" },
+    ]);
+    assert.equal((queuedSession.nativeMessages.get("message-queued") as { output: string }).output, "Assistant reply text.");
+    assert.equal(queuedUpdates.some(update => update.callId === "assistant-reply"), false, "assistant message lifecycle events stay chat text, not tool chips");
+    assert.notEqual(queuedUpdates[3]?.callId, "", "queued events retain the native fallback ID for items without an ID");
+    assert.equal(queuedUpdates[4]?.result, null);
+    assert.equal(queuedUpdates[5]?.result, "fallback output");
+    assert.equal(queuedUpdates[6]?.status, "running");
+    assert.equal(queuedUpdates[7]?.result, "synthetic command error");
+    assert.equal(queuedUpdates[7]?.status, "failed");
+  } finally {
+    await Promise.all([...sessions.values()].map(session => session.stop()));
+    await rm(workspace, { recursive: true, force: true });
+  }
+});
+
+test("Codex failures include only the current agent turn's bounded stderr", async () => {
+  const workspace = await mkdtemp(path.join(os.tmpdir(), "nemo-codex-diagnostics-"));
+  const guardHookPath = path.join(workspace, "guard-hook.js");
+  const statePath = path.join(workspace, "codex-guard-state.json");
+  const shimSha256 = "a".repeat(64);
+  const shimPath = path.join(workspace, "nemo-guard.cmd");
+  const originalDescribe = windowsCodexGuardShim.describe;
+  const originalVerify = windowsCodexGuardShim.verify;
+  windowsCodexGuardShim.describe = async scriptPath => ({ command: shimPath, path: shimPath, directory: workspace,
+    content: "synthetic shim", sha256: shimSha256, nodePath: "synthetic node", scriptPath, scriptSha256: "b".repeat(64) });
+  windowsCodexGuardShim.verify = async () => true;
+  const runtime = new CodexRuntime();
+  const runtimeInternals = runtime as unknown as {
+    turnUsage: Map<string, unknown>;
+    handleNativeQueueEvent(session: unknown, event: { method: string; params: unknown }): void;
+  };
+  const sessions = new Map<string, ReturnType<typeof fakeSession>>();
+  (runtime as unknown as { getSession(options: TurnOptions): Promise<unknown> }).getSession = async options => {
+    let session = sessions.get(options.agentId);
+    if (!session) {
+      session = fakeSession(options.agentId === "agent-a", false, (current, event) => runtimeInternals.handleNativeQueueEvent(current, event));
+      sessions.set(options.agentId, session);
+    }
+    return session;
+  };
+  try {
+    await writeFile(guardHookPath, "// synthetic test hook\n");
+    await writeFile(statePath, JSON.stringify({ workspaces: { [workspace]: { shimPath, shimSha256, shimTrusted: true } } }));
+    await assert.rejects(runtime.runTurn(turnOptions(workspace, "agent-a", guardHookPath, statePath)), error => {
+      assert.match((error as Error).message, /Codex turn failed: synthetic failure/);
+      assert.match((error as Error).message, /Provider stderr: codex child failure api_key=\[redacted\]/);
+      assert.doesNotMatch((error as Error).message, /old-provider-secret/);
+      return true;
+    });
+    await assert.rejects(runtime.runTurn(turnOptions(workspace, "agent-a", guardHookPath, statePath)), error => {
+      assert.match((error as Error).message, /Codex turn failed: synthetic failure/);
+      assert.doesNotMatch((error as Error).message, /Provider stderr:|old-provider-secret/);
+      return true;
+    });
+    await assert.rejects(runtime.runTurn(turnOptions(workspace, "agent-b", guardHookPath, statePath)), error => {
+      assert.match((error as Error).message, /Codex turn failed: synthetic failure/);
+      assert.doesNotMatch((error as Error).message, /Provider stderr:|old-provider-secret/);
+      return true;
+    });
+    assert.equal(runtimeInternals.turnUsage.size, 0, "usage from each failed direct turn is discarded");
+  } finally {
+    await Promise.all([...sessions.values()].map(session => session.stop()));
+    windowsCodexGuardShim.describe = originalDescribe;
+    windowsCodexGuardShim.verify = originalVerify;
+    await rm(workspace, { recursive: true, force: true });
+  }
+});
+
+function fakeSession(includeDiagnostic: boolean, emitToolEvents = false,
+  onNativeEvent?: (session: unknown, event: { method: string; params: unknown }) => void) {
+  const stderr = new StderrTail();
+  const pending = new Map<number, { resolve(value: unknown): void; reject(error: Error): void; timer?: NodeJS.Timeout }>();
+  let nextId = 0;
+  let turn = 0;
+  const session: {
+    child: { stdin: { write(data: string, callback?: (error?: Error | null) => void): void } };
+    stderr: StderrTail;
+    pending: typeof pending;
+    nextId: number;
+    threadId: string;
+    busy: boolean;
+    nativeMessages: Map<string, unknown>;
+    nativeActiveId: string | null;
+    onModel: ((model: string) => void) | undefined;
+    onToolCall: ((update: import("../types.js").ToolCallUpdate) => void) | undefined;
+    cancelTurn: ((error: Error) => void) | undefined;
+    notify(message: { method?: string; params?: unknown }): void;
+    stop(): Promise<void>;
+  } = {
+    child: { stdin: { write(data, callback) {
+      const message = JSON.parse(data) as { id: number; method: string };
+      if (message.method === "turn/start") {
+        const id = ++turn;
+        if (includeDiagnostic && id === 1) stderr.append("codex child failure api_key=old-provider-secret\n");
+        pending.get(message.id)?.resolve({ turn: { id: `turn-${id}` } });
+        setImmediate(() => {
+          const usage = { method: "thread/tokenUsage/updated", params: { threadId: "thread-1", turnId: `turn-${id}`, tokenUsage: { last: { inputTokens: 2 } } } };
+          onNativeEvent?.(session, usage);
+          session.notify(usage);
+          if (emitToolEvents) {
+            for (const event of [
+              { method: "item/started", params: { item: { id: "shared-tool", type: "commandExecution", command: "printf ok", arguments: { command: "printf ok" } } } },
+              { method: "item/completed", params: { item: { id: "shared-tool", type: "commandExecution", command: "printf ok", arguments: { command: "printf ok" }, aggregatedOutput: "direct aggregate", output: "direct fallback", status: "completed" } } },
+              { method: "item/started", params: { item: { id: "direct-extra", type: "futureTool" } } },
+              { method: "item/started", params: { item: { type: "commandExecution" } } },
+            ]) {
+              onNativeEvent?.(session, event);
+              session.notify(event);
+            }
+          }
+          const completed = { method: "turn/completed", params: {
+            threadId: "thread-1", turn: { id: `turn-${id}`, status: "failed", error: { message: "synthetic failure" } },
+          } };
+          onNativeEvent?.(session, completed);
+          session.notify(completed);
+        });
+      }
+      callback?.(null);
+    } } },
+    stderr, pending, nextId, threadId: "thread-1", busy: false, cancelTurn: undefined, notify: () => {},
+    nativeMessages: new Map(), nativeActiveId: null, onModel: undefined, onToolCall: undefined, stop: async () => {},
+  };
+  return session;
+}
+
+function turnOptions(workspace: string, agentId: string, guardHookPath: string, codexGuardStatePath: string): TurnOptions {
+  return {
+    agentId, workspace, prompt: "fail", conversationId: null, permissionProfile: "command",
+    mcpConfigPath: "mcp", hookConfigPath: "hooks", mcpServerPath: "server", guardHookPath,
+    ipcEndpoint: "ipc", agentToken: "token", privateConfigRoot: "private", guardEvidencePath: "evidence",
+    codexGuardStatePath,
+  };
+}

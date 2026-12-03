@@ -1,0 +1,131 @@
+import { access, realpath } from "node:fs/promises";
+import path from "node:path";
+import { constants } from "node:fs";
+
+export async function findExecutable(name: string, env: NodeJS.ProcessEnv = process.env): Promise<string> {
+  const isAbsolute = path.isAbsolute(name) || /^[A-Za-z]:[\\/]/.test(name);
+  const candidates: string[] = [];
+  if (isAbsolute) {
+    candidates.push(name);
+  } else {
+    const extensions = process.platform === "win32"
+      ? (env.PATHEXT ?? ".EXE;.CMD;.BAT;.COM").split(";")
+      : [""];
+    for (const directory of (env.PATH ?? "").split(path.delimiter).filter(Boolean)) {
+      for (const extension of extensions) {
+        const suffix = path.extname(name) || !extension ? "" : extension.toLowerCase();
+        candidates.push(path.join(directory, name + suffix));
+      }
+    }
+  }
+  for (const candidate of candidates) {
+    try {
+      await access(candidate, process.platform === "win32" ? constants.F_OK : constants.X_OK);
+      return await realpath(candidate);
+    } catch {
+      // Keep searching; callers receive one stable diagnostic below.
+    }
+  }
+  throw new Error(`Executable not found: ${name}`);
+}
+
+export type ExecutableFileSystem = {
+  access(filePath: string, mode?: number): Promise<void>;
+  realpath(filePath: string): Promise<string>;
+};
+
+export interface ProviderExecutableDiscoveryOptions {
+  platform?: NodeJS.Platform;
+  architecture?: NodeJS.Architecture;
+  findExecutable?: (name: string, env: NodeJS.ProcessEnv) => Promise<string>;
+  fileSystem?: ExecutableFileSystem;
+}
+
+export async function findProviderExecutable(
+  provider: "claude" | "codex",
+  env: NodeJS.ProcessEnv = process.env,
+  options: ProviderExecutableDiscoveryOptions = {},
+): Promise<string> {
+  const platform = options.platform ?? process.platform;
+  const architecture = options.architecture ?? process.arch;
+  const fileSystem = options.fileSystem ?? { access, realpath };
+  const locate = options.findExecutable ?? ((name: string, searchEnv: NodeJS.ProcessEnv) => findExecutable(name, searchEnv));
+  const resolve = (executable: string): Promise<string> => resolveProviderPath(provider, executable, platform, architecture, fileSystem);
+  const override = env[provider === "claude" ? "NEMO_CLAUDE_PATH" : "NEMO_CODEX_PATH"];
+  if (override) return resolve(await locate(override, env));
+  let fromPath: string | undefined;
+  try { fromPath = await locate(provider, env); } catch { /* try standard per-user install locations */ }
+  if (fromPath) return resolve(fromPath);
+  const home = env.USERPROFILE || env.HOME;
+  const pathApi = platform === "win32" ? path.win32 : path;
+  const windows = platform === "win32";
+  const candidates = provider === "claude"
+    ? [home ? pathApi.join(home, ".local", "bin", windows ? "claude.exe" : "claude") : "",
+      ...(windows ? [] : ["/opt/homebrew/bin/claude", "/usr/local/bin/claude"])]
+    : [home ? pathApi.join(home, ".local", "bin", windows ? "codex.exe" : "codex") : "",
+      home ? pathApi.join(home, ".cargo", "bin", windows ? "codex.exe" : "codex") : "",
+      ...(windows ? [] : ["/opt/homebrew/bin/codex", "/usr/local/bin/codex"])];
+  for (const candidate of candidates.filter(Boolean)) {
+    try { return await resolve(await locate(candidate, env)); } catch { /* try the next location */ }
+  }
+  throw new Error(`Provider executable not found for ${provider}; install its local CLI or add it to PATH.`);
+}
+
+/** Resolve the native Codex binary shipped beside the Windows npm command shim. */
+export async function resolveWindowsCodexNpmShim(
+  shimPath: string,
+  architecture: NodeJS.Architecture = process.arch,
+  fileSystem: ExecutableFileSystem = { access, realpath },
+): Promise<string> {
+  const nativePackage: readonly [string, string] | undefined = architecture === "x64"
+    ? ["codex-win32-x64", "x86_64-pc-windows-msvc"]
+    : architecture === "arm64"
+      ? ["codex-win32-arm64", "aarch64-pc-windows-msvc"]
+      : undefined;
+  if (!nativePackage) {
+    throw new Error(`Codex command shim found at ${shimPath}, but no native Codex package mapping exists for Windows architecture ${architecture}.`);
+  }
+  const nativePath = path.win32.join(
+    path.win32.dirname(shimPath),
+    "node_modules", "@openai", "codex", "node_modules", "@openai", nativePackage[0],
+    "vendor", nativePackage[1], "bin", "codex.exe",
+  );
+  try {
+    await fileSystem.access(nativePath, constants.F_OK);
+    return await fileSystem.realpath(nativePath);
+  } catch {
+    throw new Error(`Codex command shim found at ${shimPath}, but its native executable was not found at ${nativePath}. Install the platform binary or point NEMO_CODEX_PATH to codex.exe.`);
+  }
+}
+
+async function resolveProviderPath(
+  provider: "claude" | "codex",
+  executable: string,
+  platform: NodeJS.Platform,
+  architecture: NodeJS.Architecture,
+  fileSystem: ExecutableFileSystem,
+): Promise<string> {
+  if (provider === "codex" && platform === "win32" && path.win32.extname(executable).toLowerCase() === ".cmd") {
+    return resolveWindowsCodexNpmShim(executable, architecture, fileSystem);
+  }
+  return executable;
+}
+
+export function appDataDirectory(env: NodeJS.ProcessEnv = process.env): string {
+  if (process.platform === "win32") {
+    const base = env.LOCALAPPDATA || env.APPDATA;
+    if (!base) throw new Error("Windows app-data directory is unavailable");
+    return path.join(base, "Nemo");
+  }
+  const home = env.HOME;
+  if (!home) throw new Error("User home directory is unavailable");
+  return path.join(home, "Library", "Application Support", "Nemo");
+}
+
+/** Includes the root itself and rejects relative traversal using platform-specific path rules. */
+export function isWithinPath(candidate: string, root: string, platform = process.platform): boolean {
+  const pathApi = platform === "win32" ? path.win32 : path;
+  const relative = pathApi.relative(root, candidate);
+  const normalized = platform === "win32" ? relative.toLowerCase() : relative;
+  return normalized === "" || (!normalized.startsWith(`..${pathApi.sep}`) && normalized !== ".." && !pathApi.isAbsolute(relative));
+}

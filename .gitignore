@@ -1,0 +1,4 @@
+node_modules/
+dist/
+.nemo-data/
+.DS_Store

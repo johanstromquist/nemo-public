@@ -1,0 +1,23 @@
+# Workspace inspector
+
+Use the right-hand panel in the Nemo dashboard to inspect your workspace and manage the selected seat. Open it with the workspace button in the chat header. Select a seat in the sidebar to see its settings.
+
+## Overview
+
+**Agent activity** shows counts for all seats. **Selected agent** shows the seat’s name, role, harness, model, workspace, and any recent error.
+
+To change the seat’s model, choose a **Model** and click **Save harness and model**. Choose **Use role’s model** to clear a seat override. An idle seat uses the saved model on its next turn. If the seat is busy, the running turn finishes with its current model and later turns use the saved choice.
+
+To switch harnesses, wait until the seat is idle, choose a **Harness**, then choose from that harness’s model list and save. Nemo keeps the seat identity and earlier transcript history. [Change an agent runtime](../how-to/change-agent-runtime.md)
+
+## Artefacts
+
+Select a published artefact to preview it. The list shows files published by agents into the workspace library.
+
+## Usage
+
+View reported input, output, and cache tokens for Claude Code and Codex. Provider limits, reset times, and the last update appear when the provider supplies them. Nemo collects token totals for the current app run.
+
+## Settings
+
+Review the selected seat’s profile and workspace, decommission it, or reopen setup. Under **Roles**, configure model choices and instructions for built-in roles and add or edit custom worker roles. These choices apply to seats using the role’s model. Use **Overview** to set a model for an individual seat.

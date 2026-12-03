@@ -1,0 +1,17 @@
+WEBVTT
+
+00:00:02.700 --> 00:00:07.140
+Send a message and watch the activity
+indicator return to ready.
+
+00:00:07.860 --> 00:00:11.960
+Expand a completed tool call to see its input
+and result.
+
+00:00:12.380 --> 00:00:16.140
+Use load older history to see earlier entries.
+
+00:00:16.560 --> 00:00:23.640
+When you reopen the same conversation, Nemo
+reads the saved chat from the harness’s native
+transcript.

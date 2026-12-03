@@ -1,0 +1,18 @@
+WEBVTT
+
+00:00:02.700 --> 00:00:07.960
+Archiving moves older records out of the
+active transcript after a usable checkpoint.
+
+00:00:09.260 --> 00:00:17.220
+Nemo checks for rotation after 5 idle minutes,
+when Codex reaches 200 MB or Claude reaches 2
+GB.
+
+00:00:18.400 --> 00:00:23.240
+In this example, Nemo Control rotates a
+disposable transcript manually.
+
+00:00:24.220 --> 00:00:27.200
+The same seat then retrieves a detail from its
+archive.
