@@ -22,7 +22,7 @@ for (const id of episodes) {
   video.controls = true;
   video.preload = "none";
   video.playsInline = true;
-  video.src = `site/videos/${id}.mp4`;
+  video.src = `site/videos/${id}.mp4?mix=2`;
   video.poster = `site/videos/${id}.jpg`;
   video.setAttribute("aria-label", episode.querySelector("h3").textContent);
   const captions = document.createElement("track");
