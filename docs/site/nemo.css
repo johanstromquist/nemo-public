@@ -19,8 +19,13 @@ a:focus-visible { outline: 2px solid var(--accent); outline-offset: 4px; }
 .brand, .masthead nav { display: flex; align-items: center; gap: 1rem; }
 .brand { color: var(--text); font-weight: 780; font-size: 1.25rem; text-decoration: none; gap: .55rem; }
 .masthead nav { font-size: .9rem; }
-.hero { padding-block: clamp(3rem, 9vw, 7rem); background: radial-gradient(ellipse at 38% 30%, #163630, transparent 67%); }
-.helmet { object-fit: contain; display: block; }
+.hero {
+  padding-block: clamp(3.75rem, 10vw, 8rem);
+  background:
+    linear-gradient(90deg, var(--bg) 2%, rgb(12 21 24 / .96) 35%, rgb(12 21 24 / .72) 57%, rgb(12 21 24 / .14) 83%),
+    url("nemo-helmet-hero.webp") right center / clamp(25rem, 55vw, 41rem) auto no-repeat,
+    radial-gradient(ellipse at 81% 44%, #285c4b 0%, #173b31 36%, var(--bg) 76%);
+}
 h1, h2, h3 { line-height: 1.13; margin: 0; }
 h1 { font-size: clamp(3.2rem, 9vw, 7.3rem); letter-spacing: -.075em; margin: .25em 0; }
 h2 { font-size: clamp(2rem, 4vw, 3.15rem); letter-spacing: -.045em; }
@@ -40,5 +45,11 @@ p { color: var(--muted); }
 .episode video { display: block; width: 100%; aspect-ratio: 16 / 9; margin-bottom: 1rem; border-radius: .3rem; background: var(--bg); }
 .footer { padding-block: 1.25rem 2rem; border-top: 1px solid var(--border); }
 @media (max-width: 650px) {
+  .hero {
+    background:
+      linear-gradient(90deg, var(--bg), rgb(12 21 24 / .84) 52%, rgb(12 21 24 / .57)),
+      url("nemo-helmet-hero.webp") calc(100% + 6rem) center / 25rem auto no-repeat,
+      radial-gradient(ellipse at 87% 45%, #22503e, var(--bg) 74%);
+  }
   .episodes { grid-template-columns: minmax(0, 1fr); }
 }
