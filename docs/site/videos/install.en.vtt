@@ -1,0 +1,29 @@
+WEBVTT
+
+00:00:02.700 --> 00:00:05.580
+Here is how to install Nemo from source.
+
+00:00:05.580 --> 00:00:12.900
+You'll clone the public repository, install
+its dependencies, build it, and start the
+local dashboard.
+
+00:00:12.900 --> 00:00:15.800
+Use the Node version shown on screen.
+
+00:00:15.800 --> 00:00:24.300
+Run npm ci to install the locked dependencies,
+then npm run build to compile the application.
+
+00:00:24.300 --> 00:00:29.500
+Run npm start and open the local address it
+prints.
+
+00:00:29.500 --> 00:00:33.400
+Leave this terminal running while you use
+Nemo.
+
+00:00:33.420 --> 00:00:37.020
+In the next video, we'll complete the setup
+wizard.
+

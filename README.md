@@ -4,6 +4,8 @@ Nemo is a local agent dashboard for running Claude Code and Codex agents from a 
 
 ## Quick start
 
+[Watch episode 1: Install Nemo from source](https://johanstromquist.github.io/nemo-public/#install).
+
 You need macOS or Windows 11, Node.js **22.23.5** (npm 10.9.9), a browser, and at least one installed and signed-in Claude Code or Codex CLI. Install the Node.js version from the [22.23.5 archive](https://nodejs.org/en/download/archive/v22.23.5).
 
 ```sh

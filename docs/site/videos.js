@@ -1,4 +1,5 @@
 const episodes = [
+  "install",
   "setup",
   "team-control",
   "team-ui",
