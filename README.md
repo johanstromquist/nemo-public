@@ -33,6 +33,8 @@ On first setup, choose the project root, models, and default provider for Nemo C
 
 ## Contributing
 
+See [Contributing to Nemo](CONTRIBUTING.md) for the issue and pull request workflow.
+
 Use the [browser regression runbook](docs/how-to/run-browser-regression.md) to verify the built dashboard.
 
 Follow [AGENTS.md](AGENTS.md) and [Documenting Nemo](docs/documenting_nemo.md) when changing code or documentation. `CLAUDE.md` points to the same contributor instructions.
