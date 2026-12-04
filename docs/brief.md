@@ -1,6 +1,6 @@
 # Nemo MVP brief
 
-Nemo is a local browser dashboard for running small teams of Claude Code and Codex agents. The operator starts a master orchestrator, gives it a task, and watches it delegate to team leads and workers. Nemo runs locally on macOS or Windows 11 and uses the machine's provider accounts. Nemo is source software: the project does not build installers or packages.
+Nemo is a local browser dashboard for running small teams of Claude Code, Codex, and Antigravity agents. The operator starts a master orchestrator, gives it a task, and watches it delegate to team leads and workers. Nemo runs locally on macOS or Windows 11 and uses the machine's provider accounts. Nemo is source software: the project does not build installers or packages.
 
 ## Nemo capabilities
 
@@ -13,11 +13,11 @@ Nemo is a local browser dashboard for running small teams of Claude Code and Cod
 | Idle and working detection | Derive status from provider start, completion, error and exit events plus explicit agent completion. Queued or active work is Working. An agent available for messages is Idle. Explicit completion, stop or terminal failure is Finished, with the reason shown. Total counts all agents in the current run. A completed turn alone returns the agent to Idle. |
 | Agent MCP tools | One local stdio MCP surface for `list_agents`, `list_channels`, `send_message`, `send_to_channel`, `create_team`, `spawn_agent`, `stop_agent`, `change_runtime`, `report_result` and `publish_artefact`. Bind caller identity at launch and check team and role permissions on the server. |
 | Artefact surfacing | Publish a workspace file by path. Validate its resolved path inside the chosen workspace and copy it into Nemo’s local store. List it under the originating agent and team. Use the supported formats listed below. |
-| Usage readout | Show separate Claude and Codex totals for Nemo work, with input, output and cache counts where reported. Deduplicate completed usage records by provider turn identity. Show provider-reported account limits beside Nemo’s token counts when available. |
+| Usage readout | Show per-harness totals for Nemo work, with input, output and cache counts where reported; Antigravity does not currently report usage. Deduplicate completed usage records by provider turn identity. Show provider-reported account limits beside Nemo’s token counts when available. |
 
 ## In
 
-- One local Nemo installation per laptop, with one master orchestrator, team leads, team channels and local workers. Text prompts, messages and result reporting work across both providers.
+- One local Nemo installation per laptop, with one master orchestrator, team leads, team channels and local workers. Text prompts, messages and result reporting work across Claude Code, Codex, and Antigravity.
 - A local browser dashboard with agent and team lists, messages, spawn and stop controls, artefacts and provider usage. Keep Total agents, Working, Finished and Idle in a fixed top bar throughout the dashboard.
 - Read-only artefact viewing and download. Provide previews where supported for images, audio, video, 3D models, PDF, Markdown, HTML, tables, plain text and code. Isolate HTML and active content from dashboard controls. Use browser playback where the codec is supported, with download available.
 - Images are PNG, JPG/JPEG, WebP, GIF, BMP and SVG. Audio includes MP3, WAV, OGG/OGA, Opus, M4A, AAC, FLAC and WEBA. Video includes MP4/M4V, WebM, MOV and OGV. Models are STL, 3MF, OBJ, GLB, GLTF and PLY. Include PDF, MD/Markdown, HTML/HTM, CSV/TSV, TXT/LOG and the code/config extensions in `CODE_ARTIFACT_EXTENSIONS`. DOC/DOCX, PPT/PPTX and XLS/XLSX are listed and downloadable when inline preview is unavailable. Provide a download fallback for other registered files.
@@ -39,19 +39,20 @@ Use Node and TypeScript for one foreground local application, a small browser UI
 
 - **Claude Code.** Launch the installed local CLI in print mode with streaming JSON output. Resume later turns using the exact Claude session ID and pass a Nemo MCP config when launching. Read result and usage events. Apply the per-agent permissions below and surface denied or blocked turns. [Claude Code CLI reference](https://code.claude.com/docs/en/cli-reference)
 - **Codex.** Launch the installed CLI’s local app server over stdio. Start or resume the recorded thread with the saved local workspace, send input as a turn and read completion and token usage events. Interrupt the owned turn on Stop and shut down Nemo’s own child process on exit. Use the CLI’s existing account and apply the per-agent permissions below. [Codex App Server source and protocol](https://github.com/openai/codex/tree/main/codex-rs/app-server)
-- **Nemo MCP.** Each runtime launches a local stdio MCP entry point bound to its agent. It calls the same Node service over an authenticated local IPC channel. MCP gives both providers the same agent-facing commands. Each provider’s structured interface handles turn input, output and lifecycle. Tool calls enqueue messages and return promptly so two agents sending to one another cannot block each other’s turns. `change_runtime` previews an idle-seat switch by default and requires `dry_run=false` to perform it; prior native sessions remain available in history.
+- **Antigravity.** Launch the installed `agy` CLI with streamed JSON output. Read its native `transcript.jsonl` for conversation history. Nemo checks readiness with `agy models`; Antigravity has no token-usage reporting, archive rotation, or runtime switching. Nemo sends extracted document text, but does not support image or native-PDF input for Antigravity.
+- **Nemo MCP.** Each runtime launches a local stdio MCP entry point bound to its agent. It calls the same Node service over an authenticated local IPC channel. All three harnesses receive the same agent-facing commands where supported. Each provider’s structured interface handles turn input, output and lifecycle. `change_runtime` previews an idle-seat switch by default and requires `dry_run=false` to perform it; switching is currently supported between Claude Code and Codex, and prior native sessions remain available in history.
 
 ### Default agent permissions
 
-Nemo starts each agent in its selected workspace. The default **Command access** profile lets agents run commands, edit files, build and test without approval prompts. The workspace is the starting directory. Both runtimes have the Windows user’s filesystem and network access, subject to OS and organisation policy and the checks below.
+Nemo starts each agent in its selected workspace. The default **Full access** permission lets agents run commands, edit files, build and test without approval prompts. The workspace is the starting directory. Provider processes use the Windows user’s filesystem and network access, subject to OS and organisation policy and the checks below.
 
 - **Claude Code.** Use `--dangerously-skip-permissions`. Enable normal command and tool use.
 - **Codex.** Set `approvalPolicy: never` and `sandbox: danger-full-access` on thread start and resume. Use those same settings on Windows after verifying the hook works under the pinned app-server build. [Codex App Server source](https://github.com/openai/codex/tree/main/codex-rs/app-server)
-- **Read only.** The operator can select this profile per agent while it is idle. Claude gets read and search tools with shell and edit tools disabled. Codex uses its native `read-only` sandbox with `never`. Both retain messaging and result reporting. Apply the profile on the next turn. Show denials in the dashboard with the reason, without echoing sensitive input.
+- **Read-only.** The operator can select this permission per agent while it is idle. Claude gets read and search tools with shell and edit tools disabled. Codex uses its native `read-only` sandbox with `never`. Messaging and result reporting remain available. Apply the permission on the next turn. Show denials in the dashboard with the reason, without echoing sensitive input.
 
 ### Shared pre-tool-use guard
 
-Install one local guard with adapters for Claude Code and Codex. Each adapter checks supported tool calls before execution, using the agent's selected workspace and the call's working directory. A denial returns a short reason. The guard checks recognizable tool inputs. Commands and their subprocesses still run with the user’s privileges in Command access. Verify on a Windows 11 test machine that both runtimes block the named actions and allow ordinary commands before enabling that profile.
+Install local guard adapters for Claude Code, Codex, and Antigravity. Each adapter checks the tools its harness exposes. Each adapter checks supported tool calls before execution, using the agent's selected workspace and the call's working directory. A denial returns a short reason. The guard checks recognizable tool inputs. Commands and their subprocesses still run with the user’s privileges under Full access. Verify on a Windows 11 test machine that each supported runtime blocks the named actions and allows ordinary commands before enabling Full access.
 
 | Action | What Nemo carries |
 | --- | --- |
@@ -75,7 +76,7 @@ Support native macOS with zsh and Windows 11 with PowerShell as acceptance targe
 
 ## Install and start
 
-1. Install Node.js 22.23.5, Claude Code and Codex CLI if missing. Sign in to each provider CLI with your own account. Nemo uses those normal CLI sign-ins and stores no provider credentials.
+1. Install Node.js 22.23.5 and the Claude Code, Codex, and Antigravity (`agy`) CLIs you plan to use. Sign in to Claude Code and Codex. The Antigravity CLI must already be authenticated. Nemo does not store provider credentials. If Codex sign-in is needed, choose **Sign in with Codex** in setup to open the browser; use its fallback link only if Nemo cannot open the browser.
 2. Clone `johanstromquist/nemo-public`. Optionally set `NEMO_DATA_DIR` to a local data folder, then run `npm ci` and `npm run build` in the clone as shown in README.md.
 3. Start a provider by passing its name, a workspace path and a prompt to `npm start` (for example, `npm start -- claude "/path/to/workspace" "Call Nemo list_agents and reply READY."`). Open the printed localhost URL. Resume with `npm run agent:turn -- --resume "<agent-id>" "<prompt>"`; stop the foreground runner with Ctrl+C. Review README.md for PowerShell syntax, the first Codex guard prompt and workspace guard uninstall.
 
@@ -83,12 +84,12 @@ Support native macOS with zsh and Windows 11 with PowerShell as acceptance targe
 
 | Milestone | Acceptance | Builder time |
 | --- | --- | --- |
-| macOS and Windows provider integration | On macOS and Windows 11, launch, resume and stop one local conversation per provider. Both can call a Nemo MCP tool. Verify ordinary command execution and pre-tool-use denials in both default launches, the read-only option, token counts and which plan fields are available. | 2–3 days |
-| Registry, teams and delivery | On macOS and Windows 11, a master delegates through a lead to workers on both providers, workers report results back, and role checks and busy queues behave as specified. | 3–4 days |
+| macOS and Windows provider integration | On macOS and Windows 11, launch, resume and stop one local conversation per harness. Each can call a Nemo MCP tool where supported. Verify ordinary command execution and pre-tool-use denials in all three launches, the Read-only option, token counts and which plan fields are available. | 2–3 days |
+| Registry, teams and delivery | On macOS and Windows 11, a master delegates through a lead to workers on all three harnesses, workers report results back, and role checks and busy queues behave as specified. | 3–4 days |
 | Dashboard and artefacts | On macOS and Windows 11, fixed counts follow agent state, provider views show token counts and available plan status, and representative files in each supported format category open or download as specified. | 4–6 days |
 | Pilot and handoff | A clean clone builds and runs from the README on macOS and Windows 11 using the operator's normal provider logins, followed by an operator demo. Interactive acceptance covers delegation, stop, usage and artefact viewing. No installer or package is produced. | 2–3 days |
 
-Estimate **11–16 builder days**, about **2½–3½ working weeks** for one builder after approval. The estimate assumes both individual provider logins work on the Windows 11 test environment and existing libraries cover the preview formats.
+Estimate **11–16 builder days**, about **2½–3½ working weeks** for one builder after approval. The estimate assumes the required provider sign-ins and Antigravity readiness work on the Windows 11 test environment and existing libraries cover the preview formats.
 
 ## Acceptance boundary
 

@@ -8,9 +8,11 @@ Use the right-hand panel in the Nemo dashboard to inspect your workspace and man
 
 The **Role** selector offers the built-in role for the seat’s position in the chain and any custom worker roles. Changing role updates the seat’s inherited model unless it has an explicit model override. The **Model** selector uses the selected harness’s live catalog and shows the harness-reported model when available. Choose a catalog model and click **Save harness and model** to pin it, or choose **Use role’s model** to clear the override. An idle seat uses the saved model on its next turn. If the seat is busy, the running turn finishes with its current model and later turns use the saved choice. The overview updates from the saved response while preserving the focused control.
 
+When the effective model supports effort levels, **Effort** appears directly below **Model**. Choose **Use role’s effort** to inherit the role default, or select a level supported by that model. A role change updates inherited effort unless the seat has an explicit effort override. Models without effort levels do not show this control.
+
 To switch harnesses, wait until the seat is idle, choose a **Harness**, then choose from that harness’s model list and save. Nemo keeps the seat identity and earlier transcript history. [Change an agent runtime](../how-to/change-agent-runtime.md)
 
-Select **Browse** beside **Workspace** to choose a folder with the native folder picker. Nemo resolves the selected path and requires it to exist as a directory. Browse is disabled while the selected seat is working; stop the current turn before changing its workspace. Nemo stops an idle provider session, saves the new workspace, and starts a fresh provider session on the next turn. Earlier native-session history remains available under its original workspace.
+Select **Browse** beside **Workspace** to choose a folder with the native folder picker. Nemo resolves the selected path and requires it to exist as a directory. Browse is disabled while the selected seat is working; its tooltip says **Stop the agent's current turn first**. Stop the current turn before changing its workspace. Nemo stops an idle provider session, saves the new workspace, and starts a fresh provider session on the next turn. Earlier native-session history remains available under its original workspace.
 
 ## Artefacts
 
@@ -18,8 +20,8 @@ Select a published artefact to preview it. The list shows files published by age
 
 ## Usage
 
-View reported input, output, and cache tokens for Claude Code and Codex. Provider limits, reset times, and the last update appear when the provider supplies them. Nemo collects token totals for the current app run.
+View reported input, output, and cache tokens for Claude Code and Codex. Antigravity does not currently report usage totals, so Nemo shows that usage is unavailable for it. Provider limits, reset times, and the last update appear when the provider supplies them. Nemo collects token totals for the current app run.
 
 ## Settings
 
-Settings contains Nemo-wide setup and role configuration. Reopen setup with **Open setup wizard**. Under **Roles**, configure model choices and instructions for built-in roles and add or edit custom worker roles. These choices apply to seats using the role’s model. Use **Overview** to inspect or change an individual seat.
+Settings contains Nemo-wide setup and role configuration. Reopen setup with **Open setup wizard**. Under **Roles**, configure model and effort choices and instructions for built-in roles and add or edit custom worker roles. Effort choices are available only for models that support them. These choices apply to seats using the role’s model unless an agent has an explicit override. Use **Overview** to inspect or change an individual seat.

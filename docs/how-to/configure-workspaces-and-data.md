@@ -1,6 +1,6 @@
 # Configure workspaces and data
 
-Choose the project root Nemo uses for new agents, give a separate Nemo installation its own data directory, or start a read-only agent profile.
+Choose the project root Nemo uses for new agents, give a separate Nemo installation its own data directory, or start an agent with **Read-only** permissions.
 
 ## Before you start
 
@@ -23,7 +23,7 @@ Start Nemo from its repository with Node.js 22.23.5. Workspace paths must name e
    npm start -- "$PWD" --read-only "Summarize the files in this workspace."
    ```
 
-   The read-only profile applies to the starting agent. It does not change Nemo's stored project root or existing agents.
+   The **Read-only** permission applies to the starting agent. It does not change Nemo's stored project root or existing agents.
 
 4. On Windows PowerShell, use `npm.cmd` if script execution blocks `npm.ps1`; environment variables use PowerShell syntax:
 
@@ -40,5 +40,5 @@ The dashboard URL is printed by the process. The setup page shows the saved proj
 
 - **Workspace does not exist or cannot be accessed:** select an existing directory and verify filesystem permissions.
 - **Codex refuses a workspace:** keep the selected workspace within Nemo's configured root and let Nemo establish and verify its project guard before a turn.
-- **The agent needs broader permissions:** start or create an agent with the command profile rather than assuming a read-only profile can be changed in place.
+- **The agent needs broader permissions:** start or create an agent with **Full access** rather than assuming **Read-only** can be changed in place.
 - **You need to remove Nemo's Codex guard setup:** use the `guard:uninstall` command in [Nemo CLI](../reference/cli.md). It uses the data directory active for that invocation.
