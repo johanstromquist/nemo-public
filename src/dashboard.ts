@@ -18,6 +18,7 @@ import { MAX_PDF_BYTES } from "./chat-attachments.js";
 import type { Provider, RoleDefinition } from "./types.js";
 import { providerMetadata, isRuntimeProvider, RUNTIME_PROVIDER_IDS } from "./provider/metadata.js";
 import { effortForRole } from "./roles.js";
+import { openExternalUrl } from "./open-browser.js";
 
 const MAX_REQUEST_BYTES = 256 * 1024;
 const here = path.dirname(fileURLToPath(import.meta.url));
@@ -53,9 +54,12 @@ export class NemoDashboard {
   private portValue: number | null = null;
   private setupFinishedThisRun = false;
   private startingControl = false;
+  private codexBrowserOpened = false;
+  private codexBrowserError: string | undefined;
 
   constructor(private readonly runner: NemoRunner, private readonly portOverride?: number,
-    private readonly startup?: { workspace: string; permissionProfile: "command" | "read-only"; prompt: string }) {
+    private readonly startup?: { workspace: string; permissionProfile: "command" | "read-only"; prompt: string },
+    private readonly externalUrlOpener: (url: string) => Promise<void> = openExternalUrl) {
     this.server = createServer((request, response) => { void this.handle(request, response); });
     this.server.on("connection", socket => {
       this.sockets.add(socket);
@@ -276,7 +280,8 @@ export class NemoDashboard {
       }
       // GET /api/setup/codex-login reports Codex login status without exposing credentials.
       if (request.method === "GET" && url.pathname === "/api/setup/codex-login") {
-        this.json(response, 200, this.runner.codexLoginState()); return;
+        this.json(response, 200, { ...this.runner.codexLoginState(), browserOpened: this.codexBrowserOpened,
+          ...(this.codexBrowserError ? { browserError: this.codexBrowserError } : {}) }); return;
       }
       // GET /api/models/{claude|codex} returns the cached catalog, populated on first read and refreshed explicitly after Codex login.
       const models = /^\/api\/models\/(claude|codex)$/.exec(url.pathname);
@@ -331,7 +336,14 @@ export class NemoDashboard {
         const body = await readJsonBody(request);
         // POST /api/setup/codex-login starts the provider's interactive login flow.
         if (url.pathname === "/api/setup/codex-login") {
-          this.json(response, 200, await this.runner.startCodexLogin()); return;
+          const login = await this.runner.startCodexLogin();
+          this.codexBrowserOpened = false; this.codexBrowserError = undefined;
+          if (login.authUrl) {
+            try { await this.externalUrlOpener(login.authUrl); this.codexBrowserOpened = true; }
+            catch (error) { this.codexBrowserError = error instanceof Error ? error.message : "The sign-in page could not be opened."; }
+          }
+          this.json(response, 200, { ...login, browserOpened: this.codexBrowserOpened,
+            ...(this.codexBrowserError ? { browserError: this.codexBrowserError } : {}) }); return;
         }
         // POST /api/setup/project-root saves an existing canonical directory as the new-agent default.
         if (url.pathname === "/api/setup/project-root") {

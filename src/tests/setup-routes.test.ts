@@ -11,6 +11,7 @@ import type { Provider, RuntimeAdapter, TurnOptions, TurnResult } from "../types
 test("setup routes report status, start native Codex login, save through role route and finish for this run", async () => {
   const root = await mkdtemp(path.join(os.tmpdir(), "nemo-setup-routes-"));
   let claudeChecks = 0; let codexChecks = 0; let loginStarts = 0;
+  let browserFails = false; const openedUrls: string[] = [];
   const claude = fakeRuntime("claude");
   Object.assign(claude, { accountStatus: async () => { claudeChecks++; return { installed: true, signedIn: true }; } });
   const codex = fakeRuntime("codex");
@@ -20,7 +21,10 @@ test("setup routes report status, start native Codex login, save through role ro
     getAccountLoginState: () => ({ status: "pending", authUrl: "https://auth.openai.com/start" }),
   });
   const runner = new NemoRunner({ dataDirectory: root, runtimes: { claude, codex } });
-  const dashboard = new NemoDashboard(runner, 0, { workspace: root, permissionProfile: "command", prompt: "" });
+  const dashboard = new NemoDashboard(runner, 0, { workspace: root, permissionProfile: "command", prompt: "" }, async url => {
+    if (browserFails) throw new Error("browser launch failed");
+    openedUrls.push(url);
+  });
   let nextDashboard: NemoDashboard | undefined;
   try {
     await runner.start(); await dashboard.start();
@@ -47,10 +51,14 @@ test("setup routes report status, start native Codex login, save through role ro
     const unauthorized = await fetch(new URL("api/setup/codex-login", dashboard.url), { method: "POST", headers: { "Content-Type": "application/json" }, body: "{}" });
     assert.equal(unauthorized.status, 403);
     const login = await fetch(new URL("api/setup/codex-login", dashboard.url), { method: "POST", headers, body: "{}" });
-    assert.deepEqual(await login.json(), { authUrl: "https://auth.openai.com/start", status: "pending" });
+    assert.deepEqual(await login.json(), { authUrl: "https://auth.openai.com/start", status: "pending", browserOpened: true });
+    assert.deepEqual(openedUrls, ["https://auth.openai.com/start"]);
     assert.equal(loginStarts, 1);
     const loginState = await fetch(new URL("api/setup/codex-login", dashboard.url));
-    assert.deepEqual(await loginState.json(), { status: "pending", authUrl: "https://auth.openai.com/start" });
+    assert.deepEqual(await loginState.json(), { status: "pending", authUrl: "https://auth.openai.com/start", browserOpened: true });
+    browserFails = true;
+    const loginFallback = await fetch(new URL("api/setup/codex-login", dashboard.url), { method: "POST", headers, body: "{}" });
+    assert.deepEqual(await loginFallback.json(), { authUrl: "https://auth.openai.com/start", status: "pending", browserOpened: false, browserError: "browser launch failed" });
 
     const projectRoot = path.join(root, "configured-project"); await mkdir(projectRoot);
     const resolvedProjectRoot = await realpath(projectRoot);
