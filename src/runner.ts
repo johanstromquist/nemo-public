@@ -307,6 +307,12 @@ export class NemoRunner {
       if (current.status !== "idle") throw new AgentWorkspaceChangeConflictError("Only an idle agent can change workspace.");
       const trustedRoot = current.role === "master" ? workspace : this.store.getMaster()?.workspace ?? workspace;
       const nextWorkspace = current.provider === "codex" ? await resolveTrustedCodexWorkspace(workspace, trustedRoot) : workspace;
+      if (current.role === "master") {
+        for (const child of this.store.listAgents()) {
+          if (child.id === current.id || child.provider !== "codex" || child.status === "finished") continue;
+          await resolveTrustedCodexWorkspace(child.workspace, nextWorkspace);
+        }
+      }
       this.lifecycleOperations.add(agentId);
       try {
         this.cancelArchiveCheck(agentId);

@@ -133,6 +133,43 @@ test("Codex workspace change outside the master root returns 400 without stoppin
   } finally { await dashboard.close(); await runner.close(); await rm(root, { recursive: true, force: true }); }
 });
 
+test("master workspace change is refused when it would strand an active Codex child", async () => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "nemo-master-workspace-boundary-"));
+  const currentRoot = path.join(root, "current-root");
+  const childWorkspace = path.join(currentRoot, "child");
+  const proposedRoot = path.join(root, "proposed-root");
+  await Promise.all([mkdir(childWorkspace, { recursive: true }), mkdir(proposedRoot)]);
+  const runtime = workspaceRuntime();
+  const codexRuntime = workspaceRuntime("codex");
+  const runner = new NemoRunner({ dataDirectory: path.join(root, "data"), runtimes: { claude: runtime.adapter, codex: codexRuntime.adapter } });
+  const dashboard = new NemoDashboard(runner, 0, undefined, undefined, async () => proposedRoot);
+  try {
+    await runner.start();
+    runner.store.createAgent({ id: "master", name: "Nemo Control", provider: "claude", role: "master", teamId: null,
+      workspace: currentRoot, providerConversationId: "master-existing-session", permissionProfile: "command" });
+    runner.store.createAgent({ id: "child", name: "Codex child", provider: "codex", role: "worker", teamId: null,
+      workspace: childWorkspace, providerConversationId: "child-existing-session", permissionProfile: "command" });
+    await dashboard.start();
+    const token = await dashboardToken(dashboard);
+    await runner.talkToAgent("master", "Initial turn");
+    await waitUntil(() => runner.store.getAgent("master")?.status === "idle");
+    assert.equal(runtime.adapter.hasLiveSession("master"), true);
+
+    const response = await fetch(new URL("api/agents/master/workspace", dashboard.url), { method: "POST",
+      headers: dashboardHeaders(dashboard, token), body: JSON.stringify({ workspace: proposedRoot }) });
+    assert.equal(response.status, 400);
+    assert.match((await response.json() as { error: string }).error, /outside Nemo's workspace/);
+    assert.equal(runtime.stopCount(), 0);
+    assert.equal(runtime.adapter.hasLiveSession("master"), true);
+    const master = runner.store.getAgent("master")!;
+    assert.equal(master.workspace, currentRoot);
+    assert.equal(master.providerConversationId, "master-existing-session");
+    assert.deepEqual(runner.store.nativeSessionsFor("master").map(session => [session.sessionId, session.workspace]), [
+      ["master-existing-session", currentRoot],
+    ]);
+  } finally { await dashboard.close(); await runner.close(); await rm(root, { recursive: true, force: true }); }
+});
+
 test("Overview assets serve permissions, spaced actions and workspace Browse markup", async () => {
   const root = await mkdtemp(path.join(os.tmpdir(), "nemo-overview-workspace-markup-"));
   const runner = new NemoRunner({ dataDirectory: root, runtimes: { claude: workspaceRuntime().adapter } });
