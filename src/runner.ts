@@ -102,7 +102,7 @@ export class NemoRunner {
     this.prepareConfig = options.prepareRuntimeConfig ?? prepareRuntimeConfig;
     this.store = new AgentStore(path.join(this.data, "nemo.sqlite"));
     this.ipc = new LocalIpcServer(this.store);
-    this.runtimes = { claude: options.runtimes?.claude ?? new ClaudeRuntime(), codex: options.runtimes?.codex ?? new CodexRuntime() };
+    this.runtimes = { claude: options.runtimes?.claude ?? new ClaudeRuntime(), codex: options.runtimes?.codex ?? new CodexRuntime(undefined, this.data) };
     this.ipc.onAgentSpawned = agent => {
       void this.startSeat(agent).catch(error => this.onError?.(agent, error instanceof Error ? error : new Error(String(error))));
     };

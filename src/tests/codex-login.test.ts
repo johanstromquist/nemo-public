@@ -2,6 +2,9 @@ import assert from "node:assert/strict";
 import { EventEmitter } from "node:events";
 import { PassThrough, Writable } from "node:stream";
 import type { ChildProcess } from "node:child_process";
+import { mkdtemp, rm } from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
 import test from "node:test";
 import { CodexRuntime } from "../provider/codex.js";
 import { codexAccountSignedIn, isCodexLoginCompletion, parseCodexLoginStart } from "../provider/codex-login.js";
@@ -17,6 +20,7 @@ test("Codex account status detects signed-out and signed-in account/read results
 });
 
 test("Codex login uses app-server, confirms account/read and reloads the model list", async () => {
+  const dataDirectory = await mkdtemp(path.join(os.tmpdir(), "nemo-codex-login-"));
   let signedIn = false;
   const requests: Array<{ method: string; params: unknown }> = [];
   const runtime = new CodexRuntime({
@@ -39,7 +43,7 @@ test("Codex login uses app-server, confirms account/read and reloads the model l
       throw new Error(`Unexpected request ${request.method}`);
     }),
     loginTimeoutMs: 500,
-  });
+  }, dataDirectory);
   try {
     assert.deepEqual(await runtime.accountStatus(), { installed: true, signedIn: false });
     let reloaded: unknown;
@@ -52,10 +56,11 @@ test("Codex login uses app-server, confirms account/read and reloads the model l
     ] });
     assert.equal(requests.filter(request => request.method === "account/read").length, 3);
     assert.equal(requests.some(request => request.method === "account/login/start"), true);
-  } finally { await runtime.close(); }
+  } finally { await runtime.close(); await rm(dataDirectory, { recursive: true, force: true }); }
 });
 
 test("Codex reports probe errors and still attempts explicit sign-in after account/read fails", async () => {
+  const dataDirectory = await mkdtemp(path.join(os.tmpdir(), "nemo-codex-login-errors-"));
   const absent = new CodexRuntime({
     findExecutable: async () => { throw new Error("npm platform binary missing"); },
     spawn: () => { throw new Error("No process should be started"); },
@@ -74,16 +79,17 @@ test("Codex reports probe errors and still attempts explicit sign-in after accou
       };
       throw new Error(`Unexpected request ${request.method}`);
     }),
-  });
+  }, dataDirectory);
   try {
     assert.deepEqual(await runtime.accountStatus(), {
       installed: true, signedIn: null, diagnostic: "Codex account status could not be read: Probe failed: token=[redacted]",
     });
     assert.deepEqual(await runtime.startAccountLogin(), { authUrl: "https://auth.openai.com/start", status: "pending" });
-  } finally { await runtime.close(); }
+  } finally { await runtime.close(); await rm(dataDirectory, { recursive: true, force: true }); }
 });
 
 test("Codex allows two minutes for app-server initialization", async t => {
+  const dataDirectory = await mkdtemp(path.join(os.tmpdir(), "nemo-codex-login-timeout-"));
   t.mock.timers.enable({ apis: ["setTimeout"] });
   let initializeSent!: () => void;
   const initializing = new Promise<void>(resolve => { initializeSent = resolve; });
@@ -94,7 +100,7 @@ test("Codex allows two minutes for app-server initialization", async t => {
       initializeSent();
       return undefined;
     }),
-  });
+  }, dataDirectory);
   let completed = false;
   const status = runtime.accountStatus().finally(() => { completed = true; });
   await initializing;
@@ -102,10 +108,12 @@ test("Codex allows two minutes for app-server initialization", async t => {
   await new Promise<void>(resolve => setImmediate(resolve));
   assert.equal(completed, false);
   t.mock.timers.tick(1);
-  assert.deepEqual(await status, {
-    installed: true, signedIn: null,
-    diagnostic: "Codex app-server could not start: Codex app-server request timed out: initialize",
-  });
+  try {
+    assert.deepEqual(await status, {
+      installed: true, signedIn: null,
+      diagnostic: "Codex app-server could not start: Codex app-server request timed out: initialize",
+    });
+  } finally { await rm(dataDirectory, { recursive: true, force: true }); }
 });
 
 function fakeAppServer(handle: (request: { method: string; params: unknown }) => { result?: unknown; error?: { message: string }; notification?: unknown } | undefined): ChildProcess {

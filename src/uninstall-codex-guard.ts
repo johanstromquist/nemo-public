@@ -10,7 +10,7 @@ if (!workspace) {
   try {
     await findProviderExecutable("codex");
     const data = process.env.NEMO_DATA_DIR || appDataDirectory();
-    const runtime = new CodexRuntime();
+    const runtime = new CodexRuntime(undefined, data);
     try {
       process.stdout.write(`${await runtime.uninstallWorkspaceGuard(workspace, path.join(data, "codex-guard-setups.json"))}\n`);
     } finally {

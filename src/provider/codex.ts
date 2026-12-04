@@ -1,7 +1,8 @@
 import { randomUUID } from "node:crypto";
+import { mkdir } from "node:fs/promises";
 import { spawnOwned, stopProcessTree } from "../process.js";
 import { abortError as abortReason, throwIfAborted as throwForAbort, waitWithAbort as waitForAbort } from "./abort.js";
-import { findProviderExecutable } from "../paths.js";
+import { appDataDirectory, codexHomeDirectory, findProviderExecutable } from "../paths.js";
 import type { ChatAttachmentInput, NativeMessageSubmission, NativeSessionRecovery, ProviderAccountStatus, ProviderPlanStatus, ProviderSessionStatus, RuntimeAdapter, TokenUsage, TurnOptions, TurnResult, ToolCallUpdate } from "../types.js";
 import type { ChildProcess } from "node:child_process";
 import { readGuardEvidence } from "./guard-evidence.js";
@@ -71,7 +72,8 @@ export class CodexRuntime implements RuntimeAdapter {
   private loginState: CodexLoginState = { status: "idle" };
   private cancelLoginWait: (() => void) | undefined;
 
-  constructor(private readonly dependencies: CodexRuntimeDependencies = { findExecutable: () => findProviderExecutable("codex"), spawn: spawnOwned }) {}
+  constructor(private readonly dependencies: CodexRuntimeDependencies = { findExecutable: () => findProviderExecutable("codex"), spawn: spawnOwned },
+    private readonly dataDirectory = appDataDirectory()) {}
 
   async accountStatus(): Promise<ProviderAccountStatus> {
     try { await this.dependencies.findExecutable(); }
@@ -454,7 +456,10 @@ export class CodexRuntime implements RuntimeAdapter {
     signal?: AbortSignal, onSession?: (session: CodexSession) => void): Promise<CodexSession> {
     const executable = await this.dependencies.findExecutable();
     throwIfAborted(signal);
-    const child = this.dependencies.spawn({ executable, args: ["app-server"], cwd, env });
+    const codexHome = codexHomeDirectory(this.dataDirectory);
+    await mkdir(codexHome, { recursive: true });
+    // Codex reads sign-in and rollout state from CODEX_HOME, so each Nemo installation must keep using its own data directory.
+    const child = this.dependencies.spawn({ executable, args: ["app-server"], cwd, env: { ...env, CODEX_HOME: codexHome } });
     const pending = new Map<number, PendingRequest>();
     const stderr = new StderrTail();
     let stopPromise: Promise<void> | undefined;

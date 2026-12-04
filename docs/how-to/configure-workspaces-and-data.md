@@ -9,7 +9,7 @@ Start Nemo from its repository with Node.js 22.23.5. Workspace paths must name e
 ## Steps
 
 1. On first setup, choose the project root in the **Nemo setup** wizard. Nemo stores that path in its local settings. New MCP-spawned agents use this root unless a caller explicitly supplies a workspace override; the dashboard's new-agent form also starts with the saved root.
-2. To isolate a local installation, set `NEMO_DATA_DIR` before starting Nemo. Each distinct data directory has its own database, runtime configuration, role settings, and artefact library.
+2. To isolate a local installation, set `NEMO_DATA_DIR` before starting Nemo. Each distinct data directory has its own database, runtime configuration, role settings, artefact library, and Codex sign-in under `codex-home`.
 
    ```sh
    export NEMO_DATA_DIR="$PWD/.nemo-data/dev"
@@ -34,7 +34,7 @@ Start Nemo from its repository with Node.js 22.23.5. Workspace paths must name e
 
 ## Verify
 
-The dashboard URL is printed by the process. The setup page shows the saved project root. To use a separate installation, confirm that you launched it with the intended `NEMO_DATA_DIR` before creating agents; existing data is not copied between directories.
+The dashboard URL is printed by the process. The setup page shows the saved project root. To use a separate installation, confirm that you launched it with the intended `NEMO_DATA_DIR` before creating agents; existing data and Codex sign-in are not copied between directories.
 
 ## Troubleshooting
 

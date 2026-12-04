@@ -130,6 +130,11 @@ export function appDataDirectory(env: NodeJS.ProcessEnv = process.env): string {
   return path.join(home, "Library", "Application Support", "Nemo");
 }
 
+/** Returns the absolute Codex home owned by one Nemo data directory. */
+export function codexHomeDirectory(dataDirectory: string): string {
+  return path.resolve(dataDirectory, "codex-home");
+}
+
 /** Includes the root itself and rejects relative traversal using platform-specific path rules. */
 export function isWithinPath(candidate: string, root: string, platform = process.platform): boolean {
   const pathApi = platform === "win32" ? path.win32 : path;
