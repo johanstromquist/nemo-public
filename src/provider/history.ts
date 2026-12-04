@@ -529,8 +529,10 @@ class StreamingJsonLineParser {
   private readonly output: Buffer[] = [];
   private outputLength = 0;
   private readonly frames: Array<{ kind: "object" | "array"; key: string; attachment: boolean }> = [];
-  private mode: "normal" | "string" | "skip-data" = "normal";
+  private mode: "normal" | "string" | "skip-data" | "image-url-probe" = "normal";
   private escaped = false;
+  private imageUrlProbe: number[] = [];
+  private imageUrlFrame: { kind: "object" | "array"; key: string; attachment: boolean } | null = null;
   private tokenFrame: { kind: "object" | "array"; key: string; attachment: boolean } | null = null;
   private token: number[] = [];
   private tokenValid = true;
@@ -542,6 +544,44 @@ class StreamingJsonLineParser {
     let copyStart = 0;
     for (let index = 0; index < chunk.length;) {
       const byte = chunk[index]!;
+      if (this.mode === "image-url-probe") {
+        const prefix = "data:";
+        if (byte === prefix.charCodeAt(this.imageUrlProbe.length)) {
+          this.imageUrlProbe.push(byte);
+          index++;
+          if (this.imageUrlProbe.length === prefix.length) {
+            this.append(Buffer.from([0x22]), 0, 1);
+            this.mode = "skip-data";
+            this.escaped = false;
+            this.imageUrlProbe = [];
+            this.imageUrlFrame = null;
+          }
+          continue;
+        }
+        if (byte === 0x22) {
+          const value = Buffer.from([0x22, ...this.imageUrlProbe, 0x22]);
+          this.append(value, 0, value.length);
+          copyStart = index + 1;
+          this.mode = "normal";
+          if (this.imageUrlFrame?.kind === "object") this.imageUrlFrame.key = "";
+          this.imageUrlProbe = [];
+          this.imageUrlFrame = null;
+          index++;
+          continue;
+        }
+        const value = Buffer.from([0x22, ...this.imageUrlProbe, byte]);
+        this.append(value, 0, value.length);
+        copyStart = index + 1;
+        this.mode = "string";
+        this.tokenFrame = this.imageUrlFrame?.kind === "object" ? this.imageUrlFrame : null;
+        this.token = [...this.imageUrlProbe, byte];
+        this.tokenValid = byte !== 0x5c;
+        this.escaped = byte === 0x5c;
+        this.imageUrlProbe = [];
+        this.imageUrlFrame = null;
+        index++;
+        continue;
+      }
       if (this.mode === "skip-data") {
         if (this.escaped) this.escaped = false;
         else if (byte === 0x5c) this.escaped = true;
@@ -577,6 +617,12 @@ class StreamingJsonLineParser {
           copyStart = index + 1;
           this.mode = "skip-data";
           this.escaped = false;
+        } else if (parent?.kind === "object" && parent.key === "image_url" && this.frames.some(frame => frame.attachment)) {
+          this.append(chunk, copyStart, index);
+          copyStart = index + 1;
+          this.mode = "image-url-probe";
+          this.imageUrlProbe = [];
+          this.imageUrlFrame = parent;
         } else {
           this.mode = "string";
           this.tokenFrame = parent?.kind === "object" ? parent : null;
@@ -598,7 +644,7 @@ class StreamingJsonLineParser {
       }
       index++;
     }
-    if (this.mode !== "skip-data") this.append(chunk, copyStart, chunk.length);
+    if (this.mode !== "skip-data" && this.mode !== "image-url-probe") this.append(chunk, copyStart, chunk.length);
   }
 
   finish(): { value: unknown | null; logicalBytes: number } {
@@ -658,6 +704,9 @@ export function stripNativeAttachmentPayloads(line: Uint8Array): Buffer {
           const value = source.subarray(index + 1, end).toString("utf8");
           if (value === "image" || value === "document" || value === "input_image") frame.attachment = true;
         } else if (key === "data" && stack.some(value => value.attachment) && end > index + 1) {
+          ranges.push([index + 1, end]);
+        } else if (key === "image_url" && stack.some(value => value.attachment)
+          && source.subarray(index + 1, index + 6).toString("ascii") === "data:") {
           ranges.push([index + 1, end]);
         }
         frame.key = "";

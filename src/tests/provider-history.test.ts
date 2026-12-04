@@ -624,6 +624,57 @@ test("large attachment records resume across changing runner page capacities and
   }
 });
 
+test("Codex history strips large inline image URLs from response and user event records", async () => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "nemo-codex-large-image-url-history-"));
+  const file = path.join(root, "session.jsonl");
+  try {
+    const dataUrl = `data:image/jpeg;base64,${"A".repeat(2_600_000)}`;
+    const rows = [
+      { type: "event_msg", payload: { type: "item_completed", item: { id: "before", type: "UserMessage", content: [{ type: "text", text: "before" }] } } },
+      { type: "response_item", payload: { type: "message", role: "user", content: [
+        { type: "input_text", text: "submitted prompt" }, { type: "input_image", image_url: dataUrl, source: "ordinary-field" },
+        { type: "input_image", image_url: "https://example.test/image.jpg", source: "ordinary-url" },
+      ] } },
+      { type: "event_msg", payload: { type: "item_completed", item: { id: "image-user", type: "UserMessage", content: [
+        { type: "text", text: "visible codex image" }, { type: "image", image_url: dataUrl, source: "ordinary-field" },
+      ] } } },
+      { type: "event_msg", payload: { type: "item_completed", item: { id: "after", type: "UserMessage", content: [{ type: "text", text: "after" }] } } },
+    ];
+    await writeFile(file, `${rows.map(value => JSON.stringify(value)).join("\n")}\n`);
+    const decode = (raw: unknown) => {
+      const row = raw as Record<string, unknown>;
+      if (row.type === "response_item") {
+        const content = ((row.payload as Record<string, unknown>).content as Array<Record<string, unknown>>);
+        assert.equal(content[0]!.text, "submitted prompt");
+        assert.equal(content[1]!.image_url, "");
+        assert.equal(content[1]!.source, "ordinary-field");
+        assert.equal(content[2]!.image_url, "https://example.test/image.jpg");
+        assert.equal(content[2]!.source, "ordinary-url");
+        return [];
+      }
+      return decodeCodexRecord(sessionId, raw);
+    };
+    const items: NativeHistoryItem[] = [];
+    let cursor: string | null = null;
+    let pageSize = 1;
+    let pages = 0;
+    do {
+      const page = await readJsonlHistoryPage({ file, provider: "codex", sessionId, cursor, pageSize, decode,
+        decoderKey: "codex-large-image-url-fixture" });
+      assert.ok(page.bytesRead <= 1024 * 1024);
+      items.unshift(...page.items);
+      cursor = page.nextCursor;
+      pageSize = pageSize === 1 ? 2 : 1;
+      pages++;
+      assert.ok(pages < 20, "large Codex image rows continue within the bounded read budget");
+    } while (cursor);
+    assert.deepEqual(items.map(item => item.text), ["before", "visible codex image", "after"]);
+    assert.ok(pages > 6);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
 test("Codex standalone tool outputs correlate with older calls after page merge", () => {
   const call: NativeHistoryItem = { id: "codex:item:call-1", sessionId: "codex-session", role: "assistant", kind: "tool_call", text: "Run command", createdAtMs: 1,
     toolCall: { callId: "call-1", name: "Run command", arguments: { command: "pwd" }, result: null, status: "running", resultTruncated: false } };
