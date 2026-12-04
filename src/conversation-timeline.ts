@@ -1,4 +1,4 @@
-import type { ConversationTimelineItem, ConversationTimelinePage } from "./types.js";
+import type { ConversationEntry, ConversationTimelineItem, ConversationTimelinePage } from "./types.js";
 
 export type ConversationRequestKind = "refresh" | "older";
 
@@ -74,6 +74,137 @@ export class ConversationRequestOwner {
   }
 }
 
+/** Combines loaded pages oldest-first, places local failures with their input, and suppresses matching persisted error text. */
 export function chronologicalConversationTimeline(pages: readonly ConversationTimelinePage[]): ConversationTimelineItem[] {
-  return [...pages].reverse().flatMap(page => page.items);
+  const items = [...pages].reverse().flatMap(page => page.items).map(normalizeStoredFailureEntry);
+  return placeAndDedupeFailedTurns(items);
+}
+
+/** Adds one turn-failure prefix and removes repeated adjacent diagnostic lines. */
+export function turnFailureText(diagnostic: string): string {
+  // Providers can wrap the same rejection or repeat its final line in their error string.
+  const withoutRepeatedPrefix = diagnostic.trim().replace(/^(?:Turn failed:\s*)+/i, "");
+  const lines = withoutRepeatedPrefix.split(/\r?\n/);
+  const uniqueLines = lines.filter((line, index) => index === 0 || line !== lines[index - 1]);
+  return `Turn failed: ${uniqueLines.join("\n")}`;
+}
+
+function placeAndDedupeFailedTurns(items: ConversationTimelineItem[]): ConversationTimelineItem[] {
+  const removed = new Set<ConversationTimelineItem>();
+  for (let index = 0; index < items.length; index++) {
+    const overlay = items[index];
+    if (!overlay || overlay.kind !== "entry" || !isSyntheticTurnFailure(overlay)) continue;
+    const persistedPair = findPersistedFailurePair(items, index, overlay.entry);
+    if (persistedPair) removed.add(overlay);
+  }
+  const remainingItems = items.filter(item => !removed.has(item));
+  const failureOverlays = remainingItems.filter((item): item is Extract<ConversationTimelineItem, { kind: "entry" }> =>
+    item.kind === "entry" && isSyntheticTurnFailure(item));
+
+  const failuresByClientId = new Map<string, ConversationEntry[]>();
+  for (const item of failureOverlays) {
+    if (!item.entry.nativeClientMessageId) continue;
+    const failures = failuresByClientId.get(item.entry.nativeClientMessageId) ?? [];
+    failures.push(item.entry);
+    failuresByClientId.set(item.entry.nativeClientMessageId, failures);
+  }
+  const baseItems = remainingItems.filter(item => !(item.kind === "entry" && isSyntheticTurnFailure(item)));
+  const result: ConversationTimelineItem[] = [];
+  const insertedFailures = new Set<ConversationEntry>();
+  for (let index = 0; index < baseItems.length; index++) {
+    const item = baseItems[index]!;
+    result.push(item);
+    if (item.kind !== "entry" || item.entry.role !== "user" || !item.entry.nativeClientMessageId) continue;
+    const clientId = item.entry.nativeClientMessageId;
+    while (index + 1 < baseItems.length) {
+      const next = baseItems[index + 1];
+      if (next?.kind !== "entry" || next.entry.kind !== "tool_call" || next.entry.nativeClientMessageId !== clientId) break;
+      result.push(next);
+      index++;
+    }
+    const failures = failuresByClientId.get(clientId);
+    if (failures?.length) {
+      result.push(...failures.map(entry => ({ kind: "entry", entry: { ...entry, text: turnFailureText(entry.text) } } as const)));
+      for (const failure of failures) insertedFailures.add(failure);
+      failuresByClientId.delete(clientId);
+    }
+  }
+  return [...result, ...failureOverlays.filter(item => !insertedFailures.has(item.entry))
+    .map(item => ({ ...item, entry: { ...item.entry, text: turnFailureText(item.entry.text) } }))];
+}
+
+function findPersistedFailurePair(items: ConversationTimelineItem[], overlayIndex: number, overlay: ConversationEntry): ConversationTimelineItem | null {
+  const identity = overlay.nativeClientMessageId;
+  if (identity) {
+    const direct = items.find((item, index) => index !== overlayIndex && isPersistedFailure(item)
+      && item.entry.nativeClientMessageId === identity);
+    if (direct) return direct;
+
+    const submittedAt = items.findIndex(item => item.kind === "entry" && item.entry.role === "user"
+      && item.entry.nativeClientMessageId === identity);
+    if (submittedAt >= 0) {
+      for (let index = submittedAt + 1; index < items.length; index++) {
+        const candidate = items[index];
+        if (candidate?.kind !== "entry") break;
+        if (candidate.entry.kind === "tool_call") {
+          if (candidate.entry.nativeClientMessageId && candidate.entry.nativeClientMessageId !== identity) break;
+          continue;
+        }
+        if (candidate.entry.role !== "assistant" || candidate.entry.nativeId?.startsWith("live:")
+          || (candidate.entry.nativeClientMessageId && candidate.entry.nativeClientMessageId !== identity)
+          || !sameFailureText(candidate.entry, overlay)) break;
+        return candidate;
+      }
+    }
+  }
+
+  for (const candidateIndex of [overlayIndex - 1, overlayIndex + 1]) {
+    const candidate = items[candidateIndex];
+    if (candidate && isPersistedFailure(candidate)
+      && (!candidate.entry.nativeClientMessageId || candidate.entry.nativeClientMessageId === identity)
+      && sameFailureText(candidate.entry, overlay)
+      && isImmediateLegacyPair(items, candidateIndex, overlayIndex, identity)) return candidate;
+  }
+  return null;
+}
+
+function isImmediateLegacyPair(items: ConversationTimelineItem[], failureIndex: number, overlayIndex: number, identity: string | undefined): boolean {
+  if (!identity) return Math.abs(failureIndex - overlayIndex) === 1;
+  let submittedAt = -1;
+  for (let index = failureIndex - 1; index >= 0; index--) {
+    const item = items[index];
+    if (item?.kind === "entry" && item.entry.role === "user" && item.entry.nativeClientMessageId === identity) {
+      submittedAt = index;
+      break;
+    }
+  }
+  if (submittedAt < 0) return false;
+  for (let index = submittedAt + 1; index < failureIndex; index++) {
+    if (index === overlayIndex) continue;
+    const item = items[index];
+    if (item?.kind !== "entry" || item.entry.kind !== "tool_call"
+      || (item.entry.nativeClientMessageId && item.entry.nativeClientMessageId !== identity)) return false;
+  }
+  return true;
+}
+
+function isPersistedFailure(item: ConversationTimelineItem): item is Extract<ConversationTimelineItem, { kind: "entry" }> {
+  return item.kind === "entry" && item.entry.role === "assistant" && item.entry.kind === "message"
+    && !item.entry.nativeId?.startsWith("live:")
+    && (item.entry.status === "failed" || /^Turn failed:/i.test(item.entry.text));
+}
+
+function sameFailureText(first: ConversationEntry, second: ConversationEntry): boolean {
+  return turnFailureText(first.text) === turnFailureText(second.text);
+}
+
+function isSyntheticTurnFailure(item: Extract<ConversationTimelineItem, { kind: "entry" }>): boolean {
+  return item.kind === "entry" && item.entry.role === "assistant" && item.entry.status === "failed"
+    && item.entry.kind === "message" && item.entry.nativeId?.startsWith("live:") === true;
+}
+
+function normalizeStoredFailureEntry(item: ConversationTimelineItem): ConversationTimelineItem {
+  if (item.kind !== "entry" || item.entry.role !== "assistant" || item.entry.kind !== "message"
+    || (item.entry.status !== "failed" && !/^Turn failed:/i.test(item.entry.text))) return item;
+  return { kind: "entry", entry: { ...item.entry, text: turnFailureText(item.entry.text) } };
 }

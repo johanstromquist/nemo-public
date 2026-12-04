@@ -24,6 +24,7 @@ import { recoverAllTranscriptArchiveRotations, rotateTranscriptArchive, transcri
 import { enforceAttachmentBatch, validateChatAttachment } from "./chat-attachments.js";
 import { NativeMessageSubmissionRejectedError } from "./provider/native-message.js";
 import { visibleAttachmentMessageText } from "./provider/history.js";
+import { turnFailureText } from "./conversation-timeline.js";
 
 const seatIdentity = {
   master: "You are Nemo Control. Coordinate work across teams, assign it through team leads, and report progress and decisions to the user.",
@@ -788,7 +789,8 @@ export class NemoRunner {
     const toolCall = sanitizeToolCallData(update);
     const status = toolCall.status === "running" ? "working" : toolCall.status === "done" ? "complete" : "failed";
     const key = `${clientMessageId}:tool:${toolCall.callId}`;
-    const entry: ConversationEntry = { id: stableNumericId(`live:${key}`), nativeId: `live:${key}`, agentId, role: "assistant", text: toolCall.name, status,
+    const entry: ConversationEntry = { id: stableNumericId(`live:${key}`), nativeId: `live:${key}`, nativeClientMessageId: clientMessageId,
+      agentId, role: "assistant", text: toolCall.name, status,
       createdAt: new Date().toISOString(), kind: "tool_call", toolCall };
     this.setLiveEntry(agentId, key, entry);
     return key;
@@ -1164,19 +1166,19 @@ export class NemoRunner {
       const current = this.store.getAgent(agent.id);
       const error = outcome.error instanceof Error ? outcome.error : new Error(String(outcome.error));
       const diagnostic = safeDiagnostic(error.message) || "The provider ended the turn without an error message.";
-      this.lastErrors.set(agent.id, diagnostic);
-      const failureText = `Turn failed: ${diagnostic}`;
+      this.lastErrors.delete(agent.id);
+      const failureText = turnFailureText(diagnostic);
       const entries = this.liveConversationEntries.get(agent.id);
       for (const key of liveEntryIds) {
         const entry = entries?.get(key);
         if (entry?.kind === "tool_call" && entry.toolCall?.status === "running") {
-          entries!.set(key, { ...entry, status: "failed", toolCall: { ...entry.toolCall, result: failureText, status: "failed" } });
+          entries!.set(key, { ...entry, status: "failed", toolCall: { ...entry.toolCall, result: null, status: "failed" } });
         }
       }
       const userEntry = entries?.get(clientMessageId);
       if (userEntry) entries!.set(clientMessageId, { ...userEntry, status: "failed" });
       this.setLiveEntry(agent.id, `${clientMessageId}:failure`, { id: stableNumericId(`live:${clientMessageId}:failure`),
-        nativeId: `live:${clientMessageId}:failure`, agentId: agent.id,
+        nativeId: `live:${clientMessageId}:failure`, nativeClientMessageId: clientMessageId, agentId: agent.id,
         role: "assistant", text: failureText, status: "failed", createdAt: new Date().toISOString(), kind: "message", toolCall: null });
       this.store.notifyAgentChanged(agent.id);
       if (current && current.status !== "finished") this.store.updateAgent(agent.id, { status: remaining ? "working" : "idle", ...(remaining ? {} : { finishedReason: diagnostic }) });

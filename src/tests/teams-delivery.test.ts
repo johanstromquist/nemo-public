@@ -593,11 +593,14 @@ test("failed native turns show sanitized conversation errors and fail only their
         "one rejected submission creates one failed-turn entry");
       const firstFailure = entries.find(entry => entry.role === "assistant" && entry.status === "failed" && entry.kind === "message")!;
       assert.match(firstFailure.text, /Turn failed: Synthetic provider failure/);
+      assert.equal([...firstFailure.text.matchAll(/Turn failed:/g)].length, 1);
       assert.match(firstFailure.text, /token=\[redacted\]/);
       assert.equal(firstFailure.text.includes("do-not-show-this-value"), false);
-      assert.equal(runner.dashboardLastErrors[agent.id]?.includes("do-not-show-this-value"), false);
-      assert.match(runner.dashboardLastErrors[agent.id] ?? "", /token=\[redacted\]/);
+      assert.equal(runner.dashboardLastErrors[agent.id]?.includes("do-not-show-this-value") ?? false, false);
+      assert.equal(runner.dashboardLastErrors[agent.id], undefined, "the same turn diagnostic is not repeated in inspector state");
       assert.equal(entries.find(entry => entry.toolCall?.callId === "first-running")?.toolCall?.status, "failed");
+      assert.equal(entries.find(entry => entry.toolCall?.callId === "first-running")?.toolCall?.result, null,
+        "the failed chip does not repeat the inline turn diagnostic");
       assert.equal(entries.find(entry => entry.toolCall?.callId === "first-complete")?.toolCall?.status, "done");
       assert.equal(entries.find(entry => entry.toolCall?.callId === "second-running")?.toolCall?.status, "running");
       assert.equal(runner.store.getAgent(agent.id)?.status, "working", "another active turn keeps the agent working");
