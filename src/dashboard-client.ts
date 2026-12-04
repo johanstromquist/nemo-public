@@ -1,6 +1,6 @@
 import type { DashboardState, DashboardAgent } from "./dashboard-state.js";
 import { chronologicalConversationTimeline, ConversationRequestOwner } from "./conversation-timeline.js";
-import type { ArtifactRecord, ConversationTimelineItem, ConversationTimelinePage, Provider, ProviderModelCatalog, ProviderPlanStatus, ToolCallRecord } from "./types.js";
+import type { ArtifactRecord, ConversationTimelineItem, ConversationTimelinePage, Provider, ProviderAccountStatus, ProviderModelCatalog, ProviderPlanStatus, ToolCallRecord } from "./types.js";
 import { renderMarkdown } from "./markdown.js";
 import { harnessChipLabel } from "./harness.js";
 import { resolveDisplayedModel, resolvePendingModel } from "./model-display.js";
@@ -16,8 +16,7 @@ let artifactPreviewController: AbortController | null = null;
 let state: DashboardState | null = null;
 let selectedAgentId: string | null = null;
 let activePanel = "overview";
-type SetupProviderStatus = { installed: boolean; signedIn: boolean | null };
-type SetupStatus = { providers: Record<Provider, SetupProviderStatus>; roles: DashboardState["roles"]; modelsUnset: boolean; needsControl: boolean; shouldOpen: boolean; projectRoot: string };
+type SetupStatus = { providers: Record<Provider, ProviderAccountStatus>; roles: DashboardState["roles"]; modelsUnset: boolean; needsControl: boolean; shouldOpen: boolean; projectRoot: string };
 type SetupSelection = Record<Provider, string> & { defaultProvider?: Provider | undefined };
 let setupStatus: SetupStatus | null = null;
 let setupCatalogs: Partial<Record<Provider, ProviderModelCatalog>> = {};
@@ -214,7 +213,12 @@ function renderProviderStep(root: HTMLElement): void {
     card.append(node("h3", provider === "claude" ? "Claude Code" : "Codex"));
     card.append(node("p", !status.installed ? "Not installed" : status.signedIn === true ? "Installed and signed in" : status.signedIn === false ? "Installed and signed out" : "Installed; sign-in status could not be confirmed."));
     if (provider === "claude" && status.installed && status.signedIn !== true) card.append(node("p", "Sign in with Claude Code in a terminal by running claude /login, then return here."));
-    if (provider === "codex" && status.installed && status.signedIn === false) {
+    if (status.diagnostic) card.append(node("p", status.diagnostic));
+    if (provider === "codex" && status.signedIn !== true) {
+      const retry = node("button", "Retry Codex check"); retry.className = "button"; retry.type = "button"; retry.disabled = setupBusy;
+      retry.addEventListener("click", () => { void retryCodexCheck(); }); card.append(retry);
+    }
+    if (provider === "codex" && status.installed && status.signedIn !== true) {
       const login = node("button", "Sign in with Codex"); login.className = "button"; login.type = "button"; login.disabled = setupBusy;
       login.addEventListener("click", () => { void beginCodexLogin(); }); card.append(login);
       const info = setupStatus as SetupStatus & { codexLogin?: { status: string; authUrl?: string; error?: string } };
@@ -305,6 +309,16 @@ function renderReviewStep(root: HTMLElement): void {
   root.append(list);
 }
 
+async function retryCodexCheck(): Promise<void> {
+  setupBusy = true; renderSetupWizard();
+  try {
+    const status = await request<SetupStatus>("/api/setup");
+    if (status.providers.codex.signedIn === true) await refreshCodexModelsAfterLogin(status);
+    else if (setupStatus) setupStatus.providers.codex = status.providers.codex;
+  } catch (error) { notice(error instanceof Error ? error.message : "Codex status could not be checked."); }
+  finally { setupBusy = false; renderSetupWizard(); }
+}
+
 async function beginCodexLogin(): Promise<void> {
   setupBusy = true; renderSetupWizard();
   try {
@@ -329,9 +343,9 @@ function pollCodexLogin(): void {
   }, 1000);
 }
 
-async function refreshCodexModelsAfterLogin(): Promise<void> {
+async function refreshCodexModelsAfterLogin(status?: SetupStatus): Promise<void> {
   try {
-    setupStatus = await request<SetupStatus>("/api/setup");
+    setupStatus = status ?? await request<SetupStatus>("/api/setup");
     modelCatalogs.delete("codex"); setupCatalogs.codex = await loadModelCatalog("codex");
     const missingId = setupCatalogs.codex.models.find(model => !fullModelId("codex", model));
     if (missingId) throw new Error(`codex model catalog entry has no full ID: ${JSON.stringify(missingId)}`);
