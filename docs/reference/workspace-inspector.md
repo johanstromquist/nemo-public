@@ -4,7 +4,7 @@ Use the right-hand panel in the Nemo dashboard to inspect your workspace and man
 
 ## Overview
 
-**Agent activity** shows counts for all seats. **Selected agent** shows the seat’s name, role, harness, model, workspace, and any recent error.
+**Agent activity** shows counts for all seats. **Selected agent** shows the seat’s name, role, harness, model, profile, workspace, and any recent error. Use **Decommission agent** here to stop and hide the selected seat while preserving its conversation.
 
 The **Role** selector offers the built-in role for the seat’s position in the chain and any custom worker roles. Changing role updates the seat’s inherited model unless it has an explicit model override. The **Model** selector uses the selected harness’s live catalog and shows the harness-reported model when available. Choose a catalog model and click **Save harness and model** to pin it, or choose **Use role’s model** to clear the override. An idle seat uses the saved model on its next turn. If the seat is busy, the running turn finishes with its current model and later turns use the saved choice. The overview updates from the saved response while preserving the focused control.
 
@@ -20,4 +20,4 @@ View reported input, output, and cache tokens for Claude Code and Codex. Provide
 
 ## Settings
 
-Review the selected seat’s profile and workspace, decommission it, or reopen setup. Under **Roles**, configure model choices and instructions for built-in roles and add or edit custom worker roles. These choices apply to seats using the role’s model. Use **Overview** to set a model for an individual seat.
+Settings contains Nemo-wide setup and role configuration. Reopen setup with **Open setup wizard**. Under **Roles**, configure model choices and instructions for built-in roles and add or edit custom worker roles. These choices apply to seats using the role’s model. Use **Overview** to inspect or change an individual seat.

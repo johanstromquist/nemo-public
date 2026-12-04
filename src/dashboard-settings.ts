@@ -1,20 +1,17 @@
-import type { DashboardAgent, DashboardState } from "./dashboard-state.js";
+import type { DashboardState } from "./dashboard-state.js";
 import type { Provider, ProviderModelCatalog } from "./types.js";
 import { modelForSelection } from "./dashboard-model-options.js";
 import { providerMetadata } from "./provider/metadata.js";
 
 interface DashboardSettingsOptions {
   getState(): DashboardState | null;
-  getSelectedAgentId(): string | null;
   isActive(): boolean;
   byId<T extends HTMLElement>(id: string): T;
   node<K extends keyof HTMLElementTagNameMap>(tag: K, text?: string): HTMLElementTagNameMap[K];
   request<T>(url: string, init?: RequestInit): Promise<T>;
   notice(message: string): void;
-  modelLabel(agent: DashboardAgent): string;
   modelSelect(label: string, provider: Provider, value: string, loadCatalog: boolean): HTMLSelectElement;
   loadModelCatalog(provider: Provider): Promise<ProviderModelCatalog>;
-  inspectorRow(label: string, value: string): HTMLElement;
   openSetupWizard(): void;
 }
 
@@ -26,11 +23,11 @@ export class DashboardSettings {
 
   constructor(private readonly options: DashboardSettingsOptions) {}
 
-  render(current: DashboardState, agent: DashboardAgent | undefined): void {
-    const signature = JSON.stringify([agentInspectorValues(agent), current.roles, current.providerDefaults, current.providerModelNames]);
+  render(current: DashboardState): void {
+    const signature = JSON.stringify([current.roles, current.providerDefaults, current.providerModelNames]);
     const root = this.options.byId("settings");
     if (this.signature === signature || root.contains(document.activeElement)) return;
-    this.renderSettings(agent);
+    this.renderSettings();
     this.signature = signature;
   }
 
@@ -162,7 +159,7 @@ export class DashboardSettings {
         this.savingForms.delete(saveContext);
         if (save.isConnected) save.disabled = false;
         const current = this.options.getState();
-        if (current && this.options.isActive()) this.renderSettings(current.agents.find(item => item.id === this.options.getSelectedAgentId()));
+        if (current && this.options.isActive()) this.renderSettings();
       }
     });
     actions.append(save);
@@ -173,7 +170,7 @@ export class DashboardSettings {
           await this.options.request(`/api/roles/${encodeURIComponent(role.key)}`, { method: "DELETE" });
           this.clearDrafts(`role:${role.key}:`);
           const state = this.options.getState();
-          if (state) { state.roles = state.roles.filter(item => item.key !== role.key); this.renderSettings(state.agents.find(item => item.id === this.options.getSelectedAgentId())); }
+          if (state) { state.roles = state.roles.filter(item => item.key !== role.key); this.renderSettings(); }
         } catch (error) { this.options.notice(error instanceof Error ? error.message : "Role could not be removed."); }
       });
       actions.append(remove);
@@ -181,31 +178,12 @@ export class DashboardSettings {
     card.append(actions); return card;
   }
 
-  private renderSettings(agent: DashboardAgent | undefined): void {
+  private renderSettings(): void {
     const options = this.options;
     const state = options.getState();
-    const root = options.byId("settings"); root.replaceChildren(options.node("h3", "Agent settings"));
+    const root = options.byId("settings"); root.replaceChildren(options.node("h3", "Nemo settings"));
     const setupButton = options.node("button", "Open setup wizard"); setupButton.type = "button"; setupButton.className = "button";
     setupButton.addEventListener("click", () => { options.openSetupWizard(); }); root.append(setupButton);
-    if (agent) {
-      root.append(options.inspectorRow("Agent", agent.name), options.inspectorRow("Provider", agent.provider),
-        options.inspectorRow("Role", state?.roles.find(role => role.key === agent.assignedRole)?.name ?? agent.assignedRole),
-        options.inspectorRow("Model", options.modelLabel(agent)), options.inspectorRow("Profile", agent.permissionProfile), options.inspectorRow("Workspace", agent.workspace));
-      const action = options.node("button", "Decommission agent");
-      action.className = "button settings-danger";
-      action.addEventListener("click", async () => {
-        action.disabled = true;
-        try {
-          await options.request(`/api/agents/${encodeURIComponent(agent.id)}/stop`, { method: "POST", body: "{}" });
-          options.notice(`${agent.name} decommissioned.`);
-        } catch (error) {
-          options.notice(error instanceof Error ? error.message : "Could not decommission agent.");
-        } finally {
-          action.disabled = false;
-        }
-      });
-      root.append(action);
-    } else root.append(options.node("p", "Select an agent to see its settings."));
     root.append(options.node("h3", "Roles")); root.append(options.node("p", "Models are set independently for Claude Code and Codex. A blank selection uses the model shown in its selector."));
     const roles = state?.roles ?? [];
     for (const kind of ["nemo-control", "team-lead", "default-worker"] as const) {
@@ -213,7 +191,7 @@ export class DashboardSettings {
     }
     for (const role of roles.filter(item => item.kind === "custom-worker")) root.append(this.roleEditor(role));
     const add = options.node("form"); add.className = "role-add-form";
-    const addDraftPrefix = `new-role:${options.getSelectedAgentId() ?? "__none__"}:`;
+    const addDraftPrefix = "new-role:global:";
     const addContext = `add-role:${addDraftPrefix}`;
     const nameField = options.node("label"); nameField.className = "field"; nameField.append(options.node("span", "Add custom worker role"));
     const nameInput = options.node("input"); nameInput.name = "name"; nameInput.required = true; nameInput.maxLength = 80; nameInput.placeholder = "e.g. Research analyst"; nameField.append(nameInput);
@@ -251,15 +229,10 @@ export class DashboardSettings {
         this.savingForms.delete(addContext);
         if (create.isConnected) create.disabled = false;
         const current = options.getState();
-        if (current && options.isActive()) this.renderSettings(current.agents.find(item => item.id === options.getSelectedAgentId()));
+        if (current && options.isActive()) this.renderSettings();
       }
     });
     root.append(add);
-    if (state) this.signature = JSON.stringify([agentInspectorValues(agent), state.roles, state.providerDefaults, state.providerModelNames]);
+    if (state) this.signature = JSON.stringify([state.roles, state.providerDefaults, state.providerModelNames]);
   }
-}
-
-function agentInspectorValues(agent: DashboardAgent | undefined): unknown {
-  return agent ? [agent.id, agent.name, agent.provider, agent.role, agent.assignedRole, agent.model,
-    agent.modelOverride, agent.reportedModel, agent.permissionProfile, agent.workspace, agent.lastError] : null;
 }
