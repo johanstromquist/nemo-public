@@ -403,7 +403,7 @@ async function finishSetup(confirmedChoices: SetupChoiceConfirmations): Promise<
   catch (error) { setupBusy = false; notice(error instanceof Error ? error.message : "Setup could not be finished."); renderSetupWizard(); return; }
   setupBusy = false; byId("setup-wizard-backdrop").hidden = true;
   if (setupTimer !== undefined) window.clearTimeout(setupTimer);
-  if (state && activePanel === "settings") settingsPanel.render(state, state.agents.find(agent => agent.id === selectedAgentId));
+  if (state && activePanel === "settings") settingsPanel.render(state);
 }
 
 function modelSelect(label: string, provider: Provider, value: string, loadCatalog: boolean): HTMLSelectElement {
@@ -428,16 +428,13 @@ function modelSelect(label: string, provider: Provider, value: string, loadCatal
 
 const settingsPanel = new DashboardSettings({
   getState: () => state,
-  getSelectedAgentId: () => selectedAgentId,
   isActive: () => activePanel === "settings",
   byId,
   node,
   request,
   notice,
-  modelLabel,
   modelSelect,
   loadModelCatalog,
-  inspectorRow,
   openSetupWizard: () => { void openSetupWizard(false); },
 });
 
@@ -925,7 +922,19 @@ function renderOverviewAgent(workspace: HTMLElement, current: DashboardState, ag
         notice(error instanceof Error ? error.message : "The harness or model could not be saved.");
       } finally { saving = false; updateControls(); }
     });
-    workspace.append(harnessField, modelField, effortField, save, hint, inspectorRow("Workspace", agent.workspace));
+    workspace.append(harnessField, modelField, effortField, save, hint,
+      inspectorRow("Profile", agent.permissionProfile), inspectorRow("Workspace", agent.workspace));
+    const decommission = node("button", "Decommission agent"); decommission.type = "button"; decommission.className = "button settings-danger";
+    decommission.addEventListener("click", async () => {
+      decommission.disabled = true;
+      try {
+        await request(`/api/agents/${encodeURIComponent(agent.id)}/stop`, { method: "POST", body: "{}" });
+        notice(`${agent.name} decommissioned.`);
+      } catch (error) {
+        notice(error instanceof Error ? error.message : "Could not decommission agent.");
+      } finally { decommission.disabled = false; }
+    });
+    workspace.append(decommission);
     if (activePanel === "overview") loadChoices();
     else updateControls();
   }
@@ -949,7 +958,7 @@ function renderActiveInspector(current: DashboardState): void {
   if (activePanel === "overview") renderOverview(current, agent);
   else if (activePanel === "artifacts") renderInspectorPart("artifacts", byId("artifacts"), current.artifacts, () => renderArtifacts(current.artifacts));
   else if (activePanel === "usage") renderInspectorPart("usage", byId("usage"), [current.usage, current.plans], () => renderUsage(current));
-  else if (activePanel === "settings") settingsPanel.render(current, agent);
+  else if (activePanel === "settings") settingsPanel.render(current);
 }
 
 function renderUsage(current: DashboardState): void {
