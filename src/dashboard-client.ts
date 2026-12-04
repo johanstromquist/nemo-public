@@ -8,7 +8,8 @@ import { fullModelId, preselectedModels, setupSelectionsReady, type SetupChoiceC
 import { modelCatalogChoices, modelForSelection, type ModelSelectChoice } from "./dashboard-model-options.js";
 import { ComposerDraftState } from "./composer-drafts.js";
 import { DashboardSettings } from "./dashboard-settings.js";
-import { rolesAvailableForAgent } from "./roles.js";
+import { rolesAvailableForAgent, modelForRole } from "./roles.js";
+import { providerMetadata, RUNTIME_PROVIDER_IDS, isRuntimeProvider } from "./provider/metadata.js";
 
 const session = document.querySelector<HTMLMetaElement>('meta[name="nemo-session"]')?.content ?? "";
 let modelPreviewActive = false;
@@ -119,7 +120,7 @@ async function openSetupWizard(automatic = false): Promise<void> {
   try {
     setupStatus = await request<SetupStatus>("/api/setup");
     setupProjectRoot = setupStatus.projectRoot;
-    for (const provider of ["claude", "codex"] as const) {
+    for (const provider of RUNTIME_PROVIDER_IDS) {
       if (!setupStatus.providers[provider].installed || setupStatus.providers[provider].signedIn !== true) continue;
       modelCatalogs.delete(provider); setupCatalogs[provider] = await loadModelCatalog(provider);
       const missingId = setupCatalogs[provider].models.find(model => !fullModelId(provider, model));
@@ -211,22 +212,25 @@ function renderProviderStep(root: HTMLElement): void {
   workspace.setAttribute("aria-label", "Project root"); workspace.required = true;
   workspace.addEventListener("input", () => { setupProjectRoot = workspace.value; const next = root.parentElement?.querySelector<HTMLButtonElement>(".setup-actions button.primary"); if (next) next.disabled = !setupProjectRoot.trim() || setupBusy; });
   project.append(workspace); root.append(project);
-  for (const provider of ["claude", "codex"] as const) {
+  for (const provider of RUNTIME_PROVIDER_IDS) {
     const status = setupStatus?.providers[provider] ?? { installed: false, signedIn: null };
     const card = node("section"); card.className = "setup-provider";
-    card.append(node("h3", provider === "claude" ? "Claude Code" : "Codex"));
+    card.append(node("h3", providerMetadata(provider)?.displayName ?? provider));
     card.append(node("p", !status.installed ? "Not installed" : status.signedIn === true ? "Installed and signed in" : status.signedIn === false ? "Installed and signed out" : "Installed; sign-in status could not be confirmed."));
-    if (provider === "claude" && status.installed && status.signedIn !== true) card.append(node("p", "Sign in with Claude Code in a terminal by running claude /login, then return here."));
+    const authMode = providerMetadata(provider)?.authMode;
+    if (authMode === "terminal" && status.installed && status.signedIn !== true) {
+      card.append(node("p", "Sign in with Claude Code in a terminal by running claude /login, then return here."));
+    }
     if (status.diagnostic) card.append(node("p", status.diagnostic));
-    if (provider === "codex" && status.signedIn !== true) {
-      const retry = node("button", "Retry Codex check"); retry.className = "button"; retry.type = "button"; retry.disabled = setupBusy;
+    if (authMode === "browser" && status.signedIn !== true) {
+      const retry = node("button", providerMetadata(provider)?.authRetryLabel ?? "Retry provider check"); retry.className = "button"; retry.type = "button"; retry.disabled = setupBusy;
       retry.addEventListener("click", () => { void retryCodexCheck(); }); card.append(retry);
     }
-    if (provider === "codex" && status.installed && status.signedIn !== true) {
-      const login = node("button", "Sign in with Codex"); login.className = "button"; login.type = "button"; login.disabled = setupBusy;
+    if (authMode === "browser" && status.installed && status.signedIn !== true) {
+      const login = node("button", `Sign in with ${providerMetadata(provider)?.displayName ?? provider}`); login.className = "button"; login.type = "button"; login.disabled = setupBusy;
       login.addEventListener("click", () => { void beginCodexLogin(); }); card.append(login);
       const info = setupStatus as SetupStatus & { codexLogin?: { status: string; authUrl?: string; error?: string } };
-      if (info.codexLogin?.authUrl) { const link = node("a", "Open Codex sign-in"); link.href = info.codexLogin.authUrl; link.target = "_blank"; link.rel = "noopener noreferrer"; card.append(link); }
+      if (info.codexLogin?.authUrl) { const link = node("a", providerMetadata(provider)?.authLinkLabel ?? `${providerMetadata(provider)?.displayName ?? provider} sign-in`); link.href = info.codexLogin.authUrl; link.target = "_blank"; link.rel = "noopener noreferrer"; card.append(link); }
       if (info.codexLogin?.error) card.append(node("p", info.codexLogin.error));
       if (info.codexLogin?.status === "pending") card.append(node("p", "Complete sign-in in your browser. Nemo will confirm it here."));
     }
@@ -238,13 +242,13 @@ function renderModelStep(root: HTMLElement): void {
   const suggestions = preselectedModels(setupCatalogs);
   for (const roleKey of ["nemo-control", "team-lead", "default-worker"] as const) {
     const role = setupStatus?.roles.find(item => item.key === roleKey); if (!role) continue;
-    const activeProviders = (["claude", "codex"] as const).filter(providerReady);
+    const activeProviders = (RUNTIME_PROVIDER_IDS).filter(providerReady);
     const card = node("section"); card.className = "setup-role";
     card.style.gridTemplateColumns = `repeat(${Math.max(1, activeProviders.length)}, minmax(0, 1fr))`;
     card.append(node("h3", role.name));
     for (const provider of activeProviders) {
       const field = node("label"); field.className = "field";
-      field.append(node("span", provider === "claude" ? "Claude Code model" : "Codex model"));
+      field.append(node("span", providerMetadata(provider)?.modelLabel ?? `${provider} model`));
       const select = node("select");
       const catalog = setupCatalogs[provider];
       const selected = setupSelections[roleKey][provider];
@@ -268,14 +272,14 @@ function renderModelStep(root: HTMLElement): void {
       const column = node("div");
       const defaultLabel = node("label", "Default");
       const radio = node("input"); radio.type = "radio"; radio.name = `default-${roleKey}`;
-      radio.setAttribute("aria-label", `Default ${role.name}: ${provider === "claude" ? "Claude Code" : "Codex"}`);
+      radio.setAttribute("aria-label", `Default ${role.name}: ${providerMetadata(provider)?.displayName ?? provider}`);
       radio.checked = setupSelections[roleKey].defaultProvider === provider;
       radio.disabled = !selected;
       radio.addEventListener("change", () => {
         setupSelections[roleKey].defaultProvider = provider;
         confirmedSetupDefaults[roleKey] = true;
         renderSetupWizard();
-        root.querySelector<HTMLInputElement>(`input[aria-label="Default ${role.name}: ${provider === "claude" ? "Claude Code" : "Codex"}"]`)?.focus();
+        root.querySelector<HTMLInputElement>(`input[aria-label="Default ${role.name}: ${providerMetadata(provider)?.displayName ?? provider}"]`)?.focus();
       });
       defaultLabel.prepend(radio);
       const options = node("div"); options.className = "setup-model-options";
@@ -302,10 +306,10 @@ function renderReviewStep(root: HTMLElement): void {
   const list = node("div"); list.className = "setup-review";
   for (const role of setupStatus?.roles.filter(item => ["nemo-control", "team-lead", "default-worker"].includes(item.key)) ?? []) {
     const selected = setupSelections[role.key as keyof typeof setupSelections];
-    const choices = (["claude", "codex"] as const).filter(providerReady).map(provider => {
+    const choices = (RUNTIME_PROVIDER_IDS).filter(providerReady).map(provider => {
       const modelId = selected[provider];
       const model = setupCatalogs[provider]?.models.find(entry => fullModelId(provider, entry) === modelId);
-      const label = provider === "claude" ? "Claude Code" : "Codex";
+      const label = providerMetadata(provider)?.displayName ?? provider;
       return `${label}: ${modelId ? model?.displayName ?? modelId : "Not set"}${selected.defaultProvider === provider ? " (default)" : ""}`;
     });
     list.append(node("p", `${role.name}: ${choices.join(" · ") || "No models available"}${!selected.defaultProvider || !providerReady(selected.defaultProvider) ? " · Choose a default" : ""}`));
@@ -746,7 +750,7 @@ function setTextIfChanged(element: HTMLElement, value: string): void {
 
 function renderPlan(container: HTMLElement, provider: Provider, plan: ProviderPlanStatus): void {
   const card = node("div"); card.className = "usage-provider";
-  const title = node("h4", provider === "claude" ? "Claude" : "Codex");
+  const title = node("h4", providerMetadata(provider)?.displayName ?? provider);
   title.append(node("span", plan.available ? plan.status ?? "Available" : "Unavailable")); card.append(title);
   if (!plan.available) { card.append(node("p", plan.reason ?? "Plan status unavailable.")); container.append(card); return; }
   if (plan.windows.length) {
@@ -800,8 +804,8 @@ function renderOverviewAgent(workspace: HTMLElement, current: DashboardState, ag
     roleField.append(roleSelect); workspace.append(roleField);
     const harnessField = node("label"); harnessField.className = "field"; harnessField.append(node("span", "Harness"));
     const harnessSelect = node("select"); harnessSelect.setAttribute("aria-label", "Harness");
-    for (const [provider, label] of [["claude", "Claude Code"], ["codex", "Codex"]] as const) {
-      const option = node("option", label); option.value = provider; harnessSelect.append(option);
+    for (const provider of RUNTIME_PROVIDER_IDS) {
+      const option = node("option", providerMetadata(provider)?.displayName ?? provider); option.value = provider; harnessSelect.append(option);
     }
     harnessSelect.value = agent.provider;
     harnessField.append(harnessSelect);
@@ -828,7 +832,9 @@ function renderOverviewAgent(workspace: HTMLElement, current: DashboardState, ag
         : selectedAgent.status === "working" ? "A saved model change takes effect after the current work ends, on the next turn." : "";
     };
     const loadChoices = () => {
-      const provider: Provider = harnessSelect.value === "codex" ? "codex" : "claude";
+      const providerValue = harnessSelect.value;
+      if (!isRuntimeProvider(providerValue)) { notice("The selected harness is not available in this build."); return; }
+      const provider = providerValue;
       const requestId = ++catalogRequest;
       const current = provider === selectedAgent.provider;
       const choices = [
@@ -854,7 +860,7 @@ function renderOverviewAgent(workspace: HTMLElement, current: DashboardState, ag
     const renderEffortChoices = (catalog: ProviderModelCatalog, provider: Provider): void => {
       const selected = modelSelect.value;
       const assigned = current.roles.find(role => role.key === selectedAgent.assignedRole);
-      const roleModel = assigned ? provider === "claude" ? assigned.claudeModel : assigned.codexModel : "";
+      const roleModel = assigned ? modelForRole(provider, assigned) ?? "" : "";
       const selectedModel = selected === "__role_model__" ? roleModel
         : selected === "__current_model__" ? selectedAgent.reportedModel ?? selectedAgent.model ?? roleModel
           : selected;
@@ -874,7 +880,9 @@ function renderOverviewAgent(workspace: HTMLElement, current: DashboardState, ag
     };
     harnessSelect.addEventListener("change", loadChoices);
     modelSelect.addEventListener("change", () => {
-      const provider: Provider = harnessSelect.value === "codex" ? "codex" : "claude";
+      const providerValue = harnessSelect.value;
+      if (!isRuntimeProvider(providerValue)) { effortField.hidden = true; return; }
+      const provider = providerValue;
       const requestId = catalogRequest;
       void loadModelCatalog(provider).then(catalog => { if (requestId === catalogRequest) renderEffortChoices(catalog, provider); }).catch(() => { effortField.hidden = true; });
       updateControls();
@@ -946,9 +954,9 @@ function renderActiveInspector(current: DashboardState): void {
 
 function renderUsage(current: DashboardState): void {
   const usage = byId("usage"); usage.replaceChildren(node("h3", "Provider usage"));
-  for (const provider of ["claude", "codex"] as const) {
+  for (const provider of RUNTIME_PROVIDER_IDS) {
     const values = current.usage[provider]; const card = node("div"); card.className = "usage-provider";
-    card.append(node("h4", provider === "claude" ? "Claude" : "Codex"));
+    card.append(node("h4", providerMetadata(provider)?.displayName ?? provider));
     if (values) card.append(node("p", `Input ${values.input.toLocaleString()} · output ${values.output.toLocaleString()}`), node("p", `Cache read ${values.cacheRead.toLocaleString()} · cache write ${values.cacheWrite.toLocaleString()}`));
     else card.append(node("p", "No usage reported."));
     renderPlan(card, provider, current.plans[provider]); usage.append(card);

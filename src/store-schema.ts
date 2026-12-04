@@ -13,7 +13,7 @@ export function initializeStoreSchema(db: Database.Database): void {
     CREATE TABLE IF NOT EXISTS agents (
       id TEXT PRIMARY KEY,
       name TEXT NOT NULL,
-      provider TEXT NOT NULL CHECK (provider IN ('claude', 'codex')),
+      provider TEXT NOT NULL CHECK (provider IN ('claude', 'codex', 'antigravity')),
       role TEXT NOT NULL CHECK (role IN ('master', 'lead', 'worker')),
       team_id TEXT,
       workspace TEXT NOT NULL,
@@ -36,6 +36,8 @@ export function initializeStoreSchema(db: Database.Database): void {
       codex_model TEXT NOT NULL DEFAULT '',
       claude_effort TEXT NOT NULL DEFAULT '',
       codex_effort TEXT NOT NULL DEFAULT '',
+      provider_models_json TEXT NOT NULL DEFAULT '{}',
+      provider_efforts_json TEXT NOT NULL DEFAULT '{}',
       instructions TEXT NOT NULL DEFAULT '',
       built_in INTEGER NOT NULL DEFAULT 0 CHECK (built_in IN (0, 1))
     );
@@ -46,7 +48,7 @@ export function initializeStoreSchema(db: Database.Database): void {
     CREATE TABLE IF NOT EXISTS usage (
       id INTEGER PRIMARY KEY AUTOINCREMENT,
       agent_id TEXT NOT NULL REFERENCES agents(id) ON DELETE CASCADE,
-      provider TEXT NOT NULL CHECK (provider IN ('claude', 'codex')),
+      provider TEXT NOT NULL CHECK (provider IN ('claude', 'codex', 'antigravity')),
       turn_id TEXT NOT NULL,
       input_tokens INTEGER NOT NULL,
       output_tokens INTEGER NOT NULL,
@@ -56,7 +58,7 @@ export function initializeStoreSchema(db: Database.Database): void {
       UNIQUE(provider, turn_id)
     );
     CREATE TABLE IF NOT EXISTS provider_plans (
-      provider TEXT PRIMARY KEY CHECK (provider IN ('claude', 'codex')),
+      provider TEXT PRIMARY KEY CHECK (provider IN ('claude', 'codex', 'antigravity')),
       plan_json TEXT NOT NULL,
       updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
     );
@@ -109,7 +111,7 @@ export function initializeStoreSchema(db: Database.Database): void {
     CREATE TABLE IF NOT EXISTS native_agent_sessions (
       id INTEGER PRIMARY KEY AUTOINCREMENT,
       agent_id TEXT NOT NULL REFERENCES agents(id) ON DELETE CASCADE,
-      provider TEXT NOT NULL CHECK (provider IN ('claude', 'codex')),
+      provider TEXT NOT NULL CHECK (provider IN ('claude', 'codex', 'antigravity')),
       session_id TEXT NOT NULL,
       workspace TEXT NOT NULL,
       created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
@@ -162,10 +164,16 @@ export function initializeStoreSchema(db: Database.Database): void {
   if (!agentColumns.some(column => column.name === "reported_model")) db.exec("ALTER TABLE agents ADD COLUMN reported_model TEXT");
   const roleColumns = db.prepare("PRAGMA table_info(role_definitions)").all() as Array<{ name: string }>;
   if (!roleColumns.some(column => column.name === "default_provider")) {
-    db.exec("ALTER TABLE role_definitions ADD COLUMN default_provider TEXT CHECK (default_provider IN ('claude', 'codex'))");
+    db.exec("ALTER TABLE role_definitions ADD COLUMN default_provider TEXT CHECK (default_provider IN ('claude', 'codex', 'antigravity'))");
   }
   if (!roleColumns.some(column => column.name === "claude_effort")) db.exec("ALTER TABLE role_definitions ADD COLUMN claude_effort TEXT NOT NULL DEFAULT ''");
   if (!roleColumns.some(column => column.name === "codex_effort")) db.exec("ALTER TABLE role_definitions ADD COLUMN codex_effort TEXT NOT NULL DEFAULT ''");
+  if (!roleColumns.some(column => column.name === "provider_models_json")) db.exec("ALTER TABLE role_definitions ADD COLUMN provider_models_json TEXT NOT NULL DEFAULT '{}'");
+  if (!roleColumns.some(column => column.name === "provider_efforts_json")) db.exec("ALTER TABLE role_definitions ADD COLUMN provider_efforts_json TEXT NOT NULL DEFAULT '{}'");
+  db.exec(`UPDATE role_definitions SET provider_models_json = json_object('claude', claude_model, 'codex', codex_model)
+    WHERE provider_models_json = '{}';
+    UPDATE role_definitions SET provider_efforts_json = json_object('claude', claude_effort, 'codex', codex_effort)
+    WHERE provider_efforts_json = '{}';`);
   const nativeMessageColumns = db.prepare("PRAGMA table_info(native_message_index)").all() as Array<{ name: string }>;
   if (!nativeMessageColumns.some(column => column.name === "history_scan_cursor")) db.exec("ALTER TABLE native_message_index ADD COLUMN history_scan_cursor TEXT");
   if (!nativeMessageColumns.some(column => column.name === "history_record_cursor")) db.exec("ALTER TABLE native_message_index ADD COLUMN history_record_cursor TEXT");
@@ -183,6 +191,7 @@ export function initializeStoreSchema(db: Database.Database): void {
   });
   seedRoles();
   migrateUniqueAgentNames(db);
+  widenProviderConstraints(db);
 }
 
 function migrateUniqueAgentNames(db: Database.Database): void {
@@ -211,4 +220,84 @@ function migrateUniqueAgentNames(db: Database.Database): void {
     }
     db.exec("CREATE UNIQUE INDEX agents_name_unique ON agents(name)");
   }).immediate();
+}
+
+
+function widenProviderConstraints(db: Database.Database): void {
+  const constrained = ["agents", "usage", "provider_plans", "native_agent_sessions", "role_definitions"];
+  const needsMigration = constrained.some(table => {
+    const row = db.prepare("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = ?").get(table) as { sql?: string } | undefined;
+    return Boolean(row?.sql?.includes("'claude', 'codex'") && !row.sql.includes("'antigravity'"));
+  });
+  if (!needsMigration) return;
+
+  // SQLite cannot widen CHECK constraints in place, so rebuild only the affected tables while retaining their rows and indexes.
+  db.pragma("foreign_keys = OFF");
+  try {
+    db.transaction(() => {
+      db.exec(`
+        CREATE TABLE role_definitions_provider_new (
+          role_key TEXT PRIMARY KEY, name TEXT NOT NULL,
+          kind TEXT NOT NULL CHECK (kind IN ('nemo-control', 'team-lead', 'default-worker', 'custom-worker')),
+          claude_model TEXT NOT NULL DEFAULT '', codex_model TEXT NOT NULL DEFAULT '',
+          claude_effort TEXT NOT NULL DEFAULT '', codex_effort TEXT NOT NULL DEFAULT '',
+          provider_models_json TEXT NOT NULL DEFAULT '{}', provider_efforts_json TEXT NOT NULL DEFAULT '{}',
+          instructions TEXT NOT NULL DEFAULT '', built_in INTEGER NOT NULL DEFAULT 0 CHECK (built_in IN (0, 1)),
+          default_provider TEXT CHECK (default_provider IN ('claude', 'codex', 'antigravity'))
+        );
+        INSERT INTO role_definitions_provider_new SELECT role_key, name, kind, claude_model, codex_model, claude_effort,
+          codex_effort, provider_models_json, provider_efforts_json, instructions, built_in, default_provider FROM role_definitions;
+        DROP TABLE role_definitions;
+        ALTER TABLE role_definitions_provider_new RENAME TO role_definitions;
+
+        CREATE TABLE agents_provider_new (
+          id TEXT PRIMARY KEY, name TEXT NOT NULL, provider TEXT NOT NULL CHECK (provider IN ('claude', 'codex', 'antigravity')),
+          role TEXT NOT NULL CHECK (role IN ('master', 'lead', 'worker')), team_id TEXT, workspace TEXT NOT NULL,
+          status TEXT NOT NULL CHECK (status IN ('idle', 'working', 'finished')), conversation_id TEXT,
+          permission_profile TEXT NOT NULL CHECK (permission_profile IN ('command', 'read-only')), finished_reason TEXT,
+          assigned_role TEXT NOT NULL DEFAULT 'default-worker', model TEXT,
+          model_override INTEGER NOT NULL DEFAULT 0 CHECK (model_override IN (0, 1)), effort TEXT,
+          effort_override INTEGER NOT NULL DEFAULT 0 CHECK (effort_override IN (0, 1)), reported_model TEXT,
+          created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+        );
+        INSERT INTO agents_provider_new SELECT id, name, provider, role, team_id, workspace, status, conversation_id,
+          permission_profile, finished_reason, assigned_role, model, model_override, effort, effort_override, reported_model, created_at FROM agents;
+        DROP TABLE agents;
+        ALTER TABLE agents_provider_new RENAME TO agents;
+        CREATE UNIQUE INDEX IF NOT EXISTS agents_name_unique ON agents(name);
+
+        CREATE TABLE usage_provider_new (
+          id INTEGER PRIMARY KEY AUTOINCREMENT, agent_id TEXT NOT NULL REFERENCES agents(id) ON DELETE CASCADE,
+          provider TEXT NOT NULL CHECK (provider IN ('claude', 'codex', 'antigravity')), turn_id TEXT NOT NULL,
+          input_tokens INTEGER NOT NULL, output_tokens INTEGER NOT NULL, cache_read_tokens INTEGER NOT NULL,
+          cache_write_tokens INTEGER NOT NULL, recorded_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+          UNIQUE(provider, turn_id)
+        );
+        INSERT INTO usage_provider_new SELECT * FROM usage;
+        DROP TABLE usage;
+        ALTER TABLE usage_provider_new RENAME TO usage;
+
+        CREATE TABLE provider_plans_provider_new (
+          provider TEXT PRIMARY KEY CHECK (provider IN ('claude', 'codex', 'antigravity')),
+          plan_json TEXT NOT NULL, updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+        );
+        INSERT INTO provider_plans_provider_new SELECT * FROM provider_plans;
+        DROP TABLE provider_plans;
+        ALTER TABLE provider_plans_provider_new RENAME TO provider_plans;
+
+        CREATE TABLE native_agent_sessions_provider_new (
+          id INTEGER PRIMARY KEY AUTOINCREMENT, agent_id TEXT NOT NULL REFERENCES agents(id) ON DELETE CASCADE,
+          provider TEXT NOT NULL CHECK (provider IN ('claude', 'codex', 'antigravity')),
+          session_id TEXT NOT NULL, workspace TEXT NOT NULL, created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+          UNIQUE(agent_id, session_id)
+        );
+        INSERT INTO native_agent_sessions_provider_new SELECT * FROM native_agent_sessions;
+        DROP TABLE native_agent_sessions;
+        ALTER TABLE native_agent_sessions_provider_new RENAME TO native_agent_sessions;
+        CREATE INDEX IF NOT EXISTS native_agent_sessions_order_idx ON native_agent_sessions(agent_id, id);
+      `);
+    }).immediate();
+  } finally {
+    db.pragma("foreign_keys = ON");
+  }
 }

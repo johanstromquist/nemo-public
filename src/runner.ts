@@ -6,8 +6,9 @@ import { fileURLToPath } from "node:url";
 import { publishWorkspaceArtifact } from "./artifacts.js";
 import { LocalIpcServer } from "./ipc.js";
 import { appDataDirectory } from "./paths.js";
-import { ClaudeRuntime } from "./provider/claude.js";
+import { createRuntimeRegistry } from "./provider/registry.js";
 import { CodexRuntime } from "./provider/codex.js";
+import { providerMetadata, RUNTIME_PROVIDER_IDS } from "./provider/metadata.js";
 import { prepareRuntimeConfig, type RuntimeConfigPaths } from "./provider/config.js";
 import { AgentStore } from "./store.js";
 import { formatModelDisplayName, providerModelNames } from "./model-display.js";
@@ -34,7 +35,8 @@ const seatIdentity = {
 const startupPrompt = "This is your startup check. Do not start work, call tools, or delegate. Respond with READY and wait for your first instruction.";
 const NATIVE_MESSAGE_LOOKUP_PAGES_PER_REQUEST = 4;
 const CODEX_HISTORY_RESET_NOTICE = "Earlier history could not be resumed; started a new Codex session.";
-const ARCHIVE_THRESHOLD_BYTES: Record<Provider, number> = { claude: 2_000_000_000, codex: 200_000_000 };
+const ARCHIVE_THRESHOLD_BYTES: Record<Provider, number> = Object.fromEntries(RUNTIME_PROVIDER_IDS.map(provider =>
+  [provider, providerMetadata(provider)?.archiveThresholdBytes ?? Number.MAX_SAFE_INTEGER])) as Record<Provider, number>;
 
 /** Submission rejection used when a seat stops before its native input is accepted. */
 export class AgentStoppedError extends Error {
@@ -84,11 +86,9 @@ export class NemoRunner {
   private readonly modelCatalogListeners = new Set<() => void>();
   private readonly lastErrors = new Map<string, string>();
   private readonly liveConversationEntries = new Map<string, Map<string, ConversationEntry>>();
-  private readonly usageByProvider: Record<Provider, TokenUsage | null> = { claude: null, codex: null };
-  private readonly plansByProvider: Record<Provider, ProviderPlanStatus> = {
-    claude: unavailablePlan("Claude usage and plan status have not been reported in this run."),
-    codex: unavailablePlan("Codex usage and plan status have not been reported in this run."),
-  };
+  private readonly usageByProvider: Record<Provider, TokenUsage | null> = Object.fromEntries(RUNTIME_PROVIDER_IDS.map(provider => [provider, null])) as Record<Provider, TokenUsage | null>;
+  private readonly plansByProvider: Record<Provider, ProviderPlanStatus> = Object.fromEntries(RUNTIME_PROVIDER_IDS.map(provider =>
+    [provider, unavailablePlan(providerMetadata(provider)?.usageUnavailableMessage ?? "Provider usage and plan status have not been reported in this run.")])) as Record<Provider, ProviderPlanStatus>;
   private readonly nativeMessages = new Map<string, MessageRecord>();
   private started = false;
   private closing = false;
@@ -102,7 +102,7 @@ export class NemoRunner {
     this.prepareConfig = options.prepareRuntimeConfig ?? prepareRuntimeConfig;
     this.store = new AgentStore(path.join(this.data, "nemo.sqlite"));
     this.ipc = new LocalIpcServer(this.store);
-    this.runtimes = { claude: options.runtimes?.claude ?? new ClaudeRuntime(), codex: options.runtimes?.codex ?? new CodexRuntime(undefined, this.data) };
+    this.runtimes = { ...createRuntimeRegistry({ dataDirectory: this.data }), ...options.runtimes };
     this.ipc.onAgentSpawned = agent => {
       void this.startSeat(agent).catch(error => this.onError?.(agent, error instanceof Error ? error : new Error(String(error))));
     };
@@ -181,14 +181,15 @@ export class NemoRunner {
         const target = path.join(this.data, "chat-attachments", `.provider-${randomUUID()}.jpg`);
         await mkdir(path.dirname(target), { recursive: true });
         const image = sharp(attachment.storagePath, { limitInputPixels: 100_000_000, sequentialRead: true });
-        const maxDimension = provider === "codex" ? 2048 : 8000;
+        const maxDimension = providerMetadata(provider)?.image?.maxDimension ?? 2048;
         let quality = 88;
         let scale = 1;
         let output: Buffer;
         for (;;) {
           output = await image.clone().resize({ width: Math.floor(maxDimension * scale), height: Math.floor(maxDimension * scale), fit: "inside", withoutEnlargement: true })
             .jpeg({ quality, mozjpeg: true }).toBuffer();
-          if (provider === "codex" || output.byteLength <= 4_800_000) break;
+          const maxEncodedBytes = providerMetadata(provider)?.image?.maxEncodedBytes;
+          if (maxEncodedBytes === null || (maxEncodedBytes !== undefined && output.byteLength <= maxEncodedBytes)) break;
           if (quality > 55) quality -= 10;
           else if (scale > 0.25) scale *= 0.75;
           else throw new Error(`Could not prepare ${attachment.name} within the Claude image size limit.`);
@@ -205,7 +206,8 @@ export class NemoRunner {
   }
 
   private async assertProviderAttachmentBudget(provider: Provider, prompt: string, attachments: ChatAttachmentInput[]): Promise<void> {
-    if (provider !== "claude") return;
+    const maxEncodedBytes = providerMetadata(provider)?.attachmentPolicy === "claude" ? 31_000_000 : null;
+    if (maxEncodedBytes === null) return;
     let encodedBytes = Buffer.byteLength(prompt, "utf8");
     for (const attachment of attachments) {
       if (attachment.kind === "document" && attachment.mediaType !== "application/pdf") {
@@ -214,7 +216,7 @@ export class NemoRunner {
         encodedBytes += Math.ceil((await stat(attachment.storagePath)).size / 3) * 4;
       }
     }
-    if (encodedBytes > 31_000_000) throw new Error("These files exceed Claude’s combined 32 MB message limit. Remove or reduce attachments and try again.");
+    if (encodedBytes > maxEncodedBytes) throw new Error("These files exceed Claude’s combined 32 MB message limit. Remove or reduce attachments and try again.");
   }
 
   /** Creates the installation's sole Nemo Control seat and starts its READY check before any prompt. */
@@ -223,9 +225,9 @@ export class NemoRunner {
     if (this.store.getMaster()) throw new Error("This Nemo installation already has a master. Resume or control the existing agent.");
     const selectedWorkspace = path.resolve(workspace);
     const masterRole = this.store.getRoleDefinition("nemo-control")!;
-    const model = provider === "claude" ? masterRole.claudeModel : masterRole.codexModel;
+    const model = modelForRole(provider, masterRole);
     const agent = this.store.createAgent({ id: randomUUID(), name: masterRole.name, provider, role: "master", teamId: null,
-      workspace: selectedWorkspace, providerConversationId: null, permissionProfile, assignedRole: masterRole.key, model: model.trim() || null, modelOverride: false });
+      workspace: selectedWorkspace, providerConversationId: null, permissionProfile, assignedRole: masterRole.key, model: model?.trim() || null, modelOverride: false });
     const startup = this.startSeat(agent);
     if (prompt.trim()) void startup.then(() => this.runAgent(agent, prompt)).catch(error => this.onError?.(agent, error instanceof Error ? error : new Error(String(error))));
     return agent;
@@ -244,7 +246,7 @@ export class NemoRunner {
     const attachments = this.store.chatAttachmentsForAgent(agentId, attachmentIds);
     if (attachments.length !== attachmentIds.length) throw new Error("One or more attachments are already being sent or are unavailable for this agent.");
     enforceAttachmentBatch(attachments, agent.provider);
-    if (agent.provider === "codex" && attachments.some(item => item.mediaType === "application/pdf" && !item.extractedText?.trim())) {
+    if (providerMetadata(agent.provider)?.attachmentPolicy === "codex" && attachments.some(item => item.mediaType === "application/pdf" && !item.extractedText?.trim())) {
       throw new Error("Can’t extract text from this PDF for Codex. Attach the relevant pages as PNG or JPEG.");
     }
     const { entry } = await this.submitNativeInput(agent, text, { attachments });
@@ -599,27 +601,22 @@ export class NemoRunner {
   }
 
   async providerModelDisplayInfo(): Promise<{ defaults: Record<Provider, string | null>; names: Record<Provider, Record<string, string>> }> {
-    const [claude, codex] = await Promise.allSettled([this.listProviderModels("claude"), this.listProviderModels("codex")]);
-    const catalog = (result: PromiseSettledResult<ProviderModelCatalog>) => result.status === "fulfilled" ? result.value : null;
-    const claudeCatalog = catalog(claude);
-    const codexCatalog = catalog(codex);
+    const entries = await Promise.all(RUNTIME_PROVIDER_IDS.map(async provider => {
+      try { return [provider, await this.listProviderModels(provider as Provider)] as const; }
+      catch { return [provider, null] as const; }
+    }));
     return {
-      defaults: { claude: claudeCatalog?.defaultModel ?? null, codex: codexCatalog?.defaultModel ?? null },
-      names: {
-        claude: claudeCatalog ? providerModelNames("claude", claudeCatalog) : {},
-        codex: codexCatalog ? providerModelNames("codex", codexCatalog) : {},
-      },
+      defaults: Object.fromEntries(entries.map(([provider, catalog]) => [provider, catalog?.defaultModel ?? null])) as Record<Provider, string | null>,
+      names: Object.fromEntries(entries.map(([provider, catalog]) => [provider, catalog ? providerModelNames(provider as Provider, catalog) : {}])) as Record<Provider, Record<string, string>>,
     };
   }
 
   async setupStatus(): Promise<{ providers: Record<Provider, ProviderAccountStatus>; roles: ReturnType<AgentStore["listRoleDefinitions"]>; modelsUnset: boolean }> {
     this.ensureStarted();
     const roles = this.store.listRoleDefinitions();
-    const status = await Promise.all([
-      this.runtimes.claude.accountStatus?.() ?? Promise.resolve({ installed: false, signedIn: null }),
-      this.runtimes.codex.accountStatus?.() ?? Promise.resolve({ installed: false, signedIn: null }),
-    ]);
-    const providers = { claude: status[0], codex: status[1] };
+    const entries = await Promise.all(RUNTIME_PROVIDER_IDS.map(async provider =>
+      [provider, await (this.runtimes[provider as Provider].accountStatus?.() ?? Promise.resolve({ installed: false, signedIn: null }))] as const));
+    const providers = Object.fromEntries(entries) as Record<Provider, ProviderAccountStatus>;
     return { providers, roles, modelsUnset: hasUnsetBuiltinRoleModels(roles, providers) };
   }
 
@@ -1151,7 +1148,7 @@ export class NemoRunner {
       await runtime.stop(currentAgent.id);
       this.store.updateAgent(currentAgent.id, { reportedModel: null });
     }
-    if (currentAgent.provider === "codex" && !runtime.hasLiveSession(currentAgent.id)) {
+    if (providerMetadata(currentAgent.provider)?.nativeQueuedInput && !runtime.hasLiveSession(currentAgent.id)) {
       const root = this.store.getMaster()?.workspace;
       const resolvedWorkspace = await resolveTrustedCodexWorkspace(currentAgent.workspace, root ?? currentAgent.workspace);
       if (runtime instanceof CodexRuntime) {

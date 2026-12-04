@@ -1,6 +1,7 @@
 import type { DashboardAgent, DashboardState } from "./dashboard-state.js";
 import type { Provider, ProviderModelCatalog } from "./types.js";
 import { modelForSelection } from "./dashboard-model-options.js";
+import { providerMetadata } from "./provider/metadata.js";
 
 interface DashboardSettingsOptions {
   getState(): DashboardState | null;
@@ -88,7 +89,7 @@ export class DashboardSettings {
 
   private effortSelect(provider: Provider, modelSelect: HTMLSelectElement, value: string, key: string, saveContext: string): HTMLLabelElement {
     const field = this.options.node("label"); field.className = "field"; field.hidden = true;
-    field.append(this.options.node("span", `${provider === "claude" ? "CC" : "CX"} · Effort`));
+    field.append(this.options.node("span", `${providerMetadata(provider)?.chipLabel ?? provider} · Effort`));
     const select = this.options.node("select");
     const render = async (): Promise<void> => {
       try {

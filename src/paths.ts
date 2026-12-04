@@ -1,6 +1,7 @@
 import { access, realpath } from "node:fs/promises";
 import path from "node:path";
 import { constants } from "node:fs";
+import { providerMetadata } from "./provider/metadata.js";
 
 export async function findExecutable(name: string, env: NodeJS.ProcessEnv = process.env): Promise<string> {
   const isAbsolute = path.isAbsolute(name) || /^[A-Za-z]:[\\/]/.test(name);
@@ -51,21 +52,22 @@ export async function findProviderExecutable(
   const fileSystem = options.fileSystem ?? { access, realpath };
   const locate = options.findExecutable ?? ((name: string, searchEnv: NodeJS.ProcessEnv) => findExecutable(name, searchEnv));
   const resolve = (executable: string): Promise<string> => resolveProviderPath(provider, executable, platform, architecture, fileSystem);
-  const override = env[provider === "claude" ? "NEMO_CLAUDE_PATH" : "NEMO_CODEX_PATH"];
+  const metadata = providerMetadata(provider);
+  const executable = metadata?.executable;
+  if (!executable) throw new Error(`Provider executable discovery is unavailable for ${provider}.`);
+  const override = env[executable.overrideEnvironmentVariable];
   if (override) return resolve(await locate(override, env));
   let fromPath: string | undefined;
-  try { fromPath = await locate(provider, env); } catch { /* try standard per-user install locations */ }
+  try { fromPath = await locate(executable.command, env); } catch { /* try standard per-user install locations */ }
   if (fromPath) return resolve(fromPath);
   const home = env.USERPROFILE || env.HOME;
   const pathApi = platform === "win32" ? path.win32 : path;
   const windows = platform === "win32";
-  const candidates = provider === "claude"
-    ? [home ? pathApi.join(home, ".local", "bin", windows ? "claude.exe" : "claude") : "",
-      ...(windows ? [] : ["/opt/homebrew/bin/claude", "/usr/local/bin/claude"])]
-    : [home ? pathApi.join(home, ".local", "bin", windows ? "codex.exe" : "codex") : "",
-      home ? pathApi.join(home, ".cargo", "bin", windows ? "codex.exe" : "codex") : "",
-      ...(windows && env.APPDATA ? [path.win32.join(env.APPDATA, "npm", "codex.cmd")] : []),
-      ...(windows ? [] : ["/opt/homebrew/bin/codex", "/usr/local/bin/codex"])];
+  const candidates = [
+    ...(home ? executable.userInstallDirectories.map(directory => pathApi.join(home, directory, windows ? `${executable.command}.exe` : executable.command)) : []),
+    ...(windows && executable.windowsNpmShim && env.APPDATA ? [path.win32.join(env.APPDATA, "npm", `${executable.command}.cmd`)] : []),
+    ...(windows ? [] : [...executable.homebrewFallbacks]),
+  ];
   for (const candidate of candidates.filter(Boolean)) {
     let executable: string;
     try { executable = await locate(candidate, env); } catch { continue; }
@@ -113,7 +115,7 @@ async function resolveProviderPath(
   architecture: NodeJS.Architecture,
   fileSystem: ExecutableFileSystem,
 ): Promise<string> {
-  if (provider === "codex" && platform === "win32" && [".cmd", ".bat"].includes(path.win32.extname(executable).toLowerCase())) {
+  if (providerMetadata(provider)?.executable?.windowsNpmShim && platform === "win32" && [".cmd", ".bat"].includes(path.win32.extname(executable).toLowerCase())) {
     return resolveWindowsCodexNpmShim(executable, architecture, fileSystem);
   }
   return executable;
