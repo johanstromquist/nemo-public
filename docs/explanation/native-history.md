@@ -4,7 +4,7 @@ Nemo reads conversation entries from each agent's saved provider session referen
 
 ## Context
 
-Claude Code and Codex persist conversations in different native formats. Nemo keeps the provider and native session ID for every session attached to an agent, then selects the matching provider reader for each page. This lets one Nemo agent retain readable history when its runtime changes.
+Claude Code and Codex persist conversations in different native formats. Antigravity writes a native `transcript.jsonl` that Nemo reads for its active conversation history. Nemo keeps the provider and native session ID for every session attached to an agent, then selects the matching provider reader for each page. This lets one Nemo agent retain readable history when its runtime changes.
 
 ## Design
 
@@ -20,7 +20,7 @@ A message sent between Nemo agents is shown once when it is correlated with the 
 
 A pre-existing chat with no saved native session reference has no native history source. Nemo reports that native history is unavailable; legacy SQLite rows remain stored and are not substituted into the conversation. No migration or backfill is performed for those chats.
 
-After a turn, an oversized transcript becomes eligible for automatic rotation once the seat has been idle for five minutes. Rotation removes records before a usable native compaction checkpoint. The dashboard continues to page the active transcript; older archived segments are available to the owning agent through the ordered archive index supplied in its session instructions. Read [Archive an agent conversation](../how-to/archive-agent-history.md) for the operation and its limits.
+After a turn, an oversized transcript becomes eligible for automatic rotation once the seat has been idle for five minutes. Rotation removes records before a usable native compaction checkpoint. Automatic archive rotation is supported for Claude Code and Codex; Antigravity history is not rotated. The dashboard continues to page the active transcript; older archived segments are available to the owning agent through the ordered archive index supplied in its session instructions. Read [Archive an agent conversation](../how-to/archive-agent-history.md) for the operation and its limits.
 
 ## Trade-offs
 

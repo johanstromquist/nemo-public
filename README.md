@@ -1,12 +1,12 @@
 # Nemo
 
-Nemo is a local agent dashboard for running Claude Code, Codex, and Antigravity agents from a local workspace. Coordinate teams, inspect usage, and publish workspace artefacts. Nemo runs locally and uses provider CLIs installed separately.
+Run Claude Code, Codex, or Antigravity agents from one local workspace. Nemo gives you a choice of three harnesses in one dashboard, so teams can combine the tools that fit their work. Coordinate teams, inspect usage, and publish workspace artefacts. Nemo runs locally and uses provider CLIs installed separately.
 
 ## Quick start
 
 [Watch episode 1: Install Nemo from source](https://johanstromquist.github.io/nemo-public/#install).
 
-You need macOS or Windows 11, Node.js **22.23.5** (npm 10.9.9), a browser, and at least one installed and authenticated Claude Code, Codex, or Antigravity CLI. Install the Node.js version from the [22.23.5 archive](https://nodejs.org/en/download/archive/v22.23.5).
+You need macOS or Windows 11, Node.js **22.23.5** (npm 10.9.9), a browser, and at least one installed Claude Code, Codex, or Antigravity CLI. Authenticate Claude Code and Codex, or have Antigravity (`agy`) ready with a non-empty model list. Install the Node.js version from the [22.23.5 archive](https://nodejs.org/en/download/archive/v22.23.5).
 
 ```sh
 git clone https://github.com/johanstromquist/nemo-public.git
