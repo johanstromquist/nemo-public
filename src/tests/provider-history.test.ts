@@ -41,6 +41,23 @@ test("Antigravity transcript decodes native user, planner, tool result and final
   assert.equal(ordered.some(item => item.text?.includes("private reasoning")), false);
 });
 
+test("Antigravity USER_INPUT extracts the submitted request from native framing and metadata", () => {
+  const prompt = "Reply with AGY-NEMO-OK only. Do not call any tools.";
+  const createdAt = "2026-12-04T19:45:22Z";
+  const decoded = decodeAntigravityRecord("agy-live-shape", {
+    type: "USER_INPUT",
+    status: "DONE",
+    source: "USER_EXPLICIT",
+    step_index: 2,
+    created_at: createdAt,
+    content: `<USER_REQUEST>\n${prompt}\n</USER_REQUEST>\n<ADDITIONAL_METADATA>\nThe current local time is: 2026-12-04T20:45:22+01:00.\n</ADDITIONAL_METADATA>`,
+  });
+
+  assert.equal(decoded.length, 1);
+  assert.equal(decoded[0]?.text, prompt);
+  assert.equal(decoded[0]?.createdAtMs, Date.parse(createdAt));
+});
+
 async function transcriptFixture(prefix: string, fileName: string): Promise<{ root: string; data: string; sourcePath: string; cleanup: () => Promise<void> }> {
   const root = await mkdtemp(path.join(os.tmpdir(), prefix));
   const data = path.join(root, "data");

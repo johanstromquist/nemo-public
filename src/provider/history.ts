@@ -494,7 +494,7 @@ export function decodeAntigravityRecord(conversationId: string, raw: unknown): N
   const createdAtMs = timestamp(row.timestamp ?? row.created_at ?? payload.timestamp ?? payload.created_at);
   if (type === "init") return [];
   if (type === "USER_INPUT") {
-    const text = typeof row.content === "string" ? row.content : textContent(row.content);
+    const text = antigravityUserRequestText(typeof row.content === "string" ? row.content : textContent(row.content));
     const step = historyStepIndex(row.step_index);
     if (!text) return [];
     return [{ id: `antigravity:user:${conversationId}:${step ?? createHash("sha256").update(text).digest("hex")}`, sessionId: conversationId,
@@ -976,6 +976,25 @@ function toolStatus(value: unknown, success: boolean): ToolCallRecord["status"] 
   if (value === "failed" || value === "declined" || !success) return "failed";
   if (value === "inProgress" || value === "running") return "running";
   return "done";
+}
+
+function antigravityUserRequestText(content: string): string {
+  // Antigravity wraps submitted text in USER_REQUEST and appends generated metadata to the same field.
+  const opening = "<USER_REQUEST>\n";
+  const closing = "\n</USER_REQUEST>";
+  if (!content.startsWith(opening)) return content;
+  const end = content.indexOf(closing, opening.length);
+  if (end < 0) return content;
+  let suffix = content.slice(end + closing.length);
+  while (suffix) {
+    const match = suffix.match(/^\r?\n<(ADDITIONAL_METADATA|USER_SETTINGS_CHANGE)>\r?\n/);
+    if (!match) return content;
+    const ending = `\n</${match[1]}>`;
+    const blockEnd = suffix.indexOf(ending, match[0].length);
+    if (blockEnd < 0) return content;
+    suffix = suffix.slice(blockEnd + ending.length);
+  }
+  return content.slice(opening.length, end);
 }
 
 function textContent(value: unknown): string {
