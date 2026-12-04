@@ -565,7 +565,7 @@ test("valid records larger than the per-request budget fail explicitly instead o
   }
 });
 
-test("large attachment records use the stripped logical budget and preserve paged continuation", async () => {
+test("large attachment records resume across changing runner page capacities and preserve paged continuation", async () => {
   const root = await mkdtemp(path.join(os.tmpdir(), "nemo-history-large-attachment-page-"));
   const file = path.join(root, "session.jsonl");
   try {
@@ -584,17 +584,17 @@ test("large attachment records use the stripped logical budget and preserve page
     const decode = (row: unknown) => decodeClaudeRecord(sessionId, row);
     const texts: string[] = [];
     let cursor: string | null = null;
+    let pageSize = 1;
     let progressPages = 0;
     let totalPages = 0;
     do {
-      const readPage = () => readJsonlHistoryPage({ file, provider: "claude", sessionId, cursor, pageSize: 1, decode });
+      const readPage = () => readJsonlHistoryPage({ file, provider: "claude", sessionId, cursor, pageSize, decode });
       let page: Awaited<ReturnType<typeof readJsonlHistoryPage>>;
       if (cursor?.startsWith("hp:")) {
         await assert.rejects(readJsonlHistoryPage({ file, provider: "claude", sessionId: "another-session", cursor, pageSize: 1,
           decode: row => decodeClaudeRecord("another-session", row) }), /does not belong to this request/);
         await assert.rejects(readJsonlHistoryPage({ file, provider: "codex", sessionId, cursor, pageSize: 1, decode }), /does not belong to this request/);
         await assert.rejects(readJsonlHistoryPage({ file: otherFile, provider: "claude", sessionId, cursor, pageSize: 1, decode }), /does not belong to this request/);
-        await assert.rejects(readJsonlHistoryPage({ file, provider: "claude", sessionId, cursor, pageSize: 2, decode }), /does not belong to this request/);
         await assert.rejects(readJsonlHistoryPage({ file, provider: "claude", sessionId, cursor, pageSize: 1,
           decode: row => decodeClaudeRecord(sessionId, row) }), /does not belong to this request/);
         const [first, duplicate] = await Promise.all([readPage(), readPage()]);
@@ -605,17 +605,18 @@ test("large attachment records use the stripped logical budget and preserve page
       } else page = await readPage();
       totalPages++;
       assert.ok(page.bytesRead <= 1024 * 1024);
-      assert.ok(page.items.length <= 1);
+      assert.ok(page.items.length <= pageSize);
       if (!page.items.length) {
         progressPages++;
         assert.ok(page.nextCursor?.startsWith("hp:"));
         assert.equal(page.nextCursor?.includes("attached image"), false);
         assert.equal(page.nextCursor?.includes("AAAA"), false);
       }
-      texts.push(...page.items.map(item => item.text));
+      texts.unshift(...page.items.map(item => item.text));
       cursor = page.nextCursor;
+      pageSize = pageSize === 1 ? 2 : 1;
     } while (cursor);
-    assert.deepEqual(texts, ["after", "attached image", "before"]);
+    assert.deepEqual(texts, ["before", "attached image", "after"]);
     assert.ok(progressPages >= 2);
     assert.ok(totalPages >= 5);
   } finally {
