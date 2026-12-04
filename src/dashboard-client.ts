@@ -1,4 +1,4 @@
-import type { DashboardState, DashboardAgent } from "./dashboard-state.js";
+import { dashboardAgentDisplayName, type DashboardState, type DashboardAgent } from "./dashboard-state.js";
 import { chronologicalConversationTimeline, ConversationRequestOwner } from "./conversation-timeline.js";
 import type { ArtifactRecord, ChatAttachmentSummary, ConversationTimelineItem, ConversationTimelinePage, Provider, ProviderAccountStatus, ProviderModelCatalog, ProviderPlanStatus, ToolCallRecord } from "./types.js";
 import { renderMarkdown } from "./markdown.js";
@@ -455,7 +455,7 @@ function updateAgentRow(button: HTMLButtonElement, agent: DashboardAgent, select
   if (!avatar) { avatar = node("span"); button.append(avatar); }
   const avatarClass = `tree-avatar ${agent.role}`;
   if (avatar.className !== avatarClass) avatar.className = avatarClass;
-  const displayName = agent.role === "master" ? "Nemo Control" : agent.name;
+  const displayName = dashboardAgentDisplayName(agent);
   const avatarText = initials(displayName);
   if (avatar.textContent !== avatarText) avatar.textContent = avatarText;
   let copy = button.querySelector<HTMLElement>(".tree-copy");
@@ -561,7 +561,7 @@ function renderHeader(agent: DashboardAgent | undefined): void {
     byId<HTMLTextAreaElement>("message-input").disabled = true;
     return;
   }
-  name.textContent = agent.role === "master" ? "Nemo Control" : agent.name; avatar.textContent = initials(name.textContent); avatar.className = `agent-avatar ${agent.role}`;
+  name.textContent = dashboardAgentDisplayName(agent); avatar.textContent = initials(name.textContent); avatar.className = `agent-avatar ${agent.role}`;
   role.textContent = state?.roles.find(item => item.key === agent.assignedRole)?.name ?? agent.assignedRole;
   activity.textContent = statusText(agent); model.textContent = modelLabel(agent); dot.className = `status-dot ${agent.status}`;
   byId<HTMLTextAreaElement>("message-input").placeholder = `Message ${agent.name}…`;
@@ -787,7 +787,7 @@ function renderOverviewAgent(workspace: HTMLElement, current: DashboardState, ag
     if (agent.lastError) {
       const lastError = node("p", `Last error: ${agent.lastError}`); lastError.className = "notice-line"; workspace.append(lastError);
     }
-    workspace.append(inspectorRow("Name", agent.name));
+    workspace.append(inspectorRow("Name", dashboardAgentDisplayName(agent)));
     const roleField = node("label"); roleField.className = "field"; roleField.append(node("span", "Role"));
     const roleSelect = node("select");
     const builtinForPosition = agent.role === "master" ? "nemo-control" : agent.role === "lead" ? "team-lead" : "default-worker";

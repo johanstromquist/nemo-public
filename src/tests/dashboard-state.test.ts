@@ -4,7 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import Database from "better-sqlite3";
-import { countAgents, diffDashboardState, readDashboardState } from "../dashboard-state.js";
+import { countAgents, dashboardAgentDisplayName, diffDashboardState, readDashboardState } from "../dashboard-state.js";
 import { AgentStore } from "../store.js";
 import { resolveDisplayedModel, resolvePendingModel } from "../model-display.js";
 import type { ProviderPlanStatus } from "../types.js";
@@ -13,6 +13,11 @@ test("counts agents from their current registry state", () => {
   assert.deepEqual(countAgents([]), { total: 0, working: 0, finished: 0, idle: 0 });
   assert.deepEqual(countAgents([{ status: "idle" }, { status: "working" }, { status: "finished" }, { status: "working" }]),
     { total: 4, working: 2, finished: 1, idle: 1 });
+});
+
+test("dashboard panel labels the master Nemo Control and preserves other agent names", () => {
+  assert.equal(dashboardAgentDisplayName({ role: "master", name: "legacy-claude-master" }), "Nemo Control");
+  assert.equal(dashboardAgentDisplayName({ role: "worker", name: "Illustrator" }), "Illustrator");
 });
 
 test("displayed model prefers reported model, then role model, then provider default", () => {
