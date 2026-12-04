@@ -213,6 +213,7 @@ export interface NativeHistoryItem {
   delivery?: NemoMessageMarker;
   clientMessageId?: string;
   attachments?: ChatAttachmentSummary[];
+  providerDocumentBlocks?: Array<{ name: string; text: string }>;
 }
 
 /** One provider-native history page. `nextCursor` may remain non-null on an empty page. */

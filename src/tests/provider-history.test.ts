@@ -472,6 +472,28 @@ test("Claude image and document companion rows do not expose provider-local path
   }
 });
 
+test("attachment-only native messages retain their client identity and Claude document blocks are marked", () => {
+  const claudeImage = decodeClaudeRecord(sessionId, { type: "user", uuid: "claude-image-client", message: {
+    content: [{ type: "image", source: { type: "base64", media_type: "image/jpeg", data: "omitted" } }],
+  } });
+  assert.equal(claudeImage.length, 1);
+  assert.equal(claudeImage[0]!.text, "");
+  assert.equal(claudeImage[0]!.clientMessageId, "claude-image-client");
+
+  const codexImage = decodeCodexRecord(sessionId, { type: "event_msg", payload: { type: "item_completed", item: {
+    id: "codex-native-item", client_id: "codex-image-client", type: "UserMessage", content: [{ type: "image", data: "omitted" }],
+  } } });
+  assert.equal(codexImage.length, 1);
+  assert.equal(codexImage[0]!.text, "");
+  assert.equal(codexImage[0]!.clientMessageId, "codex-image-client");
+
+  const claudeDocument = decodeClaudeRecord(sessionId, { type: "user", uuid: "claude-document-client", message: { content: [
+    { type: "text", text: "Review this" }, { type: "text", text: "Attached document: brief.md\nExtracted body" },
+  ] } })[0]!;
+  assert.equal(claudeDocument.text, "Review thisAttached document: brief.md\nExtracted body");
+  assert.deepEqual(claudeDocument.providerDocumentBlocks, [{ name: "brief.md", text: "Attached document: brief.md\nExtracted body" }]);
+});
+
 test("tail reads remain bounded as JSONL history grows and cursors stay session-scoped", async () => {
   const root = await mkdtemp(path.join(os.tmpdir(), "nemo-history-scale-"));
   const file = path.join(root, "session.jsonl");
@@ -656,10 +678,12 @@ test("abandoned large-record continuations are reclaimed by LRU while new histor
       assert.match(page.nextCursor ?? "", /^hp:/);
       cursors.push(page.nextCursor!);
     }
-    const refreshedLeastRecent = await readJsonlHistoryPage({ file, provider: "claude", sessionId, cursor: cursors[0]!, pageSize: 1, decode });
+    const [refreshedLeastRecent, seventeenth] = await Promise.all([
+      readJsonlHistoryPage({ file, provider: "claude", sessionId, cursor: cursors[0]!, pageSize: 1, decode }),
+      readJsonlHistoryPage({ file, provider: "claude", sessionId, cursor: null, pageSize: 1, decode }),
+    ]);
     assert.ok(refreshedLeastRecent.nextCursor);
     assert.ok(refreshedLeastRecent.bytesRead <= 1024 * 1024);
-    const seventeenth = await readJsonlHistoryPage({ file, provider: "claude", sessionId, cursor: null, pageSize: 1, decode });
     assert.ok(seventeenth.nextCursor);
     assert.ok(seventeenth.bytesRead <= 1024 * 1024);
     await assert.rejects(readJsonlHistoryPage({ file, provider: "claude", sessionId, cursor: cursors[1]!, pageSize: 1, decode }),

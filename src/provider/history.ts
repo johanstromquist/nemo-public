@@ -59,7 +59,7 @@ const HISTORY_CHUNK_BYTES = 8_192;
 const HISTORY_PROGRESS_MAX_STATES = 16;
 const HISTORY_PROGRESS_TTL_MS = 5 * 60_000;
 const historyProgress = new Map<string, { state: HistoryProgressState; touchedAt: number }>();
-const activeHistoryProgress = new Set<string>();
+const activeHistoryProgress = new Map<string, number>();
 const historyDecoderKeys = new WeakMap<RecordDecoder, number>();
 let nextHistoryDecoderKey = 1;
 const historyProgressRequests = new Map<string, {
@@ -85,35 +85,46 @@ class PhysicalHistoryScanLimitError extends Error {
 /** Reads backward under separate logical and physical page budgets without skipping a row. */
 export async function readJsonlHistoryPage(options: JsonlReaderOptions): Promise<JsonlHistoryRead> {
   validatePageSize(options.pageSize);
-  const canonicalOptions = { ...options, file: await realpath(options.file), decoderKey: options.decoderKey ?? historyDecoderKey(options.decode) };
-  const cursor = canonicalOptions.cursor;
-  if (!cursor?.startsWith("hp:")) return readJsonlHistoryPageInternal(canonicalOptions);
-  assertProgressContext(cursor, canonicalOptions.provider, canonicalOptions.sessionId, canonicalOptions.file,
-    canonicalOptions.decoderKey);
-  const existing = historyProgressRequests.get(cursor);
-  if (existing) {
-    if (existing.provider !== canonicalOptions.provider || existing.sessionId !== canonicalOptions.sessionId
-      || existing.file !== canonicalOptions.file || existing.pageSize !== canonicalOptions.pageSize
-      || existing.decoderKey !== canonicalOptions.decoderKey) throw new Error("Native history continuation cursor does not belong to this request.");
-    return existing.promise;
+  const progressLease: { id: string | null } = { id: null };
+  const requestCursor = options.cursor;
+  if (requestCursor?.startsWith("hp:")) {
+    const match = /^hp:([0-9a-f-]{36})$/.exec(requestCursor);
+    if (match) claimProgress(progressLease, match[1]!);
   }
-  if (historyProgressRequests.size >= HISTORY_PROGRESS_MAX_STATES) {
-    throw new Error("Too many native history continuations are being read at once.");
+  try {
+    const canonicalOptions = { ...options, file: await realpath(options.file), decoderKey: options.decoderKey ?? historyDecoderKey(options.decode) };
+    const cursor = canonicalOptions.cursor;
+    if (!cursor?.startsWith("hp:")) return await readJsonlHistoryPageInternal(canonicalOptions, progressLease);
+    assertProgressContext(cursor, canonicalOptions.provider, canonicalOptions.sessionId, canonicalOptions.file,
+      canonicalOptions.decoderKey);
+    const existing = historyProgressRequests.get(cursor);
+    if (existing) {
+      if (existing.provider !== canonicalOptions.provider || existing.sessionId !== canonicalOptions.sessionId
+        || existing.file !== canonicalOptions.file || existing.pageSize !== canonicalOptions.pageSize
+        || existing.decoderKey !== canonicalOptions.decoderKey) throw new Error("Native history continuation cursor does not belong to this request.");
+      return await existing.promise;
+    }
+    if (historyProgressRequests.size >= HISTORY_PROGRESS_MAX_STATES) {
+      throw new Error("Too many native history continuations are being read at once.");
+    }
+    const request = readJsonlHistoryPageInternal(canonicalOptions, progressLease);
+    const context = { provider: canonicalOptions.provider, sessionId: canonicalOptions.sessionId, file: canonicalOptions.file,
+      pageSize: canonicalOptions.pageSize, decoderKey: canonicalOptions.decoderKey, promise: request };
+    historyProgressRequests.set(cursor, context);
+    const clear = () => { if (historyProgressRequests.get(cursor) === context) historyProgressRequests.delete(cursor); };
+    void request.then(clear, clear);
+    return await request;
+  } finally {
+    if (progressLease.id) releaseProgress(progressLease.id);
   }
-  const request = readJsonlHistoryPageInternal(canonicalOptions);
-  const context = { provider: canonicalOptions.provider, sessionId: canonicalOptions.sessionId, file: canonicalOptions.file,
-    pageSize: canonicalOptions.pageSize, decoderKey: canonicalOptions.decoderKey, promise: request };
-  historyProgressRequests.set(cursor, context);
-  const clear = () => { if (historyProgressRequests.get(cursor) === context) historyProgressRequests.delete(cursor); };
-  void request.then(clear, clear);
-  return request;
 }
 
-async function readJsonlHistoryPageInternal(options: JsonlReaderOptions): Promise<JsonlHistoryRead> {
+async function readJsonlHistoryPageInternal(options: JsonlReaderOptions, progressLease: { id: string | null }): Promise<JsonlHistoryRead> {
   const { file, provider, sessionId, cursor, pageSize, decode } = options;
   validatePageSize(pageSize);
   const started = performance.now();
-  const handle = await open(file, "r");
+  let handle: Awaited<ReturnType<typeof open>>;
+  handle = await open(file, "r");
   let bytesRead = 0;
   let logicalBytesRead = 0;
   let ignoredTrailingBytes = 0;
@@ -140,7 +151,7 @@ async function readJsonlHistoryPageInternal(options: JsonlReaderOptions): Promis
     let partial: HistoryCursor["partial"];
     if (cursor?.startsWith("hp:")) {
       activeProgress = getProgress(cursor, provider, sessionId, absoluteFile, fileSize, options.decoderKey!);
-      activeHistoryProgress.add(activeProgress.id);
+      claimProgress(progressLease, activeProgress.id);
       boundary = activeProgress.state.continuationOffset;
     } else if (cursor) {
       const state = decodeCursor(cursor, provider, sessionId, fileSize);
@@ -152,7 +163,7 @@ async function readJsonlHistoryPageInternal(options: JsonlReaderOptions): Promis
           scanOffset: partial.lineEnd, rowStart: boundary, parseOffset: boundary, parser: new StreamingJsonLineParser(HISTORY_READ_BUDGET_BYTES),
           partialItemCount: partial.itemCount, continuationOffset: boundary,
         });
-        activeHistoryProgress.add(activeProgress.id);
+        claimProgress(progressLease, activeProgress.id);
       }
     }
 
@@ -161,7 +172,8 @@ async function readJsonlHistoryPageInternal(options: JsonlReaderOptions): Promis
         const completed = await advanceProgress(activeProgress.state, readAt, () => HISTORY_PHYSICAL_SCAN_BUDGET_BYTES - bytesRead,
           scanCacheBuffer ? { buffer: scanCacheBuffer, offset: scanCacheOffset } : undefined);
         if (!completed) {
-          nextCursor = touchProgress(activeProgress.id, activeProgress.state);
+          nextCursor = touchProgress(activeProgress.id, activeProgress.state, progressLease);
+          activeProgress = { id: progressId(nextCursor), state: activeProgress.state };
           break;
         }
         const { parsed, rowStart, rowEnd, partialItemCount, scanCache } = completed;
@@ -209,11 +221,12 @@ async function readJsonlHistoryPageInternal(options: JsonlReaderOptions): Promis
         provider, sessionId, file: absoluteFile, fileSize, decoderKey: options.decoderKey!, phase: "locate", rowEnd, scanOffset: rowEnd,
         rowStart: null, parseOffset: 0, parser: null, continuationOffset: boundary,
       });
-      activeHistoryProgress.add(activeProgress.id);
+      claimProgress(progressLease, activeProgress.id);
       const completed = await advanceProgress(activeProgress.state, readAt, () => HISTORY_PHYSICAL_SCAN_BUDGET_BYTES - bytesRead,
         scanCacheBuffer ? { buffer: scanCacheBuffer, offset: scanCacheOffset } : undefined);
       if (!completed) {
-        nextCursor = touchProgress(activeProgress.id, activeProgress.state);
+        nextCursor = touchProgress(activeProgress.id, activeProgress.state, progressLease);
+        activeProgress = { id: progressId(nextCursor), state: activeProgress.state };
         break;
       }
       const { parsed, rowStart, rowEnd: completedEnd, scanCache } = completed;
@@ -246,7 +259,6 @@ async function readJsonlHistoryPageInternal(options: JsonlReaderOptions): Promis
     if (activeProgress) deleteProgress(activeProgress.id);
     throw error;
   } finally {
-    if (activeProgress) activeHistoryProgress.delete(activeProgress.id);
     await handle.close();
   }
 }
@@ -314,17 +326,26 @@ function historyDecoderKey(decode: RecordDecoder): string {
   return `decoder-${key}`;
 }
 
-function touchProgress(id: string, state: HistoryProgressState): string {
+function touchProgress(id: string, state: HistoryProgressState, lease: { id: string | null }): string {
   historyProgress.delete(id);
-  activeHistoryProgress.delete(id);
   const nextId = randomUUID();
   historyProgress.set(nextId, { state, touchedAt: Date.now() });
+  if (lease.id === id) {
+    releaseProgress(id);
+    activeHistoryProgress.set(nextId, (activeHistoryProgress.get(nextId) ?? 0) + 1);
+    lease.id = nextId;
+  }
   return `hp:${nextId}`;
+}
+
+function progressId(cursor: string): string {
+  const match = /^hp:([0-9a-f-]{36})$/.exec(cursor);
+  if (!match) throw new Error("Native history progress cursor could not be created.");
+  return match[1]!;
 }
 
 function deleteProgress(id: string): void {
   historyProgress.delete(id);
-  activeHistoryProgress.delete(id);
 }
 
 function pruneProgress(): void {
@@ -332,6 +353,19 @@ function pruneProgress(): void {
   for (const [id, value] of historyProgress) {
     if (!activeHistoryProgress.has(id) && value.touchedAt < cutoff) historyProgress.delete(id);
   }
+}
+
+function claimProgress(lease: { id: string | null }, id: string): void {
+  if (lease.id === id) return;
+  if (lease.id) releaseProgress(lease.id);
+  activeHistoryProgress.set(id, (activeHistoryProgress.get(id) ?? 0) + 1);
+  lease.id = id;
+}
+
+function releaseProgress(id: string): void {
+  const count = activeHistoryProgress.get(id) ?? 0;
+  if (count <= 1) activeHistoryProgress.delete(id);
+  else activeHistoryProgress.set(id, count - 1);
 }
 
 async function advanceProgress(state: HistoryProgressState, readAt: (position: number, length: number) => Promise<Buffer>,
@@ -451,20 +485,27 @@ export function decodeClaudeRecord(sessionId: string, raw: unknown): NativeHisto
   }
   const rows: NativeHistoryItem[] = [];
   let text = "";
+  let providerDocumentBlocks: Array<{ name: string; text: string }> = [];
   let textIndex = 0;
   const appendText = () => {
     if (!text.trim()) { text = ""; return; }
     rows.push({ id: delivery && textIndex === 0 ? `nemo:message:${delivery.id}` : `claude:message:${uuid}:${textIndex}`,
       sessionId, role: type, kind: "message", text: redactSecretShaped(text), createdAtMs, toolCall: null,
       ...(delivery && textIndex === 0 ? { delivery } : {}),
-      ...(type === "user" && textIndex === 0 ? { clientMessageId: uuid } : {}) });
+      ...(type === "user" && textIndex === 0 ? { clientMessageId: uuid } : {}),
+      ...(providerDocumentBlocks.length ? { providerDocumentBlocks } : {}) });
     textIndex++;
     text = "";
+    providerDocumentBlocks = [];
   };
   for (const value of content) {
     if (typeof value === "string") { text += value; continue; }
     const block = asRecord(value);
-    if (block.type === "text" && typeof block.text === "string") text += block.text;
+    if (block.type === "text" && typeof block.text === "string") {
+      text += block.text;
+      const injectedDocument = /^Attached document: ([^\r\n]+)\n/.exec(block.text);
+      if (injectedDocument) providerDocumentBlocks.push({ name: injectedDocument[1]!, text: redactSecretShaped(block.text) });
+    }
     if (block.type === "tool_use" && typeof block.id === "string" && typeof block.name === "string") {
       appendText();
       rows.push(claudeToolItem(sessionId, block.id, block.name, block.input ?? {}, null, "running", createdAtMs));
@@ -476,6 +517,11 @@ export function decodeClaudeRecord(sessionId: string, raw: unknown): NativeHisto
     }
   }
   appendText();
+  const hasAttachmentContent = content.some(value => ["image", "document"].includes(String(asRecord(value).type)));
+  if (type === "user" && rows.length === 0 && hasAttachmentContent) {
+    rows.push({ id: `claude:message:${uuid}:0`, sessionId, role: "user", kind: "message", text: "", createdAtMs,
+      toolCall: null, ...(delivery ? { delivery } : {}), clientMessageId: uuid });
+  }
   return mergeOrderedHistoryItems(rows);
 }
 
@@ -493,7 +539,9 @@ export function decodeCodexRecord(sessionId: string, raw: unknown): NativeHistor
   }
   if (type === "UserMessage" || type === "AgentMessage") {
     const text = type === "UserMessage" ? textContent(item.content) : textContent(item.content ?? item.text);
-    if (!text) return [];
+    const hasImage = type === "UserMessage" && Array.isArray(item.content)
+      && item.content.some(value => ["image", "input_image", "localImage"].includes(String(asRecord(value).type)));
+    if (!text && !hasImage) return [];
     const nativeMessageId = typeof item.client_id === "string" ? item.client_id
       : typeof item.clientUserMessageId === "string" ? item.clientUserMessageId : id;
     const delivered = type === "UserMessage" ? parseNemoInboundMessage(text, nativeMessageId) : null;

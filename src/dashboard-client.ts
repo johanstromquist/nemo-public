@@ -668,8 +668,10 @@ function renderConversation(current: DashboardState, agent: DashboardAgent | und
         if (failed || entry.role === "user") text.textContent = entry.text;
         else text.innerHTML = renderMarkdown(entry.text);
         body.append(label, text); row.append(avatar, body); elements.set(itemKey, row);
-        if (entry.attachments?.length) body.append(renderAttachmentChips(entry.attachments, false));
       }
+      const messageRow = elements.get(itemKey);
+      const messageBody = messageRow?.querySelector<HTMLElement>(".entry-body");
+      if (messageBody) syncMessageAttachmentChips(messageBody, entry.attachments ?? []);
     } else {
       const message = item.message;
       if (!existing) {
@@ -1035,7 +1037,9 @@ function conversationChanged(current: DashboardState, agent: DashboardAgent | un
 
 function signature(items: ConversationTimelineItem[]): string {
   return JSON.stringify([
-    items.map(item => item.kind === "entry" ? [item.kind, item.entry.nativeId ?? item.entry.id, item.entry.status] : [item.kind, item.message.nativeId ?? item.message.id, item.message.text, item.message.createdAt]),
+    items.map(item => item.kind === "entry"
+      ? [item.kind, item.entry.nativeId ?? item.entry.id, item.entry.status, item.entry.attachments ?? []]
+      : [item.kind, item.message.nativeId ?? item.message.id, item.message.text, item.message.createdAt, item.message.attachments ?? []]),
   ]);
 }
 
@@ -1044,7 +1048,7 @@ function conversationPageUrl(agentId: string, cursor: string | null): string {
   return `/api/agents/${encodeURIComponent(agentId)}/talk${suffix}`;
 }
 
-async function refreshConversation(agentId: string): Promise<void> {
+async function refreshConversation(agentId: string): Promise<boolean> {
   try {
     await conversationRequests.refresh(agentId, async () => {
       const priorPages = conversations.get(agentId) ?? [];
@@ -1061,8 +1065,10 @@ async function refreshConversation(agentId: string): Promise<void> {
       const agent = state?.agents.find(value => value.id === agentId);
       if (state && selectedAgentId === agentId) renderConversation(state, agent);
     });
+    return true;
   } catch (error) {
     if (selectedAgentId === agentId) notice(error instanceof Error ? error.message : "Conversation could not be loaded.");
+    return false;
   }
 }
 
@@ -1105,13 +1111,31 @@ async function loadOlderConversation(agentId: string): Promise<void> {
       }
     });
   } catch (error) {
-    if (selectedAgentId === agentId) notice(error instanceof Error ? error.message : "Older conversation history could not be loaded.");
+    if (isExpiredHistoryCursor(error)) {
+      const refreshed = await refreshConversation(agentId);
+      if (refreshed) {
+        if (selectedAgentId === agentId) notice("History continuation expired. Loaded history was refreshed; try Load older again.");
+      } else {
+        const pages = conversations.get(agentId) ?? [];
+        const last = pages.at(-1);
+        if (last?.nextCursor) {
+          conversations.set(agentId, [...pages.slice(0, -1), { ...last, nextCursor: null }]);
+          const agent = state?.agents.find(value => value.id === agentId);
+          if (state && selectedAgentId === agentId) renderConversation(state, agent);
+        }
+        if (selectedAgentId === agentId) notice("History continuation expired and refresh failed. Reload this conversation to try again.");
+      }
+    } else if (selectedAgentId === agentId) notice(error instanceof Error ? error.message : "Older conversation history could not be loaded.");
   } finally {
     if (selectedAgentId === agentId) {
       button.disabled = conversationRequests.isPending(agentId, "older");
       button.textContent = button.disabled ? "Loading history…" : "Load older history";
     }
   }
+}
+
+function isExpiredHistoryCursor(error: unknown): boolean {
+  return error instanceof Error && /continuation cursor is invalid or expired/i.test(error.message);
 }
 
 function timelineItemKey(item: ConversationTimelineItem): string {
@@ -1245,6 +1269,14 @@ function renderAttachmentChips(attachments: ChatAttachmentSummary[], draft: bool
     root.append(item);
   }
   return root;
+}
+
+function syncMessageAttachmentChips(body: HTMLElement, attachments: ChatAttachmentSummary[]): void {
+  const nextSignature = JSON.stringify(attachments.map(({ id, name, mediaType, kind, sizeBytes }) => ({ id, name, mediaType, kind, sizeBytes })));
+  if (body.dataset.attachmentsSignature === nextSignature) return;
+  body.querySelector(":scope > .attachment-chips:not(.draft)")?.remove();
+  if (attachments.length) body.append(renderAttachmentChips(attachments, false));
+  body.dataset.attachmentsSignature = nextSignature;
 }
 
 function chatAttachmentObjectUrl(id: string): Promise<string> {

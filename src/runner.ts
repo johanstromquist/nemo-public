@@ -18,7 +18,7 @@ import { resolveTrustedCodexWorkspace } from "./provider/codex-workspace.js";
 import { hasUnsetBuiltinRoleModels } from "./setup-wizard.js";
 import { markNemoMessage } from "./message-marker.js";
 import { MAX_MESSAGE_LENGTH } from "./message-limits.js";
-import type { AgentRecord, ChatAttachmentInput, ConversationEntry, ConversationTimelineItem, ConversationTimelinePage, MessageRecord, NativeHistoryItem, NativeMessageLocator, NativeMessageSubmission, Provider, ProviderAccountStatus, ProviderModelCatalog, ProviderPlanStatus, ProviderSessionStatus, RuntimeAdapter, TokenUsage, ToolCallUpdate, TurnOptions, TurnResult } from "./types.js";
+import type { AgentRecord, ChatAttachmentInput, ChatAttachmentSummary, ConversationEntry, ConversationTimelineItem, ConversationTimelinePage, MessageRecord, NativeHistoryItem, NativeMessageLocator, NativeMessageSubmission, Provider, ProviderAccountStatus, ProviderModelCatalog, ProviderPlanStatus, ProviderSessionStatus, RuntimeAdapter, TokenUsage, ToolCallUpdate, TurnOptions, TurnResult } from "./types.js";
 import { sanitizeToolCallData } from "./tool-call-data.js";
 import { recoverAllTranscriptArchiveRotations, rotateTranscriptArchive, transcriptArchiveIndexPath } from "./provider/transcript-archive.js";
 import { enforceAttachmentBatch, validateChatAttachment } from "./chat-attachments.js";
@@ -444,7 +444,8 @@ export class NemoRunner {
         pageGroups.push(page.items.map(item => {
           const clientMessageId = item.clientMessageId ?? item.delivery?.id;
           const attachments = clientMessageId ? this.store.chatAttachmentsForMessage(agentId, clientMessageId) : [];
-          return nativeTimelineItem(attachments.length ? { ...item, attachments } : item, agentId);
+          if (!attachments.length) return nativeTimelineItem(item, agentId);
+          return nativeTimelineItem({ ...item, text: visibleAttachmentMessageText(item, attachments, reference.provider), attachments }, agentId);
         }));
         session.cursor = page.nextCursor;
         session.exhausted = !page.nextCursor;
@@ -1306,6 +1307,33 @@ function nativeTimelineItem(item: NativeHistoryItem, agentId: string): Conversat
   return { kind: "entry", entry: { id: stableNumericId(item.id), nativeId: item.id,
     ...(item.clientMessageId ? { nativeClientMessageId: item.clientMessageId } : {}), agentId, role: item.role === "user" ? "user" : "assistant",
     text: item.text, status, createdAt, kind: item.kind, toolCall: item.toolCall, ...(item.attachments ? { attachments: item.attachments } : {}) } };
+}
+
+function visibleAttachmentMessageText(item: NativeHistoryItem, attachments: ChatAttachmentSummary[], provider: Provider): string {
+  const documents = attachments.filter(attachment => attachment.kind === "document"
+    && (provider === "codex" || attachment.mediaType !== "application/pdf"));
+  if (!documents.length) return item.text;
+  let text = item.text;
+  if (provider === "claude" && item.providerDocumentBlocks?.length) {
+    const remainingBlocks = [...item.providerDocumentBlocks];
+    for (const attachment of [...documents].reverse()) {
+      const blockIndex = remainingBlocks.map(block => block.name).lastIndexOf(attachment.name);
+      if (blockIndex < 0) continue;
+      const [block] = remainingBlocks.splice(blockIndex, 1);
+      const suffix = block!.text;
+      if (!text.endsWith(suffix)) return item.text;
+      text = text.slice(0, -suffix.length);
+    }
+    return text;
+  }
+  if (provider === "codex") {
+    for (const attachment of [...documents].reverse()) {
+      const marker = `\n\nAttached document: ${attachment.name}\n`;
+      const index = text.lastIndexOf(marker);
+      if (index >= 0) text = text.slice(0, index);
+    }
+  }
+  return text;
 }
 
 function stableNumericId(value: string): number {
