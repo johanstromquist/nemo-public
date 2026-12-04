@@ -38,6 +38,7 @@ export interface MessageRecord {
   recipientId: string;
   text: string;
   createdAt: string;
+  attachments?: ChatAttachmentSummary[];
 }
 /** Durable, body-free lookup state for resolving one delivery in its recipient's native history. */
 export interface NativeMessageLocator {
@@ -72,6 +73,24 @@ export interface ConversationEntry {
   kind: "message" | "tool_call";
   toolCall: ToolCallRecord | null;
   nativeClientMessageId?: string;
+  attachments?: ChatAttachmentSummary[];
+}
+
+/** Safe attachment metadata exposed beside a chat message. */
+export interface ChatAttachmentSummary {
+  id: string;
+  name: string;
+  mediaType: string;
+  kind: "image" | "document";
+  sizeBytes: number;
+}
+
+/** Validated provider input kept under the active Nemo data directory. */
+export interface ChatAttachmentInput extends ChatAttachmentSummary {
+  agentId: string;
+  storagePath: string;
+  extractedText: string | null;
+  pageCount?: number;
 }
 
 export type ConversationTimelineItem =
@@ -193,6 +212,8 @@ export interface NativeHistoryItem {
   toolCall: ToolCallRecord | null;
   delivery?: NemoMessageMarker;
   clientMessageId?: string;
+  attachments?: ChatAttachmentSummary[];
+  providerDocumentBlocks?: Array<{ name: string; text: string }>;
 }
 
 /** One provider-native history page. `nextCursor` may remain non-null on an empty page. */
@@ -267,7 +288,7 @@ export interface RuntimeAdapter {
   /** Opens or resumes a saved session without submitting a new user message. */
   openSession?(options: TurnOptions, onStatus?: (status: Exclude<ProviderSessionStatus, null>) => void, onModel?: (model: string) => void): Promise<ProviderSessionStatus>;
   /** Submits through the harness native input path and separates acknowledgement from completion. */
-  submitMessage?(agentId: string, text: string, onToolCall?: (tool: ToolCallUpdate) => void, clientMessageId?: string): Promise<NativeMessageSubmission>;
+  submitMessage?(agentId: string, text: string, onToolCall?: (tool: ToolCallUpdate) => void, clientMessageId?: string, attachments?: ChatAttachmentInput[]): Promise<NativeMessageSubmission>;
   /** Stops the owned native session and settles its pending submissions. */
   stop(agentId: string): Promise<void>;
   /** Reports whether this adapter currently owns a live session for the Nemo agent. */

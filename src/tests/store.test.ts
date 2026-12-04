@@ -18,6 +18,34 @@ test("stores an agent", async () => {
   }
 });
 
+test("claims attachments before provider submission and distinguishes release from accepted association", async () => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "nemo-chat-attachment-claim-"));
+  const store = new AgentStore(path.join(root, "nemo.sqlite"));
+  try {
+    const agent = store.createAgent({ id: "attachment-agent", name: "Attachment agent", provider: "claude", role: "master", teamId: null,
+      workspace: root, providerConversationId: null, permissionProfile: "command" });
+    const attachment = { id: "attachment-1", agentId: agent.id, name: "notes.txt", mediaType: "text/plain", kind: "document" as const,
+      sizeBytes: 4, storagePath: path.join(root, "attachment.bin"), extractedText: "text" };
+    store.stageChatAttachment(attachment);
+
+    assert.equal(store.reserveChatAttachments(agent.id, [attachment.id], "message-1").length, 1);
+    assert.throws(() => store.reserveChatAttachments(agent.id, [attachment.id], "message-2"), /already being sent/);
+    assert.equal(store.chatAttachmentsForAgent(agent.id, [attachment.id]).length, 0);
+    assert.equal(store.deleteUnsentChatAttachment(agent.id, attachment.id), null);
+    assert.deepEqual(store.discardUnsentChatAttachments(), []);
+
+    store.releaseChatAttachmentReservation(agent.id, [attachment.id], "message-1");
+    assert.equal(store.chatAttachmentsForAgent(agent.id, [attachment.id]).length, 1);
+    store.reserveChatAttachments(agent.id, [attachment.id], "message-3");
+    store.associateChatAttachments(agent.id, [attachment.id], "message-3");
+    assert.deepEqual(store.chatAttachmentsForMessage(agent.id, "message-3").map(item => item.id), [attachment.id]);
+    assert.deepEqual(store.discardUnsentChatAttachments(), []);
+  } finally {
+    store.close();
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
 test("keeps ordered native session references when a seat replaces its session", async () => {
   const root = await mkdtemp(path.join(os.tmpdir(), "nemo-native-sessions-"));
   const store = new AgentStore(path.join(root, "nemo.sqlite"));

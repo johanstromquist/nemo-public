@@ -1,5 +1,6 @@
 import { createHash, randomUUID } from "node:crypto";
-import { appendFile, lstat, mkdir } from "node:fs/promises";
+import { appendFile, lstat, mkdir, rm, stat, writeFile } from "node:fs/promises";
+import sharp from "sharp";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { publishWorkspaceArtifact } from "./artifacts.js";
@@ -17,9 +18,12 @@ import { resolveTrustedCodexWorkspace } from "./provider/codex-workspace.js";
 import { hasUnsetBuiltinRoleModels } from "./setup-wizard.js";
 import { markNemoMessage } from "./message-marker.js";
 import { MAX_MESSAGE_LENGTH } from "./message-limits.js";
-import type { AgentRecord, ConversationEntry, ConversationTimelineItem, ConversationTimelinePage, MessageRecord, NativeHistoryItem, NativeMessageLocator, NativeMessageSubmission, Provider, ProviderAccountStatus, ProviderModelCatalog, ProviderPlanStatus, ProviderSessionStatus, RuntimeAdapter, TokenUsage, ToolCallUpdate, TurnOptions, TurnResult } from "./types.js";
+import type { AgentRecord, ChatAttachmentInput, ChatAttachmentSummary, ConversationEntry, ConversationTimelineItem, ConversationTimelinePage, MessageRecord, NativeHistoryItem, NativeMessageLocator, NativeMessageSubmission, Provider, ProviderAccountStatus, ProviderModelCatalog, ProviderPlanStatus, ProviderSessionStatus, RuntimeAdapter, TokenUsage, ToolCallUpdate, TurnOptions, TurnResult } from "./types.js";
 import { sanitizeToolCallData } from "./tool-call-data.js";
 import { recoverAllTranscriptArchiveRotations, rotateTranscriptArchive, transcriptArchiveIndexPath } from "./provider/transcript-archive.js";
+import { enforceAttachmentBatch, validateChatAttachment } from "./chat-attachments.js";
+import { NativeMessageSubmissionRejectedError } from "./provider/native-message.js";
+import { visibleAttachmentMessageText } from "./provider/history.js";
 
 const seatIdentity = {
   master: "You are Nemo Control. Coordinate work across teams, assign it through team leads, and report progress and decisions to the user.",
@@ -115,11 +119,13 @@ export class NemoRunner {
 
   /** Local IPC endpoint passed to provider-owned tool configuration. */
   get endpoint(): string { return this.ipc.endpoint; }
+  get chatAttachmentDirectory(): string { return path.resolve(this.data, "chat-attachments"); }
 
   /** Recovers interrupted archive rotations, restores working sessions, and starts saved seats. */
   async start(): Promise<void> {
     if (this.started) return;
     await mkdir(this.data, { recursive: true });
+    await this.discardUnsentChatAttachments();
     const nativeSessions = this.store.listAgents().flatMap(agent => this.store.nativeSessionsFor(agent.id));
     await recoverAllTranscriptArchiveRotations(this.data, nativeSessions, async session => {
       const runtime = this.runtimes[session.provider];
@@ -157,6 +163,58 @@ export class NemoRunner {
     }
   }
 
+  private async discardUnsentChatAttachments(): Promise<void> {
+    for (const file of this.store.discardUnsentChatAttachments()) {
+      const resolved = path.resolve(file);
+      if (resolved.startsWith(`${path.resolve(this.data, "chat-attachments")}${path.sep}`)) await rm(resolved, { force: true });
+    }
+  }
+
+  private async prepareProviderAttachments(provider: Provider, attachments: ChatAttachmentInput[]): Promise<{ items: ChatAttachmentInput[]; cleanupPaths: string[] }> {
+    const cleanupPaths: string[] = [];
+    const items: ChatAttachmentInput[] = [];
+    try {
+      for (const attachment of attachments) {
+        if (attachment.kind !== "image") { items.push(attachment); continue; }
+        const target = path.join(this.data, "chat-attachments", `.provider-${randomUUID()}.jpg`);
+        await mkdir(path.dirname(target), { recursive: true });
+        const image = sharp(attachment.storagePath, { limitInputPixels: 100_000_000, sequentialRead: true });
+        const maxDimension = provider === "codex" ? 2048 : 8000;
+        let quality = 88;
+        let scale = 1;
+        let output: Buffer;
+        for (;;) {
+          output = await image.clone().resize({ width: Math.floor(maxDimension * scale), height: Math.floor(maxDimension * scale), fit: "inside", withoutEnlargement: true })
+            .jpeg({ quality, mozjpeg: true }).toBuffer();
+          if (provider === "codex" || output.byteLength <= 4_800_000) break;
+          if (quality > 55) quality -= 10;
+          else if (scale > 0.25) scale *= 0.75;
+          else throw new Error(`Could not prepare ${attachment.name} within the Claude image size limit.`);
+        }
+        await writeFile(target, output, { mode: 0o600, flag: "wx" });
+        cleanupPaths.push(target);
+        items.push({ ...attachment, storagePath: target, mediaType: "image/jpeg" });
+      }
+      return { items, cleanupPaths };
+    } catch (error) {
+      await Promise.all(cleanupPaths.map(file => rm(file, { force: true })));
+      throw error;
+    }
+  }
+
+  private async assertProviderAttachmentBudget(provider: Provider, prompt: string, attachments: ChatAttachmentInput[]): Promise<void> {
+    if (provider !== "claude") return;
+    let encodedBytes = Buffer.byteLength(prompt, "utf8");
+    for (const attachment of attachments) {
+      if (attachment.kind === "document" && attachment.mediaType !== "application/pdf") {
+        encodedBytes += Buffer.byteLength(attachment.extractedText ?? "", "utf8");
+      } else {
+        encodedBytes += Math.ceil((await stat(attachment.storagePath)).size / 3) * 4;
+      }
+    }
+    if (encodedBytes > 31_000_000) throw new Error("These files exceed Claude’s combined 32 MB message limit. Remove or reduce attachments and try again.");
+  }
+
   /** Creates the installation's sole Nemo Control seat and starts its READY check before any prompt. */
   async startMaster(provider: Provider, workspace: string, prompt: string, permissionProfile: "command" | "read-only" = "command"): Promise<AgentRecord> {
     this.ensureStarted();
@@ -172,17 +230,49 @@ export class NemoRunner {
   }
 
   /** Submits one user message through the provider and returns its accepted conversation entry. */
-  async talkToAgent(agentId: string, prompt: string): Promise<ConversationEntry> {
+  async talkToAgent(agentId: string, prompt: string, attachmentIds: string[] = []): Promise<ConversationEntry> {
     this.ensureStarted();
     const agent = this.store.getAgent(agentId);
     if (!agent) throw new Error("Nemo agent was not found.");
     if (agent.status === "finished") throw new AgentStoppedError();
     const text = prompt.trim();
-    if (!text) throw new Error("Message text is required.");
+    if (!text && attachmentIds.length === 0) throw new Error("Message text or an attachment is required.");
     if (text.length > MAX_MESSAGE_LENGTH) throw new Error("Message exceeds the local service size limit.");
     this.lastErrors.delete(agentId);
-    const { entry } = await this.submitNativeInput(agent, text);
+    const attachments = this.store.chatAttachmentsForAgent(agentId, attachmentIds);
+    if (attachments.length !== attachmentIds.length) throw new Error("One or more attachments are already being sent or are unavailable for this agent.");
+    enforceAttachmentBatch(attachments, agent.provider);
+    if (agent.provider === "codex" && attachments.some(item => item.mediaType === "application/pdf" && !item.extractedText?.trim())) {
+      throw new Error("Can’t extract text from this PDF for Codex. Attach the relevant pages as PNG or JPEG.");
+    }
+    const { entry } = await this.submitNativeInput(agent, text, { attachments });
     return entry;
+  }
+
+  async stageChatAttachment(agentId: string, originalName: string, bytes: Uint8Array): Promise<import("./types.js").ChatAttachmentSummary> {
+    this.ensureStarted();
+    const agent = this.store.getAgent(agentId);
+    if (!agent || agent.status === "finished") throw new Error("This Nemo agent cannot receive attachments.");
+    const name = path.basename(originalName).replace(/[\u0000-\u001f\u007f]/g, "_").slice(0, 240);
+    const validation = await validateChatAttachment(name, bytes, agent.provider);
+    const id = randomUUID();
+    const directory = this.chatAttachmentDirectory;
+    await mkdir(directory, { recursive: true });
+    const storagePath = path.join(directory, `${id}.bin`);
+    await writeFile(storagePath, bytes, { mode: 0o600, flag: "wx" });
+    try {
+      return this.store.stageChatAttachment({ id, agentId, name, mediaType: validation.mediaType, kind: validation.kind,
+        sizeBytes: bytes.byteLength, storagePath, extractedText: validation.extractedText, ...(validation.pageCount ? { pageCount: validation.pageCount } : {}) });
+    } catch (error) { await rm(storagePath, { force: true }); throw error; }
+  }
+
+  async removeStagedChatAttachment(agentId: string, id: string): Promise<void> {
+    const file = this.store.deleteUnsentChatAttachment(agentId, id);
+    if (!file) throw new Error("This attachment is being sent or is no longer available.");
+    if (file) {
+      const root = path.resolve(this.data, "chat-attachments"); const resolved = path.resolve(file);
+      if (resolved.startsWith(`${root}${path.sep}`)) await rm(resolved, { force: true });
+    }
   }
 
   createDashboardTeam(name: string) {
@@ -352,7 +442,13 @@ export class NemoRunner {
         const page = await sessionRuntime.readHistoryPage(session.sessionId, reference.workspace, session.cursor, Math.min(remainingItems, 100));
         readBudget--;
         nativeItems.push(...page.items);
-        pageGroups.push(page.items.map(item => nativeTimelineItem(item, agentId)));
+        pageGroups.push(page.items.map(item => {
+          const clientMessageId = item.clientMessageId ?? item.delivery?.id;
+          const attachments = clientMessageId ? this.store.chatAttachmentHistoryForMessage(agentId, clientMessageId) : [];
+          if (!attachments.length) return nativeTimelineItem(item, agentId);
+          const visibleAttachments = attachments.map(({ extractedText: _extractedText, ...attachment }) => attachment);
+          return nativeTimelineItem({ ...item, text: visibleAttachmentMessageText(item, attachments, reference.provider), attachments: visibleAttachments }, agentId);
+        }));
         session.cursor = page.nextCursor;
         session.exhausted = !page.nextCursor;
         remainingItems -= page.items.length;
@@ -615,7 +711,7 @@ export class NemoRunner {
   }
 
   private async submitNativeInput(agent: AgentRecord, text: string,
-    options: { expectsResultFrom?: string; delivery?: { id: string; senderId: string; recipientId: string }; allowDuringTransition?: boolean } = {}): Promise<{ submission: NativeMessageSubmission; entry: ConversationEntry }> {
+    options: { expectsResultFrom?: string; delivery?: { id: string; senderId: string; recipientId: string }; allowDuringTransition?: boolean; attachments?: ChatAttachmentInput[] } = {}): Promise<{ submission: NativeMessageSubmission; entry: ConversationEntry }> {
     this.ensureStarted();
     if ((this.runtimeSwitching.has(agent.id) || this.blockedSubmissions.has(agent.id) || this.archivingAgents.has(agent.id)) && !options.allowDuringTransition) {
       throw new Error("This Nemo agent is changing runtime state.");
@@ -627,7 +723,7 @@ export class NemoRunner {
       if (!current) throw new Error("Nemo agent was removed before its turn started.");
       if (current.status === "finished") throw new Error("This Nemo agent is stopped.");
       const prompt = text.trim();
-      if (!prompt) throw new Error("Message text is required.");
+      if (!prompt && !options.attachments?.length) throw new Error("Message text or an attachment is required.");
       if (prompt.length > MAX_MESSAGE_LENGTH) throw new Error("Message exceeds the local service size limit.");
       const nativePrompt = options.delivery ? markNemoMessage(prompt, options.delivery) : prompt;
       const runtime = this.runtimes[current.provider];
@@ -642,22 +738,41 @@ export class NemoRunner {
       }
       if (!runtime.hasLiveSession(current.id)) throw new Error(`${current.provider} did not open a native session for this agent.`);
       const clientMessageId = options.delivery?.id ?? randomUUID();
+      const attachmentIds = (options.attachments ?? []).map(item => item.id);
       const liveEntryIds = new Set<string>();
-      const submission = await runtime.submitMessage(current.id, nativePrompt, tool => {
-        const liveId = this.recordLiveToolCall(current.id, clientMessageId, tool);
-        liveEntryIds.add(liveId);
-      }, clientMessageId);
+      if (attachmentIds.length) this.store.reserveChatAttachments(current.id, attachmentIds, clientMessageId);
+      let prepared: { items: ChatAttachmentInput[]; cleanupPaths: string[] } = { items: [], cleanupPaths: [] };
+      let submitAttempted = false;
+      let submission: NativeMessageSubmission;
+      try {
+        prepared = await this.prepareProviderAttachments(current.provider, options.attachments ?? []);
+        enforceAttachmentBatch(prepared.items, current.provider);
+        await this.assertProviderAttachmentBudget(current.provider, nativePrompt, prepared.items);
+        submitAttempted = true;
+        submission = await runtime.submitMessage(current.id, nativePrompt, tool => {
+          const liveId = this.recordLiveToolCall(current.id, clientMessageId, tool);
+          liveEntryIds.add(liveId);
+        }, clientMessageId, prepared.items);
+      } catch (error) {
+        await Promise.all(prepared.cleanupPaths.map(file => rm(file, { force: true })));
+        if (!submitAttempted || error instanceof NativeMessageSubmissionRejectedError) {
+          this.store.releaseChatAttachmentReservation(current.id, attachmentIds, clientMessageId);
+        }
+        throw error;
+      }
       if (submission.nativeSessionId && submission.nativeSessionId !== current.providerConversationId) {
         this.store.updateAgent(current.id, { providerConversationId: submission.nativeSessionId });
       }
       const entry: ConversationEntry = { id: stableNumericId(`live:${clientMessageId}`), nativeId: `live:${clientMessageId}`,
         nativeClientMessageId: clientMessageId, agentId: current.id,
-        role: "user", text: prompt, status: "working", createdAt: new Date().toISOString(), kind: "message", toolCall: null };
+        role: "user", text: prompt, status: "working", createdAt: new Date().toISOString(), kind: "message", toolCall: null,
+        ...(options.attachments?.length ? { attachments: options.attachments.map(({ id, name, mediaType, kind, sizeBytes }) => ({ id, name, mediaType, kind, sizeBytes })) } : {}) };
+      if (options.attachments?.length) this.store.associateChatAttachments(current.id, options.attachments.map(item => item.id), clientMessageId);
       this.setLiveEntry(current.id, clientMessageId, entry);
       if (options.expectsResultFrom) this.resultNudges.set(submission.clientMessageId, {
         agentId: current.id, assignerId: options.expectsResultFrom, relevantTurnCompleted: false, consumed: false,
       });
-      this.trackNativeCompletion(current, submission.completion, liveEntryIds, clientMessageId);
+      this.trackNativeCompletion(current, submission.completion, liveEntryIds, clientMessageId, prepared.cleanupPaths);
       return { submission, entry };
     } finally { this.decrementCount(this.pendingNativeInputs, agent.id); }
   }
@@ -887,6 +1002,7 @@ export class NemoRunner {
     for (const result of runtimeCloses) if (result.status === "rejected") failures.push(result.reason);
     const drains = await Promise.allSettled([...this.inFlight]);
     for (const result of drains) if (result.status === "rejected") failures.push(result.reason);
+    try { await this.discardUnsentChatAttachments(); } catch (error) { failures.push(error); }
     try { await this.ipc.close(); } catch (error) { failures.push(error); }
     try { this.store.close(); } catch (error) { failures.push(error); }
     this.started = false;
@@ -1030,13 +1146,13 @@ export class NemoRunner {
         .filter(Boolean).join("\n\n"), ...config };
   }
 
-  private trackNativeCompletion(agent: AgentRecord, completion: Promise<TurnResult>, liveEntryIds: Set<string>, clientMessageId: string): void {
+  private trackNativeCompletion(agent: AgentRecord, completion: Promise<TurnResult>, liveEntryIds: Set<string>, clientMessageId: string, cleanupPaths: string[] = []): void {
     this.nativeTurnCounts.set(agent.id, (this.nativeTurnCounts.get(agent.id) ?? 0) + 1);
     this.store.updateAgent(agent.id, { status: "working" });
     this.track(completion.then(
       result => this.settleNativeSubmission(agent, { status: "fulfilled", result }, liveEntryIds, clientMessageId),
       error => this.settleNativeSubmission(agent, { status: "rejected", error }, liveEntryIds, clientMessageId),
-    ));
+    ).finally(() => Promise.all(cleanupPaths.map(file => rm(file, { force: true }))).then(() => undefined)));
   }
 
   private async settleNativeSubmission(agent: AgentRecord, outcome: { status: "fulfilled"; result: TurnResult } | { status: "rejected"; error: unknown },
@@ -1188,11 +1304,11 @@ function unavailablePlan(reason: string): ProviderPlanStatus {
 function nativeTimelineItem(item: NativeHistoryItem, agentId: string): ConversationTimelineItem {
   const createdAt = item.createdAtMs === null ? new Date(0).toISOString() : new Date(item.createdAtMs).toISOString();
   if (item.delivery) return { kind: "message", message: { id: stableNumericId(item.id), nativeId: item.id, senderId: item.delivery.senderId,
-    recipientId: item.delivery.recipientId, text: item.text, createdAt } };
+    recipientId: item.delivery.recipientId, text: item.text, createdAt, ...(item.attachments ? { attachments: item.attachments } : {}) } };
   const status = item.toolCall?.status === "running" ? "working" : item.toolCall?.status === "failed" ? "failed" : "complete";
   return { kind: "entry", entry: { id: stableNumericId(item.id), nativeId: item.id,
     ...(item.clientMessageId ? { nativeClientMessageId: item.clientMessageId } : {}), agentId, role: item.role === "user" ? "user" : "assistant",
-    text: item.text, status, createdAt, kind: item.kind, toolCall: item.toolCall } };
+    text: item.text, status, createdAt, kind: item.kind, toolCall: item.toolCall, ...(item.attachments ? { attachments: item.attachments } : {}) } };
 }
 
 function stableNumericId(value: string): number {

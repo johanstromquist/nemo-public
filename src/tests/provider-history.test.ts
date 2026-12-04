@@ -4,9 +4,10 @@ import { createHash } from "node:crypto";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
-import { decodeClaudeRecord, decodeCodexRecord, mergeOrderedHistoryItems, readJsonlHistoryPage, type NativeHistoryItem } from "../provider/history.js";
+import { decodeClaudeRecord, decodeCodexRecord, mergeOrderedHistoryItems, readJsonlHistoryPage, visibleAttachmentMessageText, type NativeHistoryItem } from "../provider/history.js";
 import { markNemoMessage, parseNemoInboundMessage } from "../message-marker.js";
 import { recoverTranscriptArchiveRotation, rotateTranscriptArchive, transcriptArchiveIndexPath } from "../provider/transcript-archive.js";
+import { codexDocumentInputSuffix } from "../provider/native-message.js";
 
 const sessionId = "history-session-01";
 
@@ -458,6 +459,76 @@ test("Codex marked delivery binds to the persisted client id, not the provider i
   assert.equal(assistantEcho.text, marked);
 });
 
+test("Claude image and document companion rows do not expose provider-local paths", () => {
+  for (const [label, companion] of [
+    ["image", "[Image: source: /private/tmp/claude-session/images/1.jpg]"],
+    ["document", "[Document: source: /private/tmp/claude-session/files/brief.pdf]"],
+  ]) {
+    const hidden = decodeClaudeRecord(sessionId, { type: "user", uuid: `companion-${label}`, isMeta: true, turnCompanion: true,
+      message: { content: [{ type: "text", text: companion }] } });
+    assert.deepEqual(hidden, []);
+    const ordinary = decodeClaudeRecord(sessionId, { type: "user", uuid: `ordinary-${label}`,
+      message: { content: [{ type: "text", text: `Visible ${label} message` }] } });
+    assert.equal(ordinary[0]!.text, `Visible ${label} message`);
+  }
+});
+
+test("attachment-only native messages retain their client identity and Claude document blocks are marked", () => {
+  const claudeImage = decodeClaudeRecord(sessionId, { type: "user", uuid: "claude-image-client", message: {
+    content: [{ type: "image", source: { type: "base64", media_type: "image/jpeg", data: "omitted" } }],
+  } });
+  assert.equal(claudeImage.length, 1);
+  assert.equal(claudeImage[0]!.text, "");
+  assert.equal(claudeImage[0]!.clientMessageId, "claude-image-client");
+
+  const codexImage = decodeCodexRecord(sessionId, { type: "event_msg", payload: { type: "item_completed", item: {
+    id: "codex-native-item", client_id: "codex-image-client", type: "UserMessage", content: [{ type: "image", data: "omitted" }],
+  } } });
+  assert.equal(codexImage.length, 1);
+  assert.equal(codexImage[0]!.text, "");
+  assert.equal(codexImage[0]!.clientMessageId, "codex-image-client");
+
+  const claudeDocument = decodeClaudeRecord(sessionId, { type: "user", uuid: "claude-document-client", message: { content: [
+    { type: "text", text: "Review this" }, { type: "text", text: "Attached document: brief.md\nExtracted body" },
+  ] } })[0]!;
+  assert.equal(claudeDocument.text, "Review thisAttached document: brief.md\nExtracted body");
+  assert.deepEqual(claudeDocument.providerDocumentBlocks, [{ name: "brief.md", text: "Attached document: brief.md\nExtracted body" }]);
+});
+
+test("Claude attachment text is removed in transcript order when SQLite attachment order differs", () => {
+  const prompt = "Review these files";
+  const docx = "DOCX body";
+  const markdown = "Markdown body";
+  const text = "Text body";
+  const item = decodeClaudeRecord(sessionId, { type: "user", uuid: "claude-multi-document-client", message: { content: [
+    { type: "text", text: prompt },
+    { type: "text", text: `Attached document: brief.docx\n${docx}` },
+    { type: "text", text: `Attached document: notes.md\n${markdown}` },
+    { type: "text", text: `Attached document: notes.txt\n${text}` },
+  ] } })[0]!;
+  const attachments = [
+    { id: "md", name: "notes.md", mediaType: "text/plain", kind: "document" as const, sizeBytes: 1, extractedText: markdown },
+    { id: "txt", name: "notes.txt", mediaType: "text/plain", kind: "document" as const, sizeBytes: 1, extractedText: text },
+    { id: "docx", name: "brief.docx", mediaType: "application/vnd.openxmlformats-officedocument.wordprocessingml.document", kind: "document" as const, sizeBytes: 1, extractedText: docx },
+  ];
+
+  assert.equal(visibleAttachmentMessageText(item, attachments, "claude"), prompt);
+  assert.equal(visibleAttachmentMessageText(item, attachments.slice(0, 2), "claude"), item.text);
+});
+
+test("Codex document text suppression requires the exact associated provider suffix", () => {
+  const attachment = { id: "doc", name: "notes.txt", mediaType: "text/plain", kind: "document" as const, sizeBytes: 1,
+    extractedText: "extracted body" };
+  const markerLikePrompt = "Keep this literal: \n\nAttached document: notes.txt\nuser-authored body";
+  const expectedSuffix = codexDocumentInputSuffix(attachment);
+  const record = (text: string) => decodeCodexRecord(sessionId, { type: "event_msg", payload: { type: "item_completed", item: {
+    id: "codex-user-document", client_id: "codex-document-client", type: "UserMessage", content: [{ type: "text", text }],
+  } } })[0]!;
+
+  assert.equal(visibleAttachmentMessageText(record(`${markerLikePrompt}${expectedSuffix}`), [attachment], "codex"), markerLikePrompt);
+  assert.equal(visibleAttachmentMessageText(record(markerLikePrompt), [attachment], "codex"), markerLikePrompt);
+});
+
 test("tail reads remain bounded as JSONL history grows and cursors stay session-scoped", async () => {
   const root = await mkdtemp(path.join(os.tmpdir(), "nemo-history-scale-"));
   const file = path.join(root, "session.jsonl");
@@ -481,31 +552,30 @@ test("sparse and malformed records return empty bounded pages with advancing cur
   try {
     const oldest = JSON.stringify({ type: "user", uuid: "oldest", message: { content: [{ type: "text", text: "oldest" }] } });
     const ignored = `${JSON.stringify({ type: "progress", uuid: "ignored" })}\nnot-json\n`.repeat(50_000);
-    await writeFile(file, `${oldest}\n${ignored}`);
+    await writeFile(file, `${oldest}\n${ignored}\n`);
     const decode = (row: unknown) => decodeClaudeRecord(sessionId, row);
-    const first = await readJsonlHistoryPage({ file, provider: "claude", sessionId, cursor: null, pageSize: 1, decode });
-    assert.equal(first.items.length, 0);
-    assert.ok(first.nextCursor);
-    assert.ok(first.bytesRead <= 1024 * 1024);
-    const offsets = [JSON.parse(Buffer.from(first.nextCursor!, "base64url").toString("utf8")).offset as number];
-    assert.ok(offsets[0]! > 0 && offsets[0]! < first.fileSize);
-    const items = [...first.items];
-    let cursor: string | null = first.nextCursor;
+    const items: NativeHistoryItem[] = [];
+    const progressTokens = new Set<string>();
+    let cursor: string | null = null;
     let pages = 0;
-    while (cursor && pages++ < 4) {
+    do {
       const page = await readJsonlHistoryPage({ file, provider: "claude", sessionId, cursor, pageSize: 1, decode });
+      pages++;
       assert.ok(page.bytesRead <= 1024 * 1024);
       items.push(...page.items);
-      if (page.nextCursor) {
-        const offset = JSON.parse(Buffer.from(page.nextCursor, "base64url").toString("utf8")).offset as number;
-        assert.ok(offset < offsets.at(-1)!);
-        offsets.push(offset);
+      if (!page.items.length) {
+        assert.ok(page.nextCursor);
+        assert.equal(page.nextCursor?.includes("oldest"), false);
+        assert.equal(page.nextCursor?.includes("not-json"), false);
+        assert.equal(progressTokens.has(page.nextCursor!), false);
+        progressTokens.add(page.nextCursor!);
       }
       cursor = page.nextCursor;
-    }
+      assert.ok(pages < 20, "history continuation made bounded progress");
+    } while (cursor);
     assert.equal(cursor, null);
     assert.deepEqual(items.map(item => item.text), ["oldest"]);
-    assert.ok(pages >= 2);
+    assert.ok(progressTokens.size >= 2);
   } finally {
     await rm(root, { recursive: true, force: true });
   }
@@ -546,8 +616,186 @@ test("valid records larger than the per-request budget fail explicitly instead o
   try {
     const oversized = { type: "user", uuid: "large", message: { content: [{ type: "text", text: "x".repeat(1024 * 1024 + 128) }] } };
     await writeFile(file, JSON.stringify(oversized));
-    await assert.rejects(readJsonlHistoryPage({ file, provider: "claude", sessionId, cursor: null, pageSize: 1,
-      decode: row => decodeClaudeRecord(sessionId, row) }), /could not be safely bounded within the 1 MiB per-request read limit; no record was skipped/);
+    const decode = (row: unknown) => decodeClaudeRecord(sessionId, row);
+    let cursor: string | null = null;
+    let rejected = false;
+    for (let pageNumber = 0; pageNumber < 4 && !rejected; pageNumber++) {
+      try {
+        const page = await readJsonlHistoryPage({ file, provider: "claude", sessionId, cursor, pageSize: 1, decode });
+        assert.ok(page.bytesRead <= 1024 * 1024);
+        assert.ok(page.nextCursor);
+        cursor = page.nextCursor;
+      } catch (error) {
+        assert.match(String(error), /exceeds the 1 MiB logical page limit; no record was skipped/);
+        rejected = true;
+      }
+    }
+    assert.equal(rejected, true);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("large attachment records resume across changing runner page capacities and preserve paged continuation", async () => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "nemo-history-large-attachment-page-"));
+  const file = path.join(root, "session.jsonl");
+  try {
+    const records = [
+      { type: "user", uuid: "before-attachment", message: { content: [{ type: "text", text: "before" }] } },
+      { type: "user", uuid: "large-attachment", message: { content: [
+        { type: "text", text: "attached image" },
+        { type: "image", source: { type: "base64", media_type: "image/png", data: "A".repeat(2 * 1024 * 1024) } },
+      ] } },
+      { type: "user", uuid: "after-attachment", message: { content: [{ type: "text", text: "after" }] } },
+    ];
+    assert.equal(decodeClaudeRecord(sessionId, records[1]).some(item => item.text === "attached image"), true);
+    await writeFile(file, `${records.map(value => JSON.stringify(value)).join("\n")}\n`);
+    const otherFile = path.join(root, "other-session.jsonl");
+    await writeFile(otherFile, "\n");
+    const decode = (row: unknown) => decodeClaudeRecord(sessionId, row);
+    const texts: string[] = [];
+    let cursor: string | null = null;
+    let pageSize = 1;
+    let progressPages = 0;
+    let totalPages = 0;
+    do {
+      const readPage = () => readJsonlHistoryPage({ file, provider: "claude", sessionId, cursor, pageSize, decode });
+      let page: Awaited<ReturnType<typeof readJsonlHistoryPage>>;
+      if (cursor?.startsWith("hp:")) {
+        await assert.rejects(readJsonlHistoryPage({ file, provider: "claude", sessionId: "another-session", cursor, pageSize: 1,
+          decode: row => decodeClaudeRecord("another-session", row) }), /does not belong to this request/);
+        await assert.rejects(readJsonlHistoryPage({ file, provider: "codex", sessionId, cursor, pageSize: 1, decode }), /does not belong to this request/);
+        await assert.rejects(readJsonlHistoryPage({ file: otherFile, provider: "claude", sessionId, cursor, pageSize: 1, decode }), /does not belong to this request/);
+        await assert.rejects(readJsonlHistoryPage({ file, provider: "claude", sessionId, cursor, pageSize: 1,
+          decode: row => decodeClaudeRecord(sessionId, row) }), /does not belong to this request/);
+        const [first, duplicate] = await Promise.all([readPage(), readPage()]);
+        assert.deepEqual(duplicate.items, first.items);
+        assert.equal(duplicate.nextCursor, first.nextCursor);
+        assert.equal(duplicate.bytesRead, first.bytesRead);
+        page = first;
+      } else page = await readPage();
+      totalPages++;
+      assert.ok(page.bytesRead <= 1024 * 1024);
+      assert.ok(page.items.length <= pageSize);
+      if (!page.items.length) {
+        progressPages++;
+        assert.ok(page.nextCursor?.startsWith("hp:"));
+        assert.equal(page.nextCursor?.includes("attached image"), false);
+        assert.equal(page.nextCursor?.includes("AAAA"), false);
+      }
+      texts.unshift(...page.items.map(item => item.text));
+      cursor = page.nextCursor;
+      pageSize = pageSize === 1 ? 2 : 1;
+    } while (cursor);
+    assert.deepEqual(texts, ["before", "attached image", "after"]);
+    assert.ok(progressPages >= 2);
+    assert.ok(totalPages >= 5);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("abandoned large-record continuations are reclaimed by LRU while new history remains readable", async () => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "nemo-history-progress-capacity-"));
+  const file = path.join(root, "session.jsonl");
+  try {
+    const row = { type: "user", uuid: "large-image", message: { content: [
+      { type: "text", text: "image attached" },
+      { type: "image", source: { type: "base64", media_type: "image/jpeg", data: "A".repeat(2_500_000) } },
+    ] } };
+    await writeFile(file, `${JSON.stringify(row)}\n`);
+    const decode = (value: unknown) => decodeClaudeRecord(sessionId, value);
+    const cursors: string[] = [];
+    for (let index = 0; index < 16; index++) {
+      const page = await readJsonlHistoryPage({ file, provider: "claude", sessionId, cursor: null, pageSize: 1, decode });
+      assert.equal(page.items.length, 0);
+      assert.ok(page.bytesRead <= 1024 * 1024);
+      assert.match(page.nextCursor ?? "", /^hp:/);
+      cursors.push(page.nextCursor!);
+    }
+    const [refreshedLeastRecent, seventeenth] = await Promise.all([
+      readJsonlHistoryPage({ file, provider: "claude", sessionId, cursor: cursors[0]!, pageSize: 1, decode }),
+      readJsonlHistoryPage({ file, provider: "claude", sessionId, cursor: null, pageSize: 1, decode }),
+    ]);
+    assert.ok(refreshedLeastRecent.nextCursor);
+    assert.ok(refreshedLeastRecent.bytesRead <= 1024 * 1024);
+    assert.ok(seventeenth.nextCursor);
+    assert.ok(seventeenth.bytesRead <= 1024 * 1024);
+    await assert.rejects(readJsonlHistoryPage({ file, provider: "claude", sessionId, cursor: cursors[1]!, pageSize: 1, decode }),
+      /continuation cursor is invalid or expired/);
+    let cursor: string | null = refreshedLeastRecent.nextCursor!;
+    const continuedItems: NativeHistoryItem[] = [];
+    let continuationPages = 0;
+    while (cursor) {
+      const continued = await readJsonlHistoryPage({ file, provider: "claude", sessionId, cursor, pageSize: 1, decode });
+      assert.ok(continued.bytesRead <= 1024 * 1024);
+      continuedItems.push(...continued.items);
+      cursor = continued.nextCursor;
+      assert.ok(++continuationPages <= 4);
+    }
+    assert.deepEqual(continuedItems.map(item => item.text), ["image attached"]);
+    cursor = seventeenth.nextCursor!;
+    continuedItems.length = 0;
+    continuationPages = 0;
+    while (cursor) {
+      const continued = await readJsonlHistoryPage({ file, provider: "claude", sessionId, cursor, pageSize: 1, decode });
+      assert.ok(continued.bytesRead <= 1024 * 1024);
+      continuedItems.push(...continued.items);
+      cursor = continued.nextCursor;
+      assert.ok(++continuationPages <= 4);
+    }
+    assert.deepEqual(continuedItems.map(item => item.text), ["image attached"]);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("Codex history strips large inline image URLs from response and user event records", async () => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "nemo-codex-large-image-url-history-"));
+  const file = path.join(root, "session.jsonl");
+  try {
+    const dataUrl = `data:image/jpeg;base64,${"A".repeat(2_600_000)}`;
+    const rows = [
+      { type: "event_msg", payload: { type: "item_completed", item: { id: "before", type: "UserMessage", content: [{ type: "text", text: "before" }] } } },
+      { type: "response_item", payload: { type: "message", role: "user", content: [
+        { type: "input_text", text: "submitted prompt" }, { type: "input_image", image_url: dataUrl, source: "ordinary-field" },
+        { type: "input_image", image_url: "https://example.test/image.jpg", source: "ordinary-url" },
+      ] } },
+      { type: "event_msg", payload: { type: "item_completed", item: { id: "image-user", type: "UserMessage", content: [
+        { type: "text", text: "visible codex image" }, { type: "image", image_url: dataUrl, source: "ordinary-field" },
+      ] } } },
+      { type: "event_msg", payload: { type: "item_completed", item: { id: "after", type: "UserMessage", content: [{ type: "text", text: "after" }] } } },
+    ];
+    await writeFile(file, `${rows.map(value => JSON.stringify(value)).join("\n")}\n`);
+    const decode = (raw: unknown) => {
+      const row = raw as Record<string, unknown>;
+      if (row.type === "response_item") {
+        const content = ((row.payload as Record<string, unknown>).content as Array<Record<string, unknown>>);
+        assert.equal(content[0]!.text, "submitted prompt");
+        assert.equal(content[1]!.image_url, "");
+        assert.equal(content[1]!.source, "ordinary-field");
+        assert.equal(content[2]!.image_url, "https://example.test/image.jpg");
+        assert.equal(content[2]!.source, "ordinary-url");
+        return [];
+      }
+      return decodeCodexRecord(sessionId, raw);
+    };
+    const items: NativeHistoryItem[] = [];
+    let cursor: string | null = null;
+    let pageSize = 1;
+    let pages = 0;
+    do {
+      const page = await readJsonlHistoryPage({ file, provider: "codex", sessionId, cursor, pageSize, decode,
+        decoderKey: "codex-large-image-url-fixture" });
+      assert.ok(page.bytesRead <= 1024 * 1024);
+      items.unshift(...page.items);
+      cursor = page.nextCursor;
+      pageSize = pageSize === 1 ? 2 : 1;
+      pages++;
+      assert.ok(pages < 20, "large Codex image rows continue within the bounded read budget");
+    } while (cursor);
+    assert.deepEqual(items.map(item => item.text), ["before", "visible codex image", "after"]);
+    assert.ok(pages > 6);
   } finally {
     await rm(root, { recursive: true, force: true });
   }

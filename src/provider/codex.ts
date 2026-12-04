@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import { spawnOwned, stopProcessTree } from "../process.js";
 import { abortError as abortReason, throwIfAborted as throwForAbort, waitWithAbort as waitForAbort } from "./abort.js";
 import { findProviderExecutable } from "../paths.js";
-import type { NativeMessageSubmission, ProviderAccountStatus, ProviderPlanStatus, ProviderSessionStatus, RuntimeAdapter, TokenUsage, TurnOptions, TurnResult, ToolCallUpdate } from "../types.js";
+import type { ChatAttachmentInput, NativeMessageSubmission, ProviderAccountStatus, ProviderPlanStatus, ProviderSessionStatus, RuntimeAdapter, TokenUsage, TurnOptions, TurnResult, ToolCallUpdate } from "../types.js";
 import type { ChildProcess } from "node:child_process";
 import { readGuardEvidence } from "./guard-evidence.js";
 import { isAbsolute, join } from "node:path";
@@ -16,7 +16,7 @@ import { parseCodexModelCatalog } from "./model-catalog.js";
 import type { ProviderModelCatalog } from "../types.js";
 import { renderToolCallUpdate } from "../tool-call.js";
 import { codexAccountSignedIn, isCodexLoginCompletion, parseCodexLoginStart, codexLoginSucceeded, asRecord as loginRecord } from "./codex-login.js";
-import { codexQueueSubmission, confirmedCodexQueueSubmission } from "./native-message.js";
+import { codexQueueSubmission, confirmedCodexQueueSubmission, NativeMessageSubmissionRejectedError } from "./native-message.js";
 import { decodeCodexRecord, readJsonlHistoryPage, type NativeHistoryPage } from "./history.js";
 
 interface PendingRequest { resolve(value: unknown): void; reject(error: Error): void; timer?: NodeJS.Timeout; }
@@ -159,6 +159,7 @@ export class CodexRuntime implements RuntimeAdapter {
       const transcript = typeof thread.path === "string" ? thread.path : "";
       if (!isAbsolute(transcript) || !transcript.endsWith(".jsonl")) throw new Error("Codex did not return a readable transcript path for this thread.");
       return await readJsonlHistoryPage({ file: transcript, provider: "codex", sessionId: threadId, cursor, pageSize,
+        decoderKey: "codex-native-history-v1",
         decode: row => decodeCodexRecord(threadId, row) });
     } finally {
       await session.stop();
@@ -175,13 +176,13 @@ export class CodexRuntime implements RuntimeAdapter {
     return session.restoredStatus;
   }
 
-  async submitMessage(agentId: string, text: string, onToolCall?: (tool: ToolCallUpdate) => void, clientMessageId?: string): Promise<NativeMessageSubmission> {
+  async submitMessage(agentId: string, text: string, onToolCall?: (tool: ToolCallUpdate) => void, clientMessageId?: string, attachments: ChatAttachmentInput[] = []): Promise<NativeMessageSubmission> {
     const session = this.sessions.get(agentId);
     if (!session) throw new Error("Codex has no live thread for this agent; start or resume the agent before messaging it.");
     const options = session.turnOptions;
     if (!options) throw new Error("Codex thread has no verified Nemo guard configuration.");
     await verifyCodexGuardShim(options.guardHookPath, options.workspace, options.codexGuardStatePath);
-    const submission = codexQueueSubmission(session.threadId, text, clientMessageId);
+    const submission = codexQueueSubmission(session.threadId, text, clientMessageId, attachments);
     let resolve!: (value: TurnResult) => void; let reject!: (error: Error) => void;
     const completion = new Promise<TurnResult>((res, rej) => { resolve = res; reject = rej; });
     void completion.catch(() => {});
@@ -470,7 +471,7 @@ export class CodexRuntime implements RuntimeAdapter {
           if (!waiter) continue;
           pending.delete(message.id);
           if (waiter.timer) clearTimeout(waiter.timer);
-          if (message.error) waiter.reject(new Error(message.error.message ?? `Codex app-server error ${message.error.code ?? ""}`));
+          if (message.error) waiter.reject(new NativeMessageSubmissionRejectedError(message.error.message ?? `Codex app-server error ${message.error.code ?? ""}`));
           else waiter.resolve(message.result);
         } else if (message.method) {
           const reportedModel = parseCodexModelEvent(message.method, message.params);

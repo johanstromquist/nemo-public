@@ -7,8 +7,12 @@ import { readGuardEvidence } from "./guard-evidence.js";
 import { appendRedactedDiagnostic, providerFailure, StderrTail } from "./diagnostics.js";
 import { parseClaudeInitModel } from "./reported-model.js";
 import { query, type SDKUserMessage } from "@anthropic-ai/claude-agent-sdk";
+import type { MessageContentParam } from "@anthropic-ai/sdk/resources";
+import { readFile } from "node:fs/promises";
+import type { ChatAttachmentInput } from "../types.js";
 import { parseClaudeModelCatalog } from "./model-catalog.js";
 import type { ProviderModelCatalog } from "../types.js";
+import { claudeDocumentInputBlock } from "./native-message.js";
 import { renderToolCallUpdate } from "../tool-call.js";
 import { claudeTranscriptPath, readClaudeHistoryPage, type NativeHistoryPage } from "./history.js";
 
@@ -116,11 +120,11 @@ export class ClaudeRuntime implements RuntimeAdapter {
     return submission.completion;
   }
 
-  async submitMessage(agentId: string, text: string, onToolCall?: (tool: ToolCallUpdate) => void, clientMessageId?: string): Promise<NativeMessageSubmission> {
+  async submitMessage(agentId: string, text: string, onToolCall?: (tool: ToolCallUpdate) => void, clientMessageId?: string, attachments: ChatAttachmentInput[] = []): Promise<NativeMessageSubmission> {
     let session = this.active.get(agentId);
     if (!session) session = await this.starting.get(agentId);
     if (!session) throw new Error("Claude has no live session for this agent; start or resume the agent before messaging it.");
-    return this.submit(session, text, undefined, onToolCall, undefined, clientMessageId);
+    return this.submit(session, text, undefined, onToolCall, undefined, clientMessageId, attachments);
   }
 
   async stop(agentId: string): Promise<void> {
@@ -184,7 +188,7 @@ export class ClaudeRuntime implements RuntimeAdapter {
   }
 
   private async submit(session: ClaudeSession, text: string, onText?: (text: string) => void,
-    onToolCall?: (tool: ToolCallUpdate) => void, onModel?: (model: string) => void, clientMessageId?: string): Promise<NativeMessageSubmission> {
+    onToolCall?: (tool: ToolCallUpdate) => void, onModel?: (model: string) => void, clientMessageId?: string, attachments: ChatAttachmentInput[] = []): Promise<NativeMessageSubmission> {
     const id = (clientMessageId ?? randomUUID()) as ReturnType<typeof randomUUID>;
     let resolve!: (value: TurnResult) => void; let reject!: (error: Error) => void;
     let acknowledge!: () => void; let rejectAck!: (error: Error) => void;
@@ -193,7 +197,20 @@ export class ClaudeRuntime implements RuntimeAdapter {
     const pending: ClaudePendingTurn = { id, output: "", usage: null, turnId: randomUUID(), resolve, reject, acknowledge, rejectAck,
       ackTimer: setTimeout(() => rejectAck(new Error("Claude did not acknowledge the streamed user message.")), 30_000), onText, onToolCall, onModel };
     session.pending.set(id, pending);
-    const input: SDKUserMessage = { type: "user", message: { role: "user", content: text }, parent_tool_use_id: null, uuid: id };
+    const content: Exclude<MessageContentParam, string> = [];
+    if (text) content.push({ type: "text", text });
+    for (const attachment of attachments) {
+      if (attachment.kind === "image") {
+        const data = (await readFile(attachment.storagePath)).toString("base64");
+        content.push({ type: "image", source: { type: "base64", media_type: attachment.mediaType as "image/jpeg" | "image/png", data } });
+      } else if (attachment.mediaType === "application/pdf") {
+        const data = (await readFile(attachment.storagePath)).toString("base64");
+        content.push({ type: "document", source: { type: "base64", media_type: "application/pdf", data } });
+      } else if (attachment.extractedText) {
+        content.push({ type: "text", text: claudeDocumentInputBlock(attachment) });
+      }
+    }
+    const input: SDKUserMessage = { type: "user", message: { role: "user", content }, parent_tool_use_id: null, uuid: id };
     session.child.stdin?.write(`${JSON.stringify(input)}\n`, error => { if (error) this.rejectPending(pending, error); });
     try { await ack; }
     catch (error) {

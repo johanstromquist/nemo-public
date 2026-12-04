@@ -1,7 +1,7 @@
 import Database from "better-sqlite3";
 import { mkdirSync } from "node:fs";
 import path from "node:path";
-import type { AgentRecord, AgentRole, ArtifactRecord, NativeMessageLocator, NativeSessionReference, Provider, RoleDefinition, RoleKind, TeamRecord } from "./types.js";
+import type { AgentRecord, AgentRole, ArtifactRecord, ChatAttachmentInput, ChatAttachmentSummary, NativeMessageLocator, NativeSessionReference, Provider, RoleDefinition, RoleKind, TeamRecord } from "./types.js";
 import { canAssignRoleToAgent, modelForRole } from "./roles.js";
 import { initializeStoreSchema } from "./store-schema.js";
 
@@ -445,6 +445,89 @@ export class AgentStore {
     return publicRecord;
   }
 
+  stageChatAttachment(attachment: ChatAttachmentInput): ChatAttachmentSummary {
+    this.db.prepare(`INSERT INTO chat_attachments (id, agent_id, name, media_type, kind, size_bytes, storage_path, extracted_text, page_count)
+      VALUES (@id, @agentId, @name, @mediaType, @kind, @sizeBytes, @storagePath, @extractedText, @pageCount)`).run({
+      ...attachment, agentId: attachment.agentId, pageCount: attachment.pageCount ?? 0,
+    });
+    this.publish(attachment.agentId);
+    return chatAttachmentSummary(attachment);
+  }
+
+  chatAttachmentsForAgent(agentId: string, ids: string[]): ChatAttachmentInput[] {
+    if (!ids.length) return [];
+    const placeholders = ids.map(() => "?").join(",");
+    const rows = this.db.prepare(`SELECT id, agent_id, name, media_type, kind, size_bytes, storage_path, extracted_text, page_count
+      FROM chat_attachments WHERE agent_id = ? AND client_message_id IS NULL AND reservation_id IS NULL AND id IN (${placeholders})`).all(agentId, ...ids) as ChatAttachmentRow[];
+    const byId = new Map(rows.map(row => [row.id, chatAttachmentFromRow(row)]));
+    return ids.map(id => byId.get(id)).filter((value): value is ChatAttachmentInput => Boolean(value));
+  }
+
+  reserveChatAttachments(agentId: string, ids: string[], reservationId: string): ChatAttachmentInput[] {
+    if (!ids.length) return [];
+    return this.db.transaction(() => {
+      const available = this.chatAttachmentsForAgent(agentId, ids);
+      if (available.length !== ids.length) throw new Error("One or more attachments are already being sent or are unavailable.");
+      const update = this.db.prepare(`UPDATE chat_attachments SET reservation_id = ?
+        WHERE id = ? AND agent_id = ? AND client_message_id IS NULL AND reservation_id IS NULL`);
+      for (const id of ids) {
+        if (update.run(reservationId, id, agentId).changes !== 1) throw new Error("An attachment is already being sent or is unavailable.");
+      }
+      return available;
+    })();
+  }
+
+  releaseChatAttachmentReservation(agentId: string, ids: string[], reservationId: string): void {
+    if (!ids.length) return;
+    const update = this.db.prepare(`UPDATE chat_attachments SET reservation_id = NULL
+      WHERE id = ? AND agent_id = ? AND client_message_id IS NULL AND reservation_id = ?`);
+    this.db.transaction(() => { for (const id of ids) update.run(id, agentId, reservationId); })();
+  }
+
+  associateChatAttachments(agentId: string, ids: string[], clientMessageId: string): void {
+    if (!ids.length) return;
+    const update = this.db.prepare(`UPDATE chat_attachments SET client_message_id = ?, reservation_id = NULL
+      WHERE id = ? AND agent_id = ? AND client_message_id IS NULL AND reservation_id = ?`);
+    this.db.transaction(() => {
+      for (const id of ids) {
+        if (update.run(clientMessageId, id, agentId, clientMessageId).changes !== 1) throw new Error("A chat attachment is no longer reserved for this message.");
+      }
+    })();
+    this.publish(agentId);
+  }
+
+  chatAttachmentsForMessage(agentId: string, clientMessageId: string): ChatAttachmentSummary[] {
+    return this.chatAttachmentHistoryForMessage(agentId, clientMessageId).map(({ extractedText: _extractedText, ...attachment }) => attachment);
+  }
+
+  chatAttachmentHistoryForMessage(agentId: string, clientMessageId: string): Array<ChatAttachmentSummary & { extractedText: string | null }> {
+    const rows = this.db.prepare(`SELECT id, name, media_type, kind, size_bytes, extracted_text
+      FROM chat_attachments WHERE agent_id = ? AND client_message_id = ? ORDER BY created_at, id`)
+      .all(agentId, clientMessageId) as Array<Pick<ChatAttachmentRow, "id" | "name" | "media_type" | "kind" | "size_bytes" | "extracted_text">>;
+    return rows.map(row => ({ id: row.id, name: row.name, mediaType: row.media_type, kind: row.kind, sizeBytes: row.size_bytes,
+      extractedText: row.extracted_text }));
+  }
+
+  getChatAttachment(id: string): ChatAttachmentInput | undefined {
+    const row = this.db.prepare(`SELECT id, agent_id, name, media_type, kind, size_bytes, storage_path, extracted_text, page_count
+      FROM chat_attachments WHERE id = ?`).get(id) as ChatAttachmentRow | undefined;
+    return row ? chatAttachmentFromRow(row) : undefined;
+  }
+
+  deleteUnsentChatAttachment(agentId: string, id: string): string | null {
+    const row = this.db.prepare("SELECT storage_path FROM chat_attachments WHERE id = ? AND agent_id = ? AND client_message_id IS NULL AND reservation_id IS NULL").get(id, agentId) as { storage_path: string } | undefined;
+    if (!row) return null;
+    this.db.prepare("DELETE FROM chat_attachments WHERE id = ? AND agent_id = ? AND client_message_id IS NULL").run(id, agentId);
+    this.publish(agentId);
+    return row.storage_path;
+  }
+
+  discardUnsentChatAttachments(): string[] {
+    const rows = this.db.prepare("SELECT storage_path FROM chat_attachments WHERE client_message_id IS NULL AND reservation_id IS NULL").all() as Array<{ storage_path: string }>;
+    this.db.prepare("DELETE FROM chat_attachments WHERE client_message_id IS NULL AND reservation_id IS NULL").run();
+    return rows.map(row => row.storage_path);
+  }
+
   getArtifact(id: string): StoredArtifact | undefined {
     const row = this.db.prepare("SELECT * FROM artifacts WHERE id = ?").get(id) as ArtifactRow | undefined;
     return row ? artifactFromRow(row) : undefined;
@@ -471,6 +554,14 @@ interface RoleDefinitionRow { default_provider: Provider | null; role_key: strin
 interface NativeMessageLocatorRow { id: number; message_id: string; sender_id: string; recipient_id: string; session_id: string; created_at: string;
   history_scan_cursor: string | null; history_record_cursor: string | null; history_located: number; }
 interface NativeSessionReferenceRow { id: number; agent_id: string; provider: Provider; session_id: string; workspace: string; created_at: string; }
+interface ChatAttachmentRow { id: string; agent_id: string; name: string; media_type: string; kind: "image" | "document"; size_bytes: number; storage_path: string; extracted_text: string | null; page_count: number; }
+function chatAttachmentFromRow(row: ChatAttachmentRow): ChatAttachmentInput {
+  return { id: row.id, agentId: row.agent_id, name: row.name, mediaType: row.media_type, kind: row.kind,
+    sizeBytes: row.size_bytes, storagePath: row.storage_path, extractedText: row.extracted_text, ...(row.page_count ? { pageCount: row.page_count } : {}) };
+}
+function chatAttachmentSummary(value: ChatAttachmentInput): ChatAttachmentSummary {
+  return { id: value.id, name: value.name, mediaType: value.mediaType, kind: value.kind, sizeBytes: value.sizeBytes };
+}
 function nativeMessageLocatorFromRow(row: NativeMessageLocatorRow): NativeMessageLocator {
   return { id: row.id, messageId: row.message_id, senderId: row.sender_id, recipientId: row.recipient_id,
     sessionId: row.session_id, createdAt: row.created_at, scanCursor: row.history_scan_cursor,

@@ -14,6 +14,7 @@ import { diffDashboardState, readDashboardState, type DashboardState } from "./d
 import { redactSecretShaped } from "./provider/diagnostics.js";
 import { MAX_MESSAGE_LENGTH } from "./message-limits.js";
 import { setupConfirmationsMatch, setupRolesReady } from "./setup-wizard.js";
+import { MAX_PDF_BYTES } from "./chat-attachments.js";
 
 const MAX_REQUEST_BYTES = 256 * 1024;
 const here = path.dirname(fileURLToPath(import.meta.url));
@@ -196,7 +197,7 @@ export class NemoDashboard {
       if (request.method === "GET" && url.pathname === "/") {
         response.setHeader("Content-Type", "text/html; charset=utf-8");
         response.setHeader("X-Frame-Options", "DENY");
-        response.setHeader("Content-Security-Policy", `default-src 'self'; script-src 'self' 'nonce-${this.pageNonce}'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; media-src 'self'; connect-src 'self'; frame-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'`);
+        response.setHeader("Content-Security-Policy", `default-src 'self'; script-src 'self' 'nonce-${this.pageNonce}'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; media-src 'self' blob:; connect-src 'self'; frame-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'`);
         response.end(dashboardPage(this.sessionToken, this.pageNonce)); return;
       }
       const icon = request.method === "GET" ? dashboardIcons.get(url.pathname) : undefined;
@@ -293,6 +294,25 @@ export class NemoDashboard {
       // GET /api/artifacts/:id serves only files recorded in Nemo's artefact library.
       if (request.method === "GET" && url.pathname.startsWith("/api/artifacts/")) {
         await this.serveArtifact(url.pathname, response); return;
+      }
+      const attachmentMatch = /^\/api\/chat-attachments\/([0-9a-f-]{36})$/i.exec(url.pathname);
+      if (request.method === "GET" && attachmentMatch) {
+        if (!this.authorizedAttachmentRead(request)) { this.fail(response, 403, "Dashboard session check failed."); return; }
+        await this.serveChatAttachment(attachmentMatch[1]!, response); return;
+      }
+      const upload = /^\/api\/agents\/([^/]+)\/attachments$/.exec(url.pathname);
+      if (request.method === "POST" && upload) {
+        if (!this.authorizedMutation(request)) { this.fail(response, 403, "Dashboard session check failed."); return; }
+        const agentId = decodeURIComponent(upload[1]!);
+        if (!this.runner.store.getAgent(agentId)) { this.fail(response, 404, "Nemo agent was not found."); return; }
+        const encodedName = request.headers["x-nemo-filename"];
+        let name = "";
+        try { name = decodeURIComponent(typeof encodedName === "string" ? encodedName : ""); }
+        catch { throw new DashboardClientError(400, "Attachment filename is invalid."); }
+        const bytes = await readBinaryBody(request, MAX_PDF_BYTES);
+        try { this.json(response, 201, { attachment: await this.runner.stageChatAttachment(agentId, name, bytes) }); }
+        catch (error) { throw new DashboardClientError(400, safeDashboardFailure(error)); }
+        return;
       }
       // Every POST requires the same-origin dashboard session token before parsing its body.
       if (request.method === "POST") {
@@ -417,10 +437,15 @@ export class NemoDashboard {
         // POST /api/agents/:id/talk submits native input and returns the accepted entry with HTTP 202.
         const talk = /^\/api\/agents\/([^/]+)\/talk$/.exec(url.pathname);
         if (talk) {
-          if (typeof body.text !== "string" || !body.text.trim() || body.text.length > MAX_MESSAGE_LENGTH) { this.fail(response, 400, "Message text is required and must be within the supported size limit."); return; }
+          const attachmentIds = body.attachmentIds === undefined ? [] : body.attachmentIds;
+          if (typeof body.text !== "string" || body.text.length > MAX_MESSAGE_LENGTH
+            || (!body.text.trim() && (!Array.isArray(attachmentIds) || attachmentIds.length === 0))) { this.fail(response, 400, "Message text is required and must be within the supported size limit."); return; }
+          if (!Array.isArray(attachmentIds) || attachmentIds.some(id => typeof id !== "string" || !/^[0-9a-f-]{36}$/i.test(id))) {
+            this.fail(response, 400, "Attachment selection is invalid."); return;
+          }
           const agentId = decodeURIComponent(talk[1]!);
           if (!this.runner.store.getAgent(agentId)) { this.fail(response, 404, "Nemo agent was not found."); return; }
-          const entry = await this.runner.talkToAgent(agentId, body.text);
+          const entry = await this.runner.talkToAgent(agentId, body.text, attachmentIds as string[]);
           this.json(response, 202, { entry }); return;
         }
         // POST /api/agents/:id/stop stops and decommissions the agent while retaining its conversation.
@@ -430,6 +455,12 @@ export class NemoDashboard {
           if (!this.runner.store.getAgent(agentId)) { this.fail(response, 404, "Nemo agent was not found."); return; }
           await this.runner.stopAgent(agentId); this.json(response, 200, { stopped: true }); return;
         }
+      }
+      const stagedAttachment = /^\/api\/agents\/([^/]+)\/attachments\/([0-9a-f-]{36})$/i.exec(url.pathname);
+      if (request.method === "DELETE" && stagedAttachment) {
+        if (!this.authorizedMutation(request)) { this.fail(response, 403, "Dashboard session check failed."); return; }
+        await this.runner.removeStagedChatAttachment(decodeURIComponent(stagedAttachment[1]!), stagedAttachment[2]!);
+        this.json(response, 200, { removed: true }); return;
       }
       // DELETE /api/roles/:key removes a custom worker role. Built-in roles cannot be deleted.
       if (request.method === "DELETE" && url.pathname.startsWith("/api/roles/")) {
@@ -493,6 +524,21 @@ export class NemoDashboard {
     createReadStream(artifact.storagePath).on("error", error => response.destroy(error)).pipe(response);
   }
 
+  private async serveChatAttachment(id: string, response: ServerResponse): Promise<void> {
+    const attachment = this.runner.store.getChatAttachment(id);
+    if (!attachment) { this.fail(response, 404, "Chat attachment was not found."); return; }
+    const root = await realpath(this.runner.chatAttachmentDirectory).catch(() => null);
+    const actual = await realpath(attachment.storagePath).catch(() => null);
+    if (!root || !actual || !isWithinPath(actual, root)) { this.fail(response, 404, "Chat attachment was not found."); return; }
+    const info = await stat(actual).catch(() => null);
+    if (!info?.isFile()) { this.fail(response, 404, "Chat attachment was not found."); return; }
+    response.setHeader("Content-Type", attachment.mediaType);
+    response.setHeader("Content-Length", info.size);
+    response.setHeader("Content-Disposition", `inline; filename*=UTF-8''${encodeURIComponent(attachment.name)}`);
+    response.setHeader("X-Content-Type-Options", "nosniff");
+    createReadStream(actual).on("error", error => response.destroy(error)).pipe(response);
+  }
+
   private async serveThreeModule(urlPath: string, response: ServerResponse): Promise<void> {
     const vendorRoot = path.resolve(here, "../node_modules/three");
     const relative = urlPath.slice("/vendor/three/".length);
@@ -548,6 +594,10 @@ export class NemoDashboard {
     return this.isLocalHost(host) && origin === `http://${host}` && typeof token === "string" && token === this.sessionToken;
   }
 
+  private authorizedAttachmentRead(request: IncomingMessage): boolean {
+    return this.isLocalHost(request.headers.host) && request.headers["x-nemo-session"] === this.sessionToken;
+  }
+
   private isLocalHost(host: string | undefined): boolean {
     return host === `127.0.0.1:${this.portValue}` || host === `localhost:${this.portValue}`;
   }
@@ -590,6 +640,17 @@ async function readJsonBody(request: IncomingMessage): Promise<Record<string, un
   catch { throw new DashboardClientError(400, "Dashboard request must contain valid JSON."); }
   if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) throw new DashboardClientError(400, "Dashboard request must be a JSON object.");
   return parsed as Record<string, unknown>;
+}
+
+async function readBinaryBody(request: IncomingMessage, maximum: number): Promise<Buffer> {
+  const chunks: Buffer[] = []; let size = 0;
+  for await (const chunk of request) {
+    const bytes = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+    size += bytes.length;
+    if (size > maximum) throw new DashboardClientError(413, "Attachment exceeds the supported file size limit.");
+    chunks.push(bytes);
+  }
+  return Buffer.concat(chunks, size);
 }
 
 function roleInput(body: Record<string, unknown>): { key: string; name: string; claudeModel: string; codexModel: string; instructions: string; defaultProvider?: "claude" | "codex" } {

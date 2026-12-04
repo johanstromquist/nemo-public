@@ -122,6 +122,21 @@ export function initializeStoreSchema(db: Database.Database): void {
       tool_json TEXT,
       created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
     );
+    CREATE TABLE IF NOT EXISTS chat_attachments (
+      id TEXT PRIMARY KEY,
+      agent_id TEXT NOT NULL REFERENCES agents(id) ON DELETE CASCADE,
+      client_message_id TEXT,
+      reservation_id TEXT,
+      name TEXT NOT NULL,
+      media_type TEXT NOT NULL,
+      kind TEXT NOT NULL CHECK (kind IN ('image', 'document')),
+      size_bytes INTEGER NOT NULL,
+      storage_path TEXT NOT NULL,
+      extracted_text TEXT,
+      page_count INTEGER NOT NULL DEFAULT 0,
+      created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+    );
+    CREATE INDEX IF NOT EXISTS chat_attachments_message_idx ON chat_attachments(agent_id, client_message_id, created_at, id);
   `);
   const agentColumns = db.prepare("PRAGMA table_info(agents)").all() as Array<{ name: string }>;
   // Role and team now determine supervision, so the old overrides have no callers.
@@ -141,6 +156,9 @@ export function initializeStoreSchema(db: Database.Database): void {
   if (!nativeMessageColumns.some(column => column.name === "history_located")) {
     db.exec("ALTER TABLE native_message_index ADD COLUMN history_located INTEGER NOT NULL DEFAULT 0 CHECK (history_located IN (0, 1))");
   }
+  const attachmentColumns = db.prepare("PRAGMA table_info(chat_attachments)").all() as Array<{ name: string }>;
+  if (!attachmentColumns.some(column => column.name === "reservation_id")) db.exec("ALTER TABLE chat_attachments ADD COLUMN reservation_id TEXT");
+  if (!attachmentColumns.some(column => column.name === "page_count")) db.exec("ALTER TABLE chat_attachments ADD COLUMN page_count INTEGER NOT NULL DEFAULT 0");
   const seedRoles = db.transaction(() => {
     const insert = db.prepare(`INSERT OR IGNORE INTO role_definitions (role_key, name, kind, built_in)
       VALUES (@key, @name, @kind, 1)`);
