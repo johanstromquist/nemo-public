@@ -1,16 +1,25 @@
-import type { AgentRecord, AgentRole, Provider, RoleDefinition } from "./types.js";
+import type { AgentRecord, AgentRole, Provider, ProviderId, RoleDefinition } from "./types.js";
+import { RUNTIME_PROVIDER_IDS } from "./provider/metadata.js";
 
 export interface SpawnRoleRequest { role?: unknown; model?: unknown; teamRole?: unknown; }
 export interface SpawnRoleSelection { provider: Provider; teamRole: "lead" | "worker"; assignedRole: string; model: string | null; }
 
-export function modelForRole(provider: Provider, role: RoleDefinition): string | null {
-  const model = provider === "claude" ? role.claudeModel : role.codexModel;
-  return model.trim() || null;
+export function modelForRole(provider: ProviderId, role: Pick<RoleDefinition, "providerModels" | "claudeModel" | "codexModel">): string | null {
+  const model = role.providerModels?.[provider] ?? legacyRoleValue(provider, role.claudeModel, role.codexModel);
+  return model?.trim() || null;
 }
 
-export function effortForRole(provider: Provider, role: RoleDefinition): string | null {
-  const effort = provider === "claude" ? role.claudeEffort : role.codexEffort;
+export function effortForRole(provider: ProviderId, role: Pick<RoleDefinition, "providerEfforts" | "claudeEffort" | "codexEffort">): string | null {
+  const effort = role.providerEfforts?.[provider] ?? legacyRoleValue(provider, role.claudeEffort, role.codexEffort) ?? "";
   return effort?.trim() || null;
+}
+
+function legacyRoleValue(provider: ProviderId, claudeValue: string | undefined, codexValue: string | undefined): string | undefined {
+  switch (provider) {
+    case "claude": return claudeValue;
+    case "codex": return codexValue;
+    default: return undefined;
+  }
 }
 
 export function configuredEffortForAgent(agent: Pick<AgentRecord, "provider" | "assignedRole" | "effort" | "effortOverride">,
@@ -27,7 +36,7 @@ export function configuredModelForAgent(agent: Pick<AgentRecord, "provider" | "a
 
 export function defaultProviderForRole(role: RoleDefinition): Provider | undefined {
   if (role.defaultProvider) return role.defaultProvider;
-  const configured = (["claude", "codex"] as const).filter(provider => modelForRole(provider, role));
+  const configured = RUNTIME_PROVIDER_IDS.filter(provider => modelForRole(provider, role));
   return configured.length === 1 ? configured[0] : undefined;
 }
 

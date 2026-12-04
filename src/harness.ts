@@ -1,5 +1,5 @@
-export function harnessChipLabel(runtime: unknown): "CC" | "CX" | null {
-  if (runtime === "claude") return "CC";
-  if (runtime === "codex") return "CX";
-  return null;
+import { providerMetadata } from "./provider/metadata.js";
+
+export function harnessChipLabel(runtime: unknown): "CC" | "CX" | "AGY" | null {
+  return providerMetadata(runtime)?.chipLabel as "CC" | "CX" | "AGY" | undefined ?? null;
 }

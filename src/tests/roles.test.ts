@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { canAssignRoleToAgent, configuredModelForAgent, resolveSpawnRole, rolesAvailableForAgent } from "../roles.js";
+import { canAssignRoleToAgent, configuredModelForAgent, effortForRole, modelForRole, resolveSpawnRole, rolesAvailableForAgent } from "../roles.js";
 import type { RoleDefinition } from "../types.js";
 
 const roles: RoleDefinition[] = [
@@ -59,4 +59,13 @@ test("configured model uses the assigned role unless an explicit model override 
   const running = { ...configured, reportedModel: "claude-running" };
   assert.equal(configuredModelForAgent(running, roles.find(role => role.key === "research")), "claude-research");
   assert.equal(configuredModelForAgent(configured, undefined), null);
+});
+
+test("provider-keyed role values support new providers without treating them as Codex", () => {
+  const controlRole = roles[0]!;
+  const role = { ...controlRole, providerModels: { antigravity: "agy-model" }, providerEfforts: { antigravity: "high" } };
+  assert.equal(modelForRole("antigravity", role), "agy-model");
+  assert.equal(effortForRole("antigravity", role), "high");
+  assert.equal(modelForRole("antigravity", controlRole), null);
+  assert.equal(modelForRole("codex", controlRole), "codex-control");
 });

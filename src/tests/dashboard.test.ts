@@ -739,6 +739,12 @@ test("dashboard serves state and requires same-origin session authorization for 
     assert.match(await composerDrafts.text(), /class ComposerDraftState/);
     assert.equal((await fetch(new URL("model-display.js", dashboard.url))).status, 200);
     assert.equal((await fetch(new URL("harness.js", dashboard.url))).status, 200);
+    const providerMetadata = await fetch(new URL("provider/metadata.js", dashboard.url));
+    assert.equal(providerMetadata.status, 200);
+    assert.equal(providerMetadata.headers.get("content-type"), "text/javascript; charset=utf-8");
+    const providerMetadataSource = await providerMetadata.text();
+    assert.match(providerMetadataSource, /antigravity/);
+    assert.doesNotMatch(providerMetadataSource, /node:/);
     assert.equal((await fetch(new URL("dashboard-model-options.js", dashboard.url))).status, 200);
     const roles = await fetch(new URL("roles.js", dashboard.url));
     assert.equal(roles.status, 200);

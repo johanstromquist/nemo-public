@@ -1,5 +1,6 @@
 import type { AgentRecord, AgentStatus, ArtifactRecord, Provider, ProviderPlanStatus, RoleDefinition, TeamRecord, TokenUsage } from "./types.js";
 import { AgentStore, isDecommissioned } from "./store.js";
+import { RUNTIME_PROVIDER_IDS, providerMetadata } from "./provider/metadata.js";
 
 export interface AgentCounts {
   total: number;
@@ -44,11 +45,11 @@ export interface DashboardState {
 
 export type DashboardStatePatch = Partial<DashboardState>;
 
-const noUsage: Record<Provider, TokenUsage | null> = { claude: null, codex: null };
-const noPlans: Record<Provider, ProviderPlanStatus> = {
-  claude: { available: false, reason: "Claude usage and plan status have not been reported in this run.", status: null, utilizationPercent: null, updatedAt: null, windows: [] },
-  codex: { available: false, reason: "Codex usage and plan status have not been reported in this run.", status: null, utilizationPercent: null, updatedAt: null, windows: [] },
-};
+const noUsage: Record<Provider, TokenUsage | null> = Object.fromEntries(RUNTIME_PROVIDER_IDS.map(provider => [provider, null])) as Record<Provider, TokenUsage | null>;
+const noPlans: Record<Provider, ProviderPlanStatus> = Object.fromEntries(RUNTIME_PROVIDER_IDS.map(provider => [provider, {
+  available: false, reason: providerMetadata(provider)?.usageUnavailableMessage ?? "Provider usage and plan status have not been reported in this run.",
+  status: null, utilizationPercent: null, updatedAt: null, windows: [],
+}])) as unknown as Record<Provider, ProviderPlanStatus>;
 
 export function diffDashboardState(previous: DashboardState, current: DashboardState): DashboardStatePatch {
   const patch: DashboardStatePatch = {};
@@ -67,8 +68,8 @@ export function countAgents(agents: readonly Pick<AgentRecord, "status">[]): Age
 }
 
 /** Builds the dashboard snapshot while excluding decommissioned seats from active counts and lists. */
-export function readDashboardState(store: AgentStore, providerDefaults: Record<Provider, string | null> = { claude: null, codex: null },
-  providerModelNames: Record<Provider, Record<string, string>> = { claude: {}, codex: {} }, lastErrors: Record<string, string> = {},
+export function readDashboardState(store: AgentStore, providerDefaults: Record<Provider, string | null> = Object.fromEntries(RUNTIME_PROVIDER_IDS.map(provider => [provider, null])) as Record<Provider, string | null>,
+  providerModelNames: Record<Provider, Record<string, string>> = Object.fromEntries(RUNTIME_PROVIDER_IDS.map(provider => [provider, {}])) as Record<Provider, Record<string, string>>, lastErrors: Record<string, string> = {},
   usage: Record<Provider, TokenUsage | null> = noUsage,
   plans: Record<Provider, ProviderPlanStatus> = noPlans): DashboardState {
   const allAgents = store.listAgents();

@@ -1,6 +1,7 @@
 import type { NemoMessageMarker } from "./message-marker.js";
 
 export type Provider = "claude" | "codex";
+export type ProviderId = Provider | "antigravity";
 export type PermissionProfile = "command" | "read-only";
 /** `finished` means the seat cannot accept new work and must be resurrected before reuse. */
 export type AgentStatus = "idle" | "working" | "finished";
@@ -16,6 +17,8 @@ export interface RoleDefinition {
   codexModel: string;
   claudeEffort?: string;
   codexEffort?: string;
+  providerModels?: Partial<Record<ProviderId, string>>;
+  providerEfforts?: Partial<Record<ProviderId, string>>;
   instructions: string;
 }
 /** Provider catalog choice. Resolved aliases and optional effort choices come from the harness. */

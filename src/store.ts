@@ -6,6 +6,7 @@ import { mkdirSync } from "node:fs";
 import path from "node:path";
 import type { AgentRecord, AgentRole, ArtifactRecord, ChatAttachmentInput, ChatAttachmentSummary, ConversationNotice, NativeMessageLocator, NativeSessionReference, Provider, RoleDefinition, RoleKind, TeamRecord } from "./types.js";
 import { canAssignRoleToAgent, effortForRole, modelForRole } from "./roles.js";
+import { RUNTIME_PROVIDER_IDS } from "./provider/metadata.js";
 import { initializeStoreSchema } from "./store-schema.js";
 
 /** Signals that the requested team name is already in use. */
@@ -139,11 +140,11 @@ export class AgentStore {
   }
 
   listRoleDefinitions(): RoleDefinition[] {
-    return (this.db.prepare("SELECT role_key, name, kind, claude_model, codex_model, claude_effort, codex_effort, instructions, default_provider FROM role_definitions ORDER BY CASE kind WHEN 'nemo-control' THEN 0 WHEN 'team-lead' THEN 1 WHEN 'default-worker' THEN 2 ELSE 3 END, name").all() as RoleDefinitionRow[]).map(roleFromRow);
+    return (this.db.prepare("SELECT role_key, name, kind, claude_model, codex_model, claude_effort, codex_effort, provider_models_json, provider_efforts_json, instructions, default_provider FROM role_definitions ORDER BY CASE kind WHEN 'nemo-control' THEN 0 WHEN 'team-lead' THEN 1 WHEN 'default-worker' THEN 2 ELSE 3 END, name").all() as RoleDefinitionRow[]).map(roleFromRow);
   }
 
   getRoleDefinition(key: string): RoleDefinition | undefined {
-    const row = this.db.prepare("SELECT role_key, name, kind, claude_model, codex_model, claude_effort, codex_effort, instructions, default_provider FROM role_definitions WHERE role_key = ?").get(key) as RoleDefinitionRow | undefined;
+    const row = this.db.prepare("SELECT role_key, name, kind, claude_model, codex_model, claude_effort, codex_effort, provider_models_json, provider_efforts_json, instructions, default_provider FROM role_definitions WHERE role_key = ?").get(key) as RoleDefinitionRow | undefined;
     return row ? roleFromRow(row) : undefined;
   }
 
@@ -158,15 +159,17 @@ export class AgentStore {
     this.publish();
   }
 
-  saveCustomRole(role: Pick<RoleDefinition, "key" | "name" | "claudeModel" | "codexModel" | "instructions"> & Partial<Pick<RoleDefinition, "claudeEffort" | "codexEffort">>,
+  saveCustomRole(role: Pick<RoleDefinition, "key" | "name" | "claudeModel" | "codexModel" | "instructions"> & Partial<Pick<RoleDefinition, "claudeEffort" | "codexEffort" | "providerModels" | "providerEfforts">>,
     effortResets: ReadonlyMap<string, string | null> = new Map()): RoleDefinition {
     const saved = this.batch(() => this.db.transaction(() => {
     const current = this.getRoleDefinition(role.key);
-    this.db.prepare(`INSERT INTO role_definitions (role_key, name, kind, claude_model, codex_model, claude_effort, codex_effort, instructions, built_in)
-      VALUES (@key, @name, 'custom-worker', @claudeModel, @codexModel, @claudeEffort, @codexEffort, @instructions, 0)
+    this.db.prepare(`INSERT INTO role_definitions (role_key, name, kind, claude_model, codex_model, claude_effort, codex_effort, provider_models_json, provider_efforts_json, instructions, built_in)
+      VALUES (@key, @name, 'custom-worker', @claudeModel, @codexModel, @claudeEffort, @codexEffort, @providerModelsJson, @providerEffortsJson, @instructions, 0)
       ON CONFLICT(role_key) DO UPDATE SET name = excluded.name, claude_model = excluded.claude_model,
-        codex_model = excluded.codex_model, claude_effort = excluded.claude_effort, codex_effort = excluded.codex_effort,
-        instructions = excluded.instructions WHERE role_definitions.built_in = 0`).run({ ...role, claudeEffort: role.claudeEffort ?? "", codexEffort: role.codexEffort ?? "" });
+        codex_model = excluded.codex_model, claude_effort = excluded.claude_effort, codex_effort = excluded.codex_effort, provider_models_json = excluded.provider_models_json, provider_efforts_json = excluded.provider_efforts_json,
+        instructions = excluded.instructions WHERE role_definitions.built_in = 0`).run({ ...role, claudeEffort: role.claudeEffort ?? "", codexEffort: role.codexEffort ?? "",
+      providerModelsJson: JSON.stringify({ ...role.providerModels, claude: role.claudeModel, codex: role.codexModel }),
+      providerEffortsJson: JSON.stringify({ ...role.providerEfforts, claude: role.claudeEffort ?? "", codex: role.codexEffort ?? "" }) });
     const saved = this.getRoleDefinition(role.key);
     if (!saved || saved.kind !== "custom-worker") throw new Error("Role key is reserved for a built-in role.");
     if (current) this.propagateRoleModels(saved, effortResets);
@@ -186,13 +189,15 @@ export class AgentStore {
     this.publish();
   }
 
-  updateBuiltinRole(role: Pick<RoleDefinition, "key" | "claudeModel" | "codexModel" | "instructions" | "defaultProvider"> & Partial<Pick<RoleDefinition, "claudeEffort" | "codexEffort">>,
+  updateBuiltinRole(role: Pick<RoleDefinition, "key" | "claudeModel" | "codexModel" | "instructions" | "defaultProvider"> & Partial<Pick<RoleDefinition, "claudeEffort" | "codexEffort" | "providerModels" | "providerEfforts">>,
     effortResets: ReadonlyMap<string, string | null> = new Map()): RoleDefinition {
     const saved = this.batch(() => this.db.transaction(() => {
-      const result = this.db.prepare(`UPDATE role_definitions SET claude_model = @claudeModel, codex_model = @codexModel, claude_effort = @claudeEffort, codex_effort = @codexEffort, instructions = @instructions, default_provider = CASE COALESCE(@defaultProvider, default_provider)
+      const result = this.db.prepare(`UPDATE role_definitions SET claude_model = @claudeModel, codex_model = @codexModel, claude_effort = @claudeEffort, codex_effort = @codexEffort, provider_models_json = @providerModelsJson, provider_efforts_json = @providerEffortsJson, instructions = @instructions, default_provider = CASE COALESCE(@defaultProvider, default_provider)
           WHEN 'claude' THEN CASE WHEN @claudeModel <> '' THEN 'claude' END
           WHEN 'codex' THEN CASE WHEN @codexModel <> '' THEN 'codex' END END WHERE role_key = @key AND built_in = 1`)
-        .run({ ...role, claudeEffort: role.claudeEffort ?? "", codexEffort: role.codexEffort ?? "", defaultProvider: role.defaultProvider ?? null });
+        .run({ ...role, claudeEffort: role.claudeEffort ?? "", codexEffort: role.codexEffort ?? "",
+          providerModelsJson: JSON.stringify({ ...role.providerModels, claude: role.claudeModel, codex: role.codexModel }),
+          providerEffortsJson: JSON.stringify({ ...role.providerEfforts, claude: role.claudeEffort ?? "", codex: role.codexEffort ?? "" }), defaultProvider: role.defaultProvider ?? null });
       if (result.changes !== 1) throw new Error("Built-in role was not found.");
       const saved = this.getRoleDefinition(role.key)!;
       this.propagateRoleModels(saved, effortResets);
@@ -203,7 +208,8 @@ export class AgentStore {
   }
 
   private propagateRoleModels(role: RoleDefinition, effortResets: ReadonlyMap<string, string | null> = new Map()): void {
-    for (const [provider, model] of [["claude", role.claudeModel], ["codex", role.codexModel]] as const) {
+    for (const provider of RUNTIME_PROVIDER_IDS) {
+      const model = modelForRole(provider, role) ?? "";
       this.db.prepare("UPDATE agents SET model = ? WHERE assigned_role = ? AND provider = ? AND model_override = 0")
         .run(model.trim() || null, role.key, provider);
       this.db.prepare("UPDATE agents SET effort = ? WHERE assigned_role = ? AND provider = ? AND effort_override = 0")
@@ -607,7 +613,7 @@ interface AgentRow {
   workspace: string; status: AgentRecord["status"]; conversation_id: string | null;
   permission_profile: AgentRecord["permissionProfile"]; finished_reason: string | null; assigned_role: string; model: string | null; model_override: number; effort: string | null; effort_override: number; reported_model: string | null;
 }
-interface RoleDefinitionRow { default_provider: Provider | null; role_key: string; name: string; kind: RoleKind; claude_model: string; codex_model: string; claude_effort: string; codex_effort: string; instructions: string; }
+interface RoleDefinitionRow { default_provider: Provider | null; role_key: string; name: string; kind: RoleKind; claude_model: string; codex_model: string; claude_effort: string; codex_effort: string; provider_models_json: string; provider_efforts_json: string; instructions: string; }
 interface NativeMessageLocatorRow { id: number; message_id: string; sender_id: string; recipient_id: string; session_id: string; created_at: string;
   history_scan_cursor: string | null; history_record_cursor: string | null; history_located: number; }
 interface NativeSessionReferenceRow { id: number; agent_id: string; provider: Provider; session_id: string; workspace: string; created_at: string; }
@@ -641,6 +647,17 @@ function fromRow(row: AgentRow): AgentRecord {
     permissionProfile: row.permission_profile, finishedReason: row.finished_reason };
 }
 function roleFromRow(row: RoleDefinitionRow): RoleDefinition {
-  return { key: row.role_key, name: row.name, kind: row.kind, claudeModel: row.claude_model, codexModel: row.codex_model,
-    claudeEffort: row.claude_effort, codexEffort: row.codex_effort, instructions: row.instructions, ...(row.default_provider ? { defaultProvider: row.default_provider } : {}) };
+  const providerModels = parseProviderValues(row.provider_models_json, { claude: row.claude_model, codex: row.codex_model });
+  const providerEfforts = parseProviderValues(row.provider_efforts_json, { claude: row.claude_effort, codex: row.codex_effort });
+  return { key: row.role_key, name: row.name, kind: row.kind, claudeModel: providerModels.claude ?? row.claude_model,
+    codexModel: providerModels.codex ?? row.codex_model, claudeEffort: providerEfforts.claude ?? row.claude_effort,
+    codexEffort: providerEfforts.codex ?? row.codex_effort, providerModels, providerEfforts, instructions: row.instructions,
+    ...(row.default_provider ? { defaultProvider: row.default_provider } : {}) };
+}
+function parseProviderValues(value: string, legacy: Record<string, string>): Record<string, string> {
+  try {
+    const parsed: unknown = JSON.parse(value);
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return { ...legacy };
+    return { ...legacy, ...(parsed as Record<string, string>) };
+  } catch { return { ...legacy }; }
 }

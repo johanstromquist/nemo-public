@@ -2,6 +2,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { createReadStream } from "node:fs";
 import { link, lstat, mkdir, open, readFile, rename, rm, unlink, writeFile } from "node:fs/promises";
 import path from "node:path";
+import { providerMetadata } from "./metadata.js";
 
 export type TranscriptArchiveProvider = "claude" | "codex";
 
@@ -251,7 +252,7 @@ async function inspectTranscript(file: string, provider: TranscriptArchiveProvid
   };
 
   let plan: FileArchivePlan | null = null;
-  if (provider === "claude") {
+  if (providerMetadata(provider)?.archiveStrategy === "claude-prefix") {
     let boundaryLine = 0;
     let boundaryRecord: Record<string, unknown> | null = null;
     let summaryParent: string | null = null;
@@ -544,7 +545,7 @@ async function removePaths(...files: string[]): Promise<void> { await Promise.al
 function errorCode(error: unknown): string { return error && typeof error === "object" && "code" in error ? String((error as NodeJS.ErrnoException).code) : ""; }
 function validTimestamp(value: unknown): boolean { return typeof value === "string" && Number.isFinite(Date.parse(value)); }
 function archiveDirectory(dataDirectory: string, agentId: string, provider: TranscriptArchiveProvider, sessionId: string): string {
-  if (!path.isAbsolute(dataDirectory) || (provider !== "claude" && provider !== "codex") || !safeArchiveId(agentId) || !safeArchiveId(sessionId)) {
+  if (!path.isAbsolute(dataDirectory) || !providerMetadata(provider)?.capabilities.archive || !safeArchiveId(agentId) || !safeArchiveId(sessionId)) {
     throw new Error("Transcript archive identity or data path is invalid.");
   }
   return path.join(path.resolve(dataDirectory), "transcript-archives", agentId, provider, sessionId);

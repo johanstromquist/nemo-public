@@ -1,4 +1,6 @@
 import type { Provider, ProviderModelCatalog, RoleDefinition } from "./types.js";
+import { RUNTIME_PROVIDER_IDS, providerMetadata } from "./provider/metadata.js";
+import { modelForRole } from "./roles.js";
 
 export const BUILTIN_SETUP_ROLES = ["nemo-control", "team-lead", "default-worker"] as const;
 export type BuiltinSetupRole = typeof BUILTIN_SETUP_ROLES[number];
@@ -14,7 +16,7 @@ export type SetupChoiceConfirmation = {
 export type SetupChoiceConfirmations = Record<BuiltinSetupRole, SetupChoiceConfirmation>;
 
 function activeProviders(providers: SetupProviderStatuses): Provider[] {
-  return (["claude", "codex"] as const).filter(provider => providers[provider].installed && providers[provider].signedIn === true);
+  return RUNTIME_PROVIDER_IDS.filter(provider => providers[provider].installed && providers[provider].signedIn === true);
 }
 
 export function setupRolesReady(roles: readonly RoleDefinition[], providers: SetupProviderStatuses): boolean {
@@ -22,9 +24,9 @@ export function setupRolesReady(roles: readonly RoleDefinition[], providers: Set
   if (!active.length) return false;
   return BUILTIN_SETUP_ROLES.every(key => {
     const role = roles.find(item => item.key === key);
-    return Boolean(role && active.every(provider => (provider === "claude" ? role.claudeModel : role.codexModel).trim())
+    return Boolean(role && active.every(provider => (modelForRole(provider, role) ?? "").trim())
       && role.defaultProvider && active.includes(role.defaultProvider)
-      && (role.defaultProvider === "claude" ? role.claudeModel : role.codexModel).trim());
+      && (modelForRole(role.defaultProvider, role) ?? "").trim());
   });
 }
 
@@ -39,7 +41,7 @@ export function setupConfirmationsMatch(roles: readonly RoleDefinition[], provid
     if (!role || !confirmation || confirmation.confirmedDefault !== true || !confirmation.confirmedProviders
       || !confirmation.models || !role.defaultProvider || confirmation.defaultProvider !== role.defaultProvider || !active.includes(role.defaultProvider)) return false;
     return active.every(provider => confirmation.confirmedProviders[provider] === true
-      && confirmation.models[provider] === (provider === "claude" ? role.claudeModel : role.codexModel)
+      && confirmation.models[provider] === (modelForRole(provider, role) ?? "")
       && Boolean(confirmation.models[provider]?.trim()));
   });
 }
@@ -66,7 +68,7 @@ export function preselectedModels(catalogs: Partial<Record<"claude" | "codex", P
     "team-lead": { claude: "", codex: "" },
     "default-worker": { claude: "", codex: "" },
   };
-  for (const provider of ["claude", "codex"] as const) {
+  for (const provider of RUNTIME_PROVIDER_IDS) {
     const catalog = catalogs[provider];
     if (!catalog) continue;
     const models = catalog.models.map(model => fullModelId(provider, model)).filter((model): model is string => Boolean(model));
@@ -86,7 +88,7 @@ export function builtinRoles(roles: readonly RoleDefinition[]): RoleDefinition[]
 
 export function fullModelId(provider: "claude" | "codex", model: ProviderModelCatalog["models"][number]): string | null {
   const value = model.value.trim();
-  if (provider === "codex") return model.resolvedModel?.trim() || value || null;
+  if (providerMetadata(provider)?.id === "codex") return model.resolvedModel?.trim() || value || null;
   if (value.startsWith("claude-")) return value;
   const resolved = model.resolvedModel?.trim();
   return resolved?.startsWith("claude-") ? resolved : null;

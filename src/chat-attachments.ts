@@ -2,6 +2,7 @@ import { unzipSync } from "fflate";
 import { getDocument } from "pdfjs-dist/legacy/build/pdf.mjs";
 import sharp from "sharp";
 import type { Provider } from "./types.js";
+import { providerMetadata } from "./provider/metadata.js";
 
 export type ChatAttachmentKind = "image" | "document";
 export interface ValidatedChatAttachment {
@@ -38,7 +39,7 @@ export async function validateChatAttachment(name: string, bytes: Uint8Array, pr
     const document = await getDocument({ data: Uint8Array.from(bytes), useSystemFonts: true }).promise;
     try {
       if (document.numPages > MAX_PDF_PAGES) throw new Error("PDFs can have up to 100 pages.");
-      if (provider === "claude") return { kind: "document", mediaType: "application/pdf", extractedText: null, pageCount: document.numPages };
+      if (providerMetadata(provider)?.documents?.nativePdf) return { kind: "document", mediaType: "application/pdf", extractedText: null, pageCount: document.numPages };
       const text: string[] = [];
       let total = 0;
       for (let pageNumber = 1; pageNumber <= document.numPages; pageNumber++) {
@@ -78,9 +79,10 @@ export async function validateChatAttachment(name: string, bytes: Uint8Array, pr
 export function enforceAttachmentBatch(attachments: Array<{ kind: ChatAttachmentKind; mediaType?: string; extractedText: string | null; pageCount?: number }>, provider: Provider): void {
   if (attachments.length > MAX_CHAT_ATTACHMENTS) throw new Error("You can attach up to 10 files per message.");
   const textBytes = attachments.reduce((sum, item) => sum + (item.kind === "document" && item.extractedText
-    && (item.mediaType !== "application/pdf" || provider === "codex") ? Buffer.byteLength(item.extractedText, "utf8") : 0), 0);
+    && (item.mediaType !== "application/pdf" || !providerMetadata(provider)?.documents?.nativePdf) ? Buffer.byteLength(item.extractedText, "utf8") : 0), 0);
   if (textBytes > MAX_EXTRACTED_TEXT_BYTES) throw new Error("Combined document text exceeds 32 KiB.");
-  if (provider === "claude" && attachments.reduce((sum, item) => sum + (item.mediaType === "application/pdf" ? item.pageCount ?? 0 : 0), 0) > MAX_PDF_PAGES) {
+  const maxPdfPages = providerMetadata(provider)?.documents?.maxPdfPages;
+  if (maxPdfPages !== null && maxPdfPages !== undefined && attachments.reduce((sum, item) => sum + (item.mediaType === "application/pdf" ? item.pageCount ?? 0 : 0), 0) > maxPdfPages) {
     throw new Error("Claude accepts up to 100 PDF pages in one message. Remove pages and try again.");
   }
 }
