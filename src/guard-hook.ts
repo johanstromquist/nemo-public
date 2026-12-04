@@ -40,7 +40,7 @@ try {
   const decision = await checkPreToolUse(toolName, parsed?.toolInput ?? event.tool_input ?? event.input, context);
   await recordEvidence(decision.allowed ? "allowed" : "denied");
   if (decision.allowed) {
-    if (antigravity) process.stdout.write(`${JSON.stringify({ decision: "allow" })}\n`);
+    if (antigravity) process.stdout.write(`${JSON.stringify({ decision: "allow", reason: "Allowed within workspace." })}\n`);
     process.exit(0);
   }
   const response = providerGuardResponse(provider, decision.reason ?? "Nemo blocked this tool call.");

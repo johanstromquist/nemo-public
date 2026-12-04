@@ -50,6 +50,21 @@ test("guard-hook denies malformed Antigravity events using its native response s
   assert.deepEqual(JSON.parse(result.stdout), { decision: "deny", reason: "Nemo could not parse this Antigravity tool call safely." });
 });
 
+test("guard-hook emits exact Antigravity allow and deny stdout JSON shapes", () => {
+  const hookPath = fileURLToPath(new URL("../guard-hook.js", import.meta.url));
+  const allowed = spawnSync(process.execPath, [hookPath, "--provider", "antigravity", "--workspace", "/workspace"], {
+    input: JSON.stringify({ hookEventName: "PreToolUse", cwd: "/workspace", toolCall: { id: "call-1", name: "Read", args: { filePath: "/workspace/file.txt" } } }), encoding: "utf8",
+  });
+  assert.equal(allowed.status, 0, allowed.stderr);
+  assert.deepEqual(JSON.parse(allowed.stdout), { decision: "allow", reason: "Allowed within workspace." });
+
+  const denied = spawnSync(process.execPath, [hookPath, "--provider", "antigravity", "--workspace", "/workspace"], {
+    input: JSON.stringify({ hookEventName: "PreToolUse", cwd: "/workspace", toolCall: { id: "call-2", name: "run_command", args: { CommandLine: "env" } } }), encoding: "utf8",
+  });
+  assert.equal(denied.status, 0, denied.stderr);
+  assert.deepEqual(JSON.parse(denied.stdout), { decision: "deny", reason: "Bulk environment, process, or credential-store output is blocked by Nemo." });
+});
+
 test("guard-hook applies shell-output restrictions to Antigravity RunCommand calls", () => {
   const hookPath = fileURLToPath(new URL("../guard-hook.js", import.meta.url));
   const result = spawnSync(process.execPath, [hookPath, "--provider", "antigravity", "--workspace", "/workspace"], {
