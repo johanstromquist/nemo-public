@@ -493,6 +493,44 @@ export function decodeAntigravityRecord(conversationId: string, raw: unknown): N
   const payload = asRecord(row[type]);
   const createdAtMs = timestamp(row.timestamp ?? row.created_at ?? payload.timestamp ?? payload.created_at);
   if (type === "init") return [];
+  if (type === "USER_INPUT") {
+    const text = typeof row.content === "string" ? row.content : textContent(row.content);
+    const step = historyStepIndex(row.step_index);
+    if (!text) return [];
+    return [{ id: `antigravity:user:${conversationId}:${step ?? createHash("sha256").update(text).digest("hex")}`, sessionId: conversationId,
+      role: "user", kind: "message", text: redactSecretShaped(text), createdAtMs, toolCall: null }];
+  }
+  if (type === "PLANNER_RESPONSE") {
+    const items: NativeHistoryItem[] = [];
+    const text = typeof row.content === "string" ? row.content : "";
+    const step = historyStepIndex(row.step_index);
+    if (text) items.push({ id: `antigravity:planner:${conversationId}:${step ?? createHash("sha256").update(text).digest("hex")}`,
+      sessionId: conversationId, role: "assistant", kind: "message", text: redactSecretShaped(text), createdAtMs, toolCall: null });
+    if (step !== null && Array.isArray(row.tool_calls)) {
+      row.tool_calls.forEach((value, index) => {
+        const call = asRecord(value);
+        if (typeof call.name !== "string") return;
+        const update: ToolCallUpdate = { callId: `agy:${conversationId}:${step + index + 1}`, name: call.name,
+          arguments: call.args ?? {}, result: null, status: "running" };
+        const rendered = renderToolCallUpdate({ ...update, provider: "antigravity", eventType: "PLANNER_RESPONSE" });
+        const toolCall = sanitizeToolCallData(rendered);
+        items.push({ id: `antigravity:step:${conversationId}:${step + index + 1}`, sessionId: conversationId,
+          role: "assistant", kind: "tool_call", text: toolCall.name, createdAtMs, toolCall });
+      });
+    }
+    return items;
+  }
+  if (type === "GENERIC") {
+    const step = historyStepIndex(row.step_index);
+    if (step === null || (row.status !== "DONE" && row.status !== "ERROR")) return [];
+    const failed = row.status === "ERROR";
+    const update: ToolCallUpdate = { callId: `agy:${conversationId}:${step}`, name: "Tool result", arguments: null,
+      result: failed ? row.error ?? row.content ?? null : row.content ?? null, status: failed ? "failed" : "done" };
+    const rendered = renderToolCallUpdate({ ...update, provider: "antigravity", eventType: "GENERIC" });
+    const toolCall = sanitizeToolCallData(rendered);
+    return [{ id: `antigravity:step:${conversationId}:${step}`, sessionId: conversationId,
+      role: "assistant", kind: "tool_call", text: toolCall.name, createdAtMs, toolCall }];
+  }
   if (type === "step_update") {
     if (payload.step_type !== "tool" || !payload.tool_info) return [];
     const info = asRecord(payload.tool_info);
@@ -516,6 +554,10 @@ export function decodeAntigravityRecord(conversationId: string, raw: unknown): N
       role: "assistant", kind: "message", text: redactSecretShaped(text), createdAtMs, toolCall: null }];
   }
   return [];
+}
+
+function historyStepIndex(value: unknown): number | null {
+  return typeof value === "number" && Number.isSafeInteger(value) && value >= 0 ? value : null;
 }
 
 export function decodeClaudeRecord(sessionId: string, raw: unknown): NativeHistoryItem[] {
