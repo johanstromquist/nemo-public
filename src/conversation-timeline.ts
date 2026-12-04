@@ -90,61 +90,89 @@ export function turnFailureText(diagnostic: string): string {
 }
 
 function placeAndDedupeFailedTurns(items: ConversationTimelineItem[]): ConversationTimelineItem[] {
-  const nativeFailures = new Map<string, number>();
-  for (const item of items) {
-    if (item.kind !== "entry" || item.entry.role !== "assistant" || item.entry.kind !== "message"
-      || item.entry.nativeId?.startsWith("live:")) continue;
-    const key = turnFailureText(item.entry.text);
-    if (key !== "Turn failed: ") nativeFailures.set(key, (nativeFailures.get(key) ?? 0) + 1);
+  const removed = new Set<ConversationTimelineItem>();
+  for (let index = 0; index < items.length; index++) {
+    const overlay = items[index];
+    if (!overlay || overlay.kind !== "entry" || !isSyntheticTurnFailure(overlay)) continue;
+    const persistedPair = findPersistedFailurePair(items, index, overlay.entry);
+    if (persistedPair) removed.add(overlay);
   }
-
-  const pendingFailures: ConversationEntry[] = [];
-  const remainingItems: ConversationTimelineItem[] = [];
-  for (const item of items) {
-    if (isSyntheticTurnFailure(item)) {
-      const key = turnFailureText(item.entry.text);
-      const persistedCount = nativeFailures.get(key) ?? 0;
-      if (persistedCount > 0) {
-        nativeFailures.set(key, persistedCount - 1);
-        continue;
-      }
-      pendingFailures.push({ ...item.entry, text: key });
-      continue;
-    }
-    remainingItems.push(item);
-  }
+  const remainingItems = items.filter(item => !removed.has(item));
+  const failureOverlays = remainingItems.filter((item): item is Extract<ConversationTimelineItem, { kind: "entry" }> =>
+    item.kind === "entry" && isSyntheticTurnFailure(item));
 
   const failuresByClientId = new Map<string, ConversationEntry[]>();
-  for (const failure of pendingFailures) {
-    if (!failure.nativeClientMessageId) continue;
-    const failures = failuresByClientId.get(failure.nativeClientMessageId) ?? [];
-    failures.push(failure);
-    failuresByClientId.set(failure.nativeClientMessageId, failures);
+  for (const item of failureOverlays) {
+    if (!item.entry.nativeClientMessageId) continue;
+    const failures = failuresByClientId.get(item.entry.nativeClientMessageId) ?? [];
+    failures.push(item.entry);
+    failuresByClientId.set(item.entry.nativeClientMessageId, failures);
   }
+  const baseItems = remainingItems.filter(item => !(item.kind === "entry" && isSyntheticTurnFailure(item)));
   const result: ConversationTimelineItem[] = [];
   const insertedFailures = new Set<ConversationEntry>();
-  for (let index = 0; index < remainingItems.length; index++) {
-    const item = remainingItems[index]!;
+  for (let index = 0; index < baseItems.length; index++) {
+    const item = baseItems[index]!;
     result.push(item);
     if (item.kind !== "entry" || item.entry.role !== "user" || !item.entry.nativeClientMessageId) continue;
     const clientId = item.entry.nativeClientMessageId;
-    while (index + 1 < remainingItems.length) {
-      const next = remainingItems[index + 1];
+    while (index + 1 < baseItems.length) {
+      const next = baseItems[index + 1];
       if (next?.kind !== "entry" || next.entry.kind !== "tool_call" || next.entry.nativeClientMessageId !== clientId) break;
       result.push(next);
       index++;
     }
     const failures = failuresByClientId.get(clientId);
     if (failures?.length) {
-      result.push(...failures.map(entry => ({ kind: "entry", entry } as const)));
+      result.push(...failures.map(entry => ({ kind: "entry", entry: { ...entry, text: turnFailureText(entry.text) } } as const)));
       for (const failure of failures) insertedFailures.add(failure);
       failuresByClientId.delete(clientId);
     }
   }
-  return [...result, ...pendingFailures.filter(entry => !insertedFailures.has(entry)).map(entry => ({ kind: "entry", entry } as const))];
+  return [...result, ...failureOverlays.filter(item => !insertedFailures.has(item.entry))
+    .map(item => ({ ...item, entry: { ...item.entry, text: turnFailureText(item.entry.text) } }))];
 }
 
-function isSyntheticTurnFailure(item: ConversationTimelineItem): item is Extract<ConversationTimelineItem, { kind: "entry" }> {
+function findPersistedFailurePair(items: ConversationTimelineItem[], overlayIndex: number, overlay: ConversationEntry): ConversationTimelineItem | null {
+  const identity = overlay.nativeClientMessageId;
+  if (identity) {
+    const direct = items.find((item, index) => index !== overlayIndex && isPersistedFailure(item)
+      && item.entry.nativeClientMessageId === identity);
+    if (direct) return direct;
+
+    const submittedAt = items.findIndex(item => item.kind === "entry" && item.entry.role === "user"
+      && item.entry.nativeClientMessageId === identity);
+    if (submittedAt >= 0) {
+      for (let index = submittedAt + 1; index < items.length; index++) {
+        const candidate = items[index];
+        if (candidate?.kind !== "entry") break;
+        if (candidate.entry.kind === "tool_call") continue;
+        if (candidate.entry.role !== "assistant" || candidate.entry.nativeId?.startsWith("live:")
+          || !sameFailureText(candidate.entry, overlay)) break;
+        return candidate;
+      }
+    }
+  }
+
+  const previous = items[overlayIndex - 1];
+  const next = items[overlayIndex + 1];
+  for (const candidate of [previous, next]) {
+    if (candidate && isPersistedFailure(candidate) && sameFailureText(candidate.entry, overlay)) return candidate;
+  }
+  return null;
+}
+
+function isPersistedFailure(item: ConversationTimelineItem): item is Extract<ConversationTimelineItem, { kind: "entry" }> {
+  return item.kind === "entry" && item.entry.role === "assistant" && item.entry.kind === "message"
+    && !item.entry.nativeId?.startsWith("live:")
+    && (item.entry.status === "failed" || /^Turn failed:/i.test(item.entry.text));
+}
+
+function sameFailureText(first: ConversationEntry, second: ConversationEntry): boolean {
+  return turnFailureText(first.text) === turnFailureText(second.text);
+}
+
+function isSyntheticTurnFailure(item: Extract<ConversationTimelineItem, { kind: "entry" }>): boolean {
   return item.kind === "entry" && item.entry.role === "assistant" && item.entry.status === "failed"
     && item.entry.kind === "message" && item.entry.nativeId?.startsWith("live:") === true;
 }

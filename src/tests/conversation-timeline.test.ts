@@ -36,7 +36,7 @@ test("failed turn appears once at its submitted turn position in the chronologic
 
 test("native history replaces its matching live failure instead of adding a second failed card", () => {
   const timeline = chronologicalConversationTimeline([page([
-    entry("native-error", "assistant", "provider refused"),
+    entry("native-error", "assistant", "Turn failed: provider refused", { nativeClientMessageId: "client-1", status: "failed" }),
     entry("live:client-1:failure", "assistant", "Turn failed: provider refused", { nativeClientMessageId: "client-1", status: "failed" }),
   ])]);
   assert.equal(timeline.length, 1);
@@ -44,8 +44,44 @@ test("native history replaces its matching live failure instead of adding a seco
   if (timeline[0]?.kind === "entry") {
     assert.equal(timeline[0].entry.nativeId, "native-error");
     assert.equal(timeline[0].entry.role, "assistant");
-    assert.equal(timeline[0].entry.text, "provider refused");
+    assert.equal(timeline[0].entry.text, "Turn failed: provider refused");
   }
+});
+
+test("legacy native/live failures pair only with the failure after their submitted message", () => {
+  const timeline = chronologicalConversationTimeline([page([
+    entry("user-1", "user", "first", { nativeClientMessageId: "client-1" }),
+    entry("native-error-1", "assistant", "provider refused", { status: "failed" }),
+    entry("user-2", "user", "second", { nativeClientMessageId: "client-2" }),
+    entry("native-error-2", "assistant", "provider refused", { status: "failed" }),
+    entry("live:client-1:failure", "assistant", "Turn failed: provider refused", { nativeClientMessageId: "client-1", status: "failed" }),
+    entry("live:client-2:failure", "assistant", "Turn failed: provider refused", { nativeClientMessageId: "client-2", status: "failed" }),
+  ])]);
+  assert.deepEqual(timeline.filter(item => item.kind === "entry" && item.entry.role === "assistant")
+    .map(item => item.kind === "entry" ? item.entry.nativeId : ""), ["native-error-1", "native-error-2"]);
+  assert.deepEqual(timeline.filter(item => item.kind === "entry" && item.entry.status === "failed")
+    .map(item => item.kind === "entry" ? item.entry.text : ""), ["Turn failed: provider refused", "Turn failed: provider refused"]);
+});
+
+test("identical failed diagnostics on separate turns survive live and reloaded timelines", () => {
+  const persisted = [
+    entry("user-1", "user", "first", { nativeClientMessageId: "client-1", createdAt: "2026-12-04T10:00:00.000Z" }),
+    entry("native-error-1", "assistant", "Turn failed: weekly limit", { status: "failed", createdAt: "2026-12-04T10:01:00.000Z" }),
+    entry("user-2", "user", "second", { nativeClientMessageId: "client-2", createdAt: "2026-12-04T11:00:00.000Z" }),
+    entry("native-error-2", "assistant", "Turn failed: weekly limit", { status: "failed", createdAt: "2026-12-04T11:01:00.000Z" }),
+  ];
+  const reloaded = chronologicalConversationTimeline([page(persisted)]);
+  assert.deepEqual(reloaded.filter(item => item.kind === "entry" && item.entry.status === "failed")
+    .map(item => item.kind === "entry" ? [item.entry.nativeId, item.entry.createdAt] : []), [
+      ["native-error-1", "2026-12-04T10:01:00.000Z"], ["native-error-2", "2026-12-04T11:01:00.000Z"],
+    ]);
+
+  const live = chronologicalConversationTimeline([page([...persisted,
+    entry("live:client-1:failure", "assistant", "Turn failed: weekly limit", { nativeClientMessageId: "client-1", status: "failed" }),
+    entry("live:client-2:failure", "assistant", "Turn failed: weekly limit", { nativeClientMessageId: "client-2", status: "failed" }),
+  ])]);
+  assert.deepEqual(live.filter(item => item.kind === "entry" && item.entry.status === "failed")
+    .map(item => item.kind === "entry" ? item.entry.nativeId : ""), ["native-error-1", "native-error-2"]);
 });
 
 test("stored failed-turn entries keep one normalized inline message after reload", () => {
