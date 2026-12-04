@@ -442,6 +442,20 @@ export class NemoDashboard {
               : body.assignedRole !== undefined && !current.modelOverride ? modelForRole(current.provider, targetRole) : current.model;
           let selectedEffort: string | null | undefined = body.effort === null ? null
             : typeof body.effort === "string" ? body.effort.trim() : undefined;
+          const modelChangeRequested = body.model !== undefined || (body.assignedRole !== undefined
+            && body.assignedRole !== current.assignedRole && !current.modelOverride);
+          if (selectedEffort === undefined && current.effortOverride && current.effort && modelChangeRequested) {
+            const currentRole = this.runner.store.getRoleDefinition(current.assignedRole)!;
+            const previousModel = current.modelOverride ? current.model : modelForRole(current.provider, currentRole);
+            const modelChanged = await effectiveModelsDiffer(this.runner, current.provider, previousModel, effectiveModel);
+            if (modelChanged) {
+              if (await supportsEffort(this.runner, current.provider, effectiveModel, current.effort)) selectedEffort = current.effort;
+              else {
+                const inherited = targetRole[current.provider === "claude" ? "claudeEffort" : "codexEffort"]?.trim() ?? "";
+                selectedEffort = inherited && !await supportsEffort(this.runner, current.provider, effectiveModel, inherited) ? "" : null;
+              }
+            }
+          }
           if (selectedEffort) await validateEffort(this.runner, current.provider, effectiveModel, selectedEffort);
           else if (selectedEffort !== "" && (body.model !== undefined || body.effort === null || (!current.effortOverride && body.assignedRole !== undefined))) {
             const inherited = targetRole[current.provider === "claude" ? "claudeEffort" : "codexEffort"]?.trim() ?? "";
@@ -703,10 +717,23 @@ async function validateEffort(runner: NemoRunner, provider: "claude" | "codex", 
 }
 
 async function supportsEffort(runner: NemoRunner, provider: "claude" | "codex", modelValue: string | null, effort: string): Promise<boolean> {
-  if (!modelValue) return false;
   const catalog = await runner.listProviderModels(provider);
-  const model = catalog.models.find(item => item.value === modelValue || item.resolvedModel === modelValue || fullModelId(provider, item) === modelValue);
+  const selectedModel = modelValue?.trim() || catalog.defaultModel;
+  if (!selectedModel) return false;
+  const model = catalog.models.find(item => item.value === selectedModel || item.resolvedModel === selectedModel || fullModelId(provider, item) === selectedModel);
   return Boolean(model?.supportedEffortLevels?.includes(effort));
+}
+
+async function effectiveModelsDiffer(runner: NemoRunner, provider: "claude" | "codex", current: string | null, next: string | null): Promise<boolean> {
+  return await resolvedModelForCatalog(runner, provider, current) !== await resolvedModelForCatalog(runner, provider, next);
+}
+
+async function resolvedModelForCatalog(runner: NemoRunner, provider: "claude" | "codex", modelValue: string | null): Promise<string | null> {
+  const catalog = await runner.listProviderModels(provider);
+  const selectedModel = modelValue?.trim() || catalog.defaultModel;
+  if (!selectedModel) return null;
+  const model = catalog.models.find(item => item.value === selectedModel || item.resolvedModel === selectedModel || fullModelId(provider, item) === selectedModel);
+  return model ? fullModelId(provider, model) ?? model.resolvedModel ?? model.value : selectedModel;
 }
 
 async function validateRoleEfforts(runner: NemoRunner, role: ReturnType<typeof roleInput>, roleKey: string): Promise<void> {

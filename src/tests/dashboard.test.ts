@@ -530,27 +530,55 @@ test("effort API validates harness choices and persists role inheritance and age
     const updateRole = (codexModel: string, codexEffort: string) => fetch(new URL("api/roles/default-worker", dashboard.url), {
       method: "POST", headers, body: JSON.stringify({ codexModel, codexEffort, claudeModel: "", claudeEffort: "", instructions: "" }),
     });
+    const preferenceUrl = new URL(`api/agents/${worker.id}/preferences`, dashboard.url);
+    const updatePreferences = (body: Record<string, unknown>) => fetch(preferenceUrl, { method: "POST", headers, body: JSON.stringify(body) });
+    const defaultModelPreference = await updatePreferences({ effort: "low" });
+    assert.equal(defaultModelPreference.status, 200, await defaultModelPreference.clone().text());
+    assert.deepEqual([runner.store.getAgent(worker.id)?.effort, runner.store.getAgent(worker.id)?.effortOverride], ["low", true]);
+    await updatePreferences({ effort: null });
+    const defaultModelRole = await updateRole("", "high");
+    assert.equal(defaultModelRole.status, 200, await defaultModelRole.clone().text());
+    assert.deepEqual([runner.store.getAgent(worker.id)?.effort, runner.store.getAgent(worker.id)?.effortOverride], ["high", false]);
+
     const roleSaved = await updateRole("codex-effort", "high");
     assert.equal(roleSaved.status, 200, await roleSaved.clone().text());
     assert.equal((await roleSaved.json() as { codexEffort: string }).codexEffort, "high");
     assert.deepEqual([runner.store.getAgent(worker.id)?.effort, runner.store.getAgent(worker.id)?.effortOverride], ["high", false]);
 
-    const preferenceUrl = new URL(`api/agents/${worker.id}/preferences`, dashboard.url);
-    const updatePreferences = (effort: string | null) => fetch(preferenceUrl, { method: "POST", headers, body: JSON.stringify({ effort }) });
-    const invalid = await updatePreferences("medium");
+    const invalid = await updatePreferences({ effort: "medium" });
     assert.equal(invalid.status, 400);
     assert.deepEqual([runner.store.getAgent(worker.id)?.effort, runner.store.getAgent(worker.id)?.effortOverride], ["high", false]);
-    const explicit = await updatePreferences("low");
+    const explicit = await updatePreferences({ effort: "low" });
     assert.equal(explicit.status, 200, await explicit.clone().text());
     assert.deepEqual([runner.store.getAgent(worker.id)?.effort, runner.store.getAgent(worker.id)?.effortOverride], ["low", true]);
     await updateRole("codex-effort", "high");
     assert.deepEqual([runner.store.getAgent(worker.id)?.effort, runner.store.getAgent(worker.id)?.effortOverride], ["low", true]);
-    const inherited = await updatePreferences(null);
+    const inherited = await updatePreferences({ effort: null });
     assert.equal(inherited.status, 200);
     assert.deepEqual([runner.store.getAgent(worker.id)?.effort, runner.store.getAgent(worker.id)?.effortOverride], ["high", false]);
-    const changedModel = await fetch(preferenceUrl, { method: "POST", headers, body: JSON.stringify({ model: "codex-no-effort", effort: null }) });
+    const changedModel = await updatePreferences({ model: "codex-no-effort", effort: null });
     assert.equal(changedModel.status, 200, await changedModel.clone().text());
     assert.deepEqual([runner.store.getAgent(worker.id)?.effort, runner.store.getAgent(worker.id)?.effortOverride], [null, true]);
+
+    await updateRole("codex-no-effort", "");
+    const modelResetAgent = runner.store.createAgent({ id: "effort-model-reset", name: "Effort model reset", provider: "codex", role: "worker", teamId: null,
+      assignedRole: "default-worker", workspace: root, providerConversationId: null, permissionProfile: "command", model: "codex-effort", modelOverride: true,
+      effort: "high", effortOverride: true });
+    const modelReset = await fetch(new URL(`api/agents/${modelResetAgent.id}/preferences`, dashboard.url), {
+      method: "POST", headers, body: JSON.stringify({ model: null }),
+    });
+    assert.equal(modelReset.status, 200, await modelReset.clone().text());
+    assert.deepEqual([runner.store.getAgent(modelResetAgent.id)?.effort, runner.store.getAgent(modelResetAgent.id)?.effortOverride], [null, false]);
+
+    runner.store.saveCustomRole({ key: "effort-source", name: "Effort source", claudeModel: "", codexModel: "codex-effort", codexEffort: "", instructions: "" });
+    const roleResetAgent = runner.store.createAgent({ id: "effort-role-reset", name: "Effort role reset", provider: "codex", role: "worker", teamId: null,
+      assignedRole: "effort-source", workspace: root, providerConversationId: null, permissionProfile: "command", model: "codex-effort", modelOverride: false,
+      effort: "high", effortOverride: true });
+    const roleReset = await fetch(new URL(`api/agents/${roleResetAgent.id}/preferences`, dashboard.url), {
+      method: "POST", headers, body: JSON.stringify({ assignedRole: "default-worker" }),
+    });
+    assert.equal(roleReset.status, 200, await roleReset.clone().text());
+    assert.deepEqual([runner.store.getAgent(roleResetAgent.id)?.effort, runner.store.getAgent(roleResetAgent.id)?.effortOverride], [null, false]);
   } finally {
     await dashboard.close();
     await runner.close();

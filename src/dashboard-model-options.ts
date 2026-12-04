@@ -6,10 +6,14 @@ export interface ModelSelectChoice {
   label: string;
 }
 
+export function modelForSelection(provider: Provider, catalog: ProviderModelCatalog, modelValue: string): ProviderModelCatalog["models"][number] | undefined {
+  const selected = modelValue.trim() || catalog.defaultModel || "";
+  return catalog.models.find(item => item.value === selected || item.resolvedModel === selected || fullModelId(provider, item) === selected);
+}
+
 export function modelEffortChoices(provider: Provider, catalog: ProviderModelCatalog, modelValue: string,
   selectedEffort: string, inheritedLabel: string): { visible: boolean; choices: ModelSelectChoice[]; selectedValue: string } {
-  const model = catalog.models.find(item => item.value === modelValue || item.resolvedModel === modelValue
-    || fullModelId(provider, item) === modelValue);
+  const model = modelForSelection(provider, catalog, modelValue);
   const levels = model?.supportedEffortLevels ?? [];
   if (!levels.length) return { visible: false, choices: [], selectedValue: "" };
   const choices = [{ value: "", label: inheritedLabel }, ...levels.map(level => ({ value: level, label: level }))];

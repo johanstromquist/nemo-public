@@ -1,6 +1,6 @@
 import type { DashboardAgent, DashboardState } from "./dashboard-state.js";
 import type { Provider, ProviderModelCatalog } from "./types.js";
-import { fullModelId } from "./setup-wizard.js";
+import { modelForSelection } from "./dashboard-model-options.js";
 
 interface DashboardSettingsOptions {
   getState(): DashboardState | null;
@@ -93,8 +93,7 @@ export class DashboardSettings {
     const render = async (): Promise<void> => {
       try {
         const catalog = await this.options.loadModelCatalog(provider);
-        const model = catalog.models.find(item => item.value === modelSelect.value || item.resolvedModel === modelSelect.value
-          || fullModelId(provider, item) === modelSelect.value);
+        const model = modelForSelection(provider, catalog, modelSelect.value);
         const levels = model?.supportedEffortLevels ?? [];
         field.hidden = levels.length === 0;
         if (!levels.length) { select.replaceChildren(); this.drafts.delete(key); return; }

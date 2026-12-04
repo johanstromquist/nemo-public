@@ -5,7 +5,7 @@ import { renderMarkdown } from "./markdown.js";
 import { harnessChipLabel } from "./harness.js";
 import { dashboardAgentDisplayName, resolveDisplayedModel, resolvePendingModel } from "./model-display.js";
 import { fullModelId, preselectedModels, setupSelectionsReady, type SetupChoiceConfirmations } from "./setup-wizard.js";
-import { modelCatalogChoices, type ModelSelectChoice } from "./dashboard-model-options.js";
+import { modelCatalogChoices, modelForSelection, type ModelSelectChoice } from "./dashboard-model-options.js";
 import { ComposerDraftState } from "./composer-drafts.js";
 import { DashboardSettings } from "./dashboard-settings.js";
 import { rolesAvailableForAgent } from "./roles.js";
@@ -859,8 +859,7 @@ function renderOverviewAgent(workspace: HTMLElement, current: DashboardState, ag
         : selected === "__current_model__" ? selectedAgent.reportedModel ?? selectedAgent.model ?? roleModel
           : selected;
       const effectiveModel = selectedModel || (provider === selectedAgent.provider ? selectedAgent.reportedModel : null) || catalog.defaultModel || "";
-      const model = catalog.models.find(item => item.value === effectiveModel || item.resolvedModel === effectiveModel
-        || fullModelId(provider, item) === effectiveModel);
+      const model = modelForSelection(provider, catalog, effectiveModel);
       const levels = model?.supportedEffortLevels ?? [];
       effortField.hidden = levels.length === 0;
       if (!levels.length) { effortSelect.replaceChildren(); return; }

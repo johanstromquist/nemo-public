@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { modelCatalogChoices, modelEffortChoices } from "../dashboard-model-options.js";
+import { modelCatalogChoices, modelEffortChoices, modelForSelection } from "../dashboard-model-options.js";
 
 const claudeCatalog = {
   defaultModel: "claude-sonnet-5-5",
@@ -55,4 +55,6 @@ test("effort choices follow the selected model, expose inherited choice and hide
   assert.deepEqual(modelEffortChoices("claude", catalog, "claude-haiku-5-5", "high", "Use role’s effort"), {
     visible: false, choices: [], selectedValue: "",
   });
+  assert.equal(modelForSelection("claude", catalog, ""), catalog.models[0]);
+  assert.equal(modelEffortChoices("claude", catalog, "", "high", "Use role’s effort").visible, true);
 });
