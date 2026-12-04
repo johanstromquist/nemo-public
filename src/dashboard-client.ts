@@ -1,6 +1,6 @@
 import type { DashboardState, DashboardAgent } from "./dashboard-state.js";
 import { chronologicalConversationTimeline, ConversationRequestOwner } from "./conversation-timeline.js";
-import type { ArtifactRecord, ChatAttachmentSummary, ConversationTimelineItem, ConversationTimelinePage, Provider, ProviderAccountStatus, ProviderModelCatalog, ProviderPlanStatus, ToolCallRecord } from "./types.js";
+import type { AgentRecord, ArtifactRecord, ChatAttachmentSummary, ConversationTimelineItem, ConversationTimelinePage, Provider, ProviderAccountStatus, ProviderModelCatalog, ProviderPlanStatus, ToolCallRecord } from "./types.js";
 import { renderMarkdown } from "./markdown.js";
 import { harnessChipLabel } from "./harness.js";
 import { resolveDisplayedModel, resolvePendingModel } from "./model-display.js";
@@ -8,6 +8,7 @@ import { fullModelId, preselectedModels, setupSelectionsReady, type SetupChoiceC
 import { modelCatalogChoices, type ModelSelectChoice } from "./dashboard-model-options.js";
 import { ComposerDraftState } from "./composer-drafts.js";
 import { DashboardSettings } from "./dashboard-settings.js";
+import { rolesAvailableForAgent } from "./roles.js";
 
 const session = document.querySelector<HTMLMetaElement>('meta[name="nemo-session"]')?.content ?? "";
 let modelPreviewActive = false;
@@ -784,18 +785,17 @@ function renderOverview(current: DashboardState, agent: DashboardAgent | undefin
 function renderOverviewAgent(workspace: HTMLElement, current: DashboardState, agent: DashboardAgent | undefined): void {
   workspace.replaceChildren(node("h3", "Selected agent"));
   if (agent) {
+    let selectedAgent = agent;
     if (agent.lastError) {
       const lastError = node("p", `Last error: ${agent.lastError}`); lastError.className = "notice-line"; workspace.append(lastError);
     }
     workspace.append(inspectorRow("Name", agent.name));
     const roleField = node("label"); roleField.className = "field"; roleField.append(node("span", "Role"));
     const roleSelect = node("select");
-    const builtinForPosition = agent.role === "master" ? "nemo-control" : agent.role === "lead" ? "team-lead" : "default-worker";
-    for (const role of current.roles.filter(item => item.key === builtinForPosition || item.kind === "custom-worker")) {
+    for (const role of rolesAvailableForAgent(agent.role, current.roles)) {
       const option = node("option", role.name); option.value = role.key; roleSelect.append(option);
     }
     roleSelect.value = agent.assignedRole;
-    roleSelect.addEventListener("change", () => void updateAgentPreferences(agent, { assignedRole: roleSelect.value }));
     roleField.append(roleSelect); workspace.append(roleField);
     const harnessField = node("label"); harnessField.className = "field"; harnessField.append(node("span", "Harness"));
     const harnessSelect = node("select"); harnessSelect.setAttribute("aria-label", "Harness");
@@ -810,22 +810,24 @@ function renderOverviewAgent(workspace: HTMLElement, current: DashboardState, ag
     const hint = node("p"); hint.className = "notice-line"; hint.setAttribute("role", "status");
     let loading = false;
     let saving = false;
+    let roleSaving = false;
     let catalogRequest = 0;
     const updateControls = () => {
-      const switching = harnessSelect.value !== agent.provider;
-      const switchUnavailable = switching && agent.status !== "idle";
+      const switching = harnessSelect.value !== selectedAgent.provider;
+      const switchUnavailable = switching && selectedAgent.status !== "idle";
+      roleSelect.disabled = saving || roleSaving;
       harnessSelect.disabled = saving;
       modelSelect.disabled = loading || saving;
       save.disabled = loading || saving || switchUnavailable || modelSelect.value === "__current_model__" || !modelSelect.value;
       hint.textContent = switchUnavailable ? "Wait until the seat is idle before changing its harness."
-        : agent.status === "working" ? "A saved model change takes effect after the current work ends, on the next turn." : "";
+        : selectedAgent.status === "working" ? "A saved model change takes effect after the current work ends, on the next turn." : "";
     };
     const loadChoices = () => {
       const provider: Provider = harnessSelect.value === "codex" ? "codex" : "claude";
       const requestId = ++catalogRequest;
-      const current = provider === agent.provider;
+      const current = provider === selectedAgent.provider;
       const choices = [
-        ...(current ? [{ value: "__current_model__", label: modelLabel(agent) }] : []),
+        ...(current ? [{ value: "__current_model__", label: modelLabel(selectedAgent) }] : []),
         { value: "__role_model__", label: "Use role’s model" },
       ];
       modelSelect.replaceChildren(...choices.map(choice => {
@@ -843,17 +845,35 @@ function renderOverviewAgent(workspace: HTMLElement, current: DashboardState, ag
     };
     harnessSelect.addEventListener("change", loadChoices);
     modelSelect.addEventListener("change", updateControls);
+    roleSelect.addEventListener("change", async () => {
+      roleSaving = true;
+      updateControls();
+      const saved = await updateAgentPreferences(selectedAgent, { assignedRole: roleSelect.value });
+      if (saved) {
+        selectedAgent = saved;
+        roleSelect.value = saved.assignedRole;
+        loadChoices();
+      } else roleSelect.value = selectedAgent.assignedRole;
+      roleSaving = false;
+      updateControls();
+    });
     save.addEventListener("click", async () => {
       const provider = harnessSelect.value;
       const model = modelSelect.value === "__role_model__" ? null : modelSelect.value;
-      const base = `/api/agents/${encodeURIComponent(agent.id)}`;
-      const switching = provider !== agent.provider;
+      const base = `/api/agents/${encodeURIComponent(selectedAgent.id)}`;
+      const switching = provider !== selectedAgent.provider;
       saving = true;
       updateControls();
       try {
-        await request(`${base}/${switching ? "runtime" : "preferences"}`, { method: "POST",
+        const saved = await request<AgentRecord>(`${base}/${switching ? "runtime" : "preferences"}`, { method: "POST",
           body: JSON.stringify(switching ? { provider, model } : { model }) });
-        notice(switching ? "Harness and model saved." : agent.status === "working"
+        if (!switching) {
+          selectedAgent = applyAgentPreferenceResult(selectedAgent, saved);
+          modelSelect.value = "__current_model__";
+          const currentModel = modelSelect.querySelector<HTMLOptionElement>('option[value="__current_model__"]');
+          if (currentModel) currentModel.textContent = modelLabel(selectedAgent);
+        }
+        notice(switching ? "Harness and model saved." : selectedAgent.status === "working"
           ? "Model saved. It will take effect after the seat goes idle." : "Model saved. It will take effect on the next turn.");
       } catch (error) {
         notice(error instanceof Error ? error.message : "The harness or model could not be saved.");
@@ -897,11 +917,22 @@ function renderUsage(current: DashboardState): void {
   }
 }
 
-async function updateAgentPreferences(agent: DashboardAgent, update: { assignedRole?: string; model?: string | null }): Promise<void> {
+async function updateAgentPreferences(agent: DashboardAgent, update: { assignedRole?: string; model?: string | null }): Promise<DashboardAgent | null> {
   try {
-    await request(`/api/agents/${encodeURIComponent(agent.id)}/preferences`, { method: "POST", body: JSON.stringify(update) });
+    const saved = await request<AgentRecord>(`/api/agents/${encodeURIComponent(agent.id)}/preferences`, { method: "POST", body: JSON.stringify(update) });
     notice("Agent preferences saved.");
-  } catch (error) { notice(error instanceof Error ? error.message : "Agent preferences could not be saved."); }
+    return applyAgentPreferenceResult(agent, saved);
+  } catch (error) { notice(error instanceof Error ? error.message : "Agent preferences could not be saved."); return null; }
+}
+
+function applyAgentPreferenceResult(previous: DashboardAgent, saved: AgentRecord): DashboardAgent {
+  const updated: DashboardAgent = { ...previous, ...saved, modelOverride: Boolean(saved.modelOverride) };
+  if (state) {
+    state = { ...state, agents: state.agents.map(agent => agent.id === updated.id ? updated : agent) };
+    renderTree(state);
+    renderHeader(updated);
+  }
+  return updated;
 }
 
 function artifactSymbol(artifact: ArtifactRecord): string {

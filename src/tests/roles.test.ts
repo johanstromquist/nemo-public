@@ -35,7 +35,7 @@ test("spawn rejects malformed or unavailable role and model selections", () => {
   assert.throws(() => resolveSpawnRole("claude", { role: "research", teamRole: "lead" }, roles), /automatically/);
 });
 
-test("existing-agent role choices are limited to its position and custom roles", () => {
+test("Overview role choices are limited to the matching chain position and custom roles", () => {
   assert.deepEqual(rolesAvailableForAgent("master", roles).map(role => role.key), ["nemo-control", "research"]);
   assert.deepEqual(rolesAvailableForAgent("lead", roles).map(role => role.key), ["team-lead", "research"]);
   assert.deepEqual(rolesAvailableForAgent("worker", roles).map(role => role.key), ["default-worker", "research"]);

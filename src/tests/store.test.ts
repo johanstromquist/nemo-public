@@ -190,3 +190,28 @@ test("agent model preferences set explicit models and clear back to the assigned
     await rm(root, { recursive: true, force: true });
   }
 });
+
+test("agent Overview role and explicit model preferences persist across store reopen", async () => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "nemo-overview-preferences-persist-"));
+  const database = path.join(root, "nemo.sqlite");
+  const store = new AgentStore(database);
+  let storeClosed = false;
+  try {
+    const agent = store.createAgent({ id: "overview-worker", name: "Overview worker", provider: "codex", role: "worker", teamId: null,
+      workspace: root, providerConversationId: null, permissionProfile: "command", assignedRole: "default-worker", model: "codex-worker", modelOverride: false });
+    store.saveCustomRole({ key: "research-worker", name: "Research worker", claudeModel: "claude-research", codexModel: "codex-research", instructions: "" });
+    store.updateAgentPreferences(agent.id, { assignedRole: "research-worker" });
+    store.updateAgentPreferences(agent.id, { model: "codex-pinned" });
+    store.close();
+    storeClosed = true;
+
+    const reopened = new AgentStore(database);
+    try {
+      const saved = reopened.getAgent(agent.id);
+      assert.deepEqual([saved?.assignedRole, saved?.model, saved?.modelOverride], ["research-worker", "codex-pinned", true]);
+    } finally { reopened.close(); }
+  } finally {
+    if (!storeClosed) store.close();
+    await rm(root, { recursive: true, force: true });
+  }
+});
