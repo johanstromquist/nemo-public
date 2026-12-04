@@ -441,9 +441,9 @@ export class NemoRunner {
         const reference = storedSessions.find(item => item.id === session.id);
         if (!reference || reference.sessionId !== session.sessionId) throw new Error("Native history session reference is unavailable.");
         const group: ConversationTimelineItem[] = [];
-        if (!session.noticeIncluded) {
+        const notice = noticesBySession.get(session.sessionId);
+        if (!session.noticeIncluded && session.exhausted) {
           session.noticeIncluded = true;
-          const notice = noticesBySession.get(session.sessionId);
           if (notice) {
             group.push(sessionRecoveryTimelineItem(notice));
             remainingItems--;
@@ -459,6 +459,16 @@ export class NemoRunner {
         const page = await sessionRuntime.readHistoryPage(session.sessionId, reference.workspace, session.cursor, Math.min(remainingItems, 100));
         readBudget--;
         nativeItems.push(...page.items);
+        if (!session.noticeIncluded && !page.nextCursor) {
+          session.exhausted = true;
+          if (!notice || page.items.length < remainingItems) {
+            session.noticeIncluded = true;
+            if (notice) {
+              group.push(sessionRecoveryTimelineItem(notice));
+              remainingItems--;
+            }
+          }
+        }
         group.push(...page.items.map(item => {
           const clientMessageId = item.clientMessageId ?? item.delivery?.id;
           const attachments = clientMessageId ? this.store.chatAttachmentHistoryForMessage(agentId, clientMessageId) : [];
@@ -481,7 +491,7 @@ export class NemoRunner {
       : [];
     const nativeTimelineItems = pageGroups.reverse().flat();
     const items = [...nativeTimelineItems, ...outgoingItems.reverse(), ...liveItems];
-    const nextCursor = sessionStates.some(session => !session.exhausted) || !outgoingExhausted
+    const nextCursor = sessionStates.some(session => !session.exhausted || (!session.noticeIncluded && noticesBySession.has(session.sessionId))) || !outgoingExhausted
       ? encodeNativeTimelineCursor(agentId, sessionStates, outgoingCursor, outgoingExhausted)
       : null;
     return { items, nextCursor };

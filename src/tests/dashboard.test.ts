@@ -14,6 +14,7 @@ import { CodexGuardUnavailableError } from "../provider/codex-project-guard.js";
 import type { NativeHistoryItem, Provider, RuntimeAdapter, TurnOptions, TurnResult } from "../types.js";
 import { MAX_MESSAGE_LENGTH } from "../message-limits.js";
 import { parseNemoInboundMessage } from "../message-marker.js";
+import { chronologicalConversationTimeline } from "../conversation-timeline.js";
 
 test("dashboard honors NEMO_PORT and fails clearly when that port is occupied", async () => {
   const reservation = createServer();
@@ -197,12 +198,17 @@ test("missing Codex rollout persists a visible notice at the replacement session
     await runner.close();
     const reloaded = new NemoRunner({ dataDirectory: root, runtimes: { codex: runtime } });
     try {
-      const first = await reloaded.conversationHistoryPage("codex-reset", null, 1);
-      assert.equal(first.items[0]?.kind, "entry");
-      assert.equal(first.items[0]?.kind === "entry" ? first.items[0].entry.text : "", noticeText);
-      assert.ok(first.nextCursor);
-      const second = await reloaded.conversationHistoryPage("codex-reset", first.nextCursor, 1);
-      assert.equal(second.items.some(item => item.kind === "entry" && item.entry.text === noticeText), false);
+      const pages = [];
+      let cursor: string | null = null;
+      do {
+        const page = await reloaded.conversationHistoryPage("codex-reset", cursor, 1);
+        pages.push(page);
+        cursor = page.nextCursor;
+      } while (cursor);
+      const chronological = chronologicalConversationTimeline(pages);
+      assert.deepEqual(chronological.map(item => item.kind === "entry" ? item.entry.text : item.message.text),
+        [noticeText, "startup check", "READY"]);
+      assert.equal(chronological.filter(item => item.kind === "entry" && item.entry.text === noticeText).length, 1);
     } finally { await reloaded.close(); }
   } finally {
     await dashboard.close();
