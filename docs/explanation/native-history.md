@@ -10,6 +10,8 @@ Claude Code and Codex persist conversations in different native formats. Nemo ke
 
 The conversation view loads a bounded first page and offers **Load older history** when more records are available. The cursor continues within the current session and then across saved session references. Each session keeps its provider-native order; transcript timestamps are display metadata and do not reorder records across different native sessions. Nemo decodes conversation messages and tool activity while filtering provider bookkeeping that is not part of the visible conversation.
 
+If Codex reports that a saved thread's rollout is missing, Nemo starts a replacement thread and records an inline notice at the start of that session's history. Other resume failures are reported without opening a replacement thread.
+
 For messages sent with dashboard attachments, Nemo joins display metadata by the saved agent and native client-message ID. History pages contain opaque attachment IDs and display names, not file bytes or storage paths. Before decoding JSONL, the reader strips base64 image and document payload fields so those bytes do not become transcript strings. The original attachment remains in the agent's `NEMO_DATA_DIR` and can be opened through the authenticated local dashboard.
 
 Agents can inspect their own active transcripts through the read-only MCP tool. Nemo Control can inspect any Nemo seat and team leads can inspect their own workers. The tool uses the same native transcript readers as the dashboard. [Read agent history](../reference/mcp-tools.md#read_agent_history)

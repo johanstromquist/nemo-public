@@ -4,7 +4,7 @@ import type Database from "better-sqlite3";
 const DatabaseRuntime = loadBetterSqlite(() => createRequire(import.meta.url)("better-sqlite3") as typeof Database);
 import { mkdirSync } from "node:fs";
 import path from "node:path";
-import type { AgentRecord, AgentRole, ArtifactRecord, ChatAttachmentInput, ChatAttachmentSummary, NativeMessageLocator, NativeSessionReference, Provider, RoleDefinition, RoleKind, TeamRecord } from "./types.js";
+import type { AgentRecord, AgentRole, ArtifactRecord, ChatAttachmentInput, ChatAttachmentSummary, ConversationNotice, NativeMessageLocator, NativeSessionReference, Provider, RoleDefinition, RoleKind, TeamRecord } from "./types.js";
 import { canAssignRoleToAgent, modelForRole } from "./roles.js";
 import { initializeStoreSchema } from "./store-schema.js";
 
@@ -309,6 +309,30 @@ export class AgentStore {
         sessionId: row.session_id, workspace: row.workspace, createdAt: row.created_at }));
   }
 
+  recordCodexHistoryReset(agentId: string, previousSessionId: string, sessionId: string, text: string, createdAt: string): boolean {
+    const recorded = this.db.transaction(() => {
+      const agent = this.getAgent(agentId);
+      if (!agent || agent.provider !== "codex"
+        || (agent.providerConversationId !== previousSessionId && agent.providerConversationId !== sessionId)) return false;
+      this.db.prepare("DELETE FROM native_agent_sessions WHERE agent_id = ? AND session_id = ? AND session_id <> ?")
+        .run(agentId, previousSessionId, sessionId);
+      this.recordNativeSession(agentId, agent.provider, sessionId, agent.workspace);
+      this.db.prepare("UPDATE agents SET conversation_id = ? WHERE id = ?").run(sessionId, agentId);
+      this.db.prepare(`INSERT OR IGNORE INTO conversation_notices (agent_id, session_id, text, created_at)
+        VALUES (?, ?, ?, ?)`).run(agentId, sessionId, text, createdAt);
+      return true;
+    })();
+    if (!recorded) return false;
+    this.publish(agentId);
+    return true;
+  }
+
+  conversationNoticesFor(agentId: string): ConversationNotice[] {
+    return (this.db.prepare("SELECT agent_id, session_id, text, created_at FROM conversation_notices WHERE agent_id = ? ORDER BY id")
+      .all(agentId) as ConversationNoticeRow[]).map(row => ({ agentId: row.agent_id, sessionId: row.session_id,
+        text: row.text, createdAt: row.created_at }));
+  }
+
   nativeMessageLocatorsPageFor(agentId: string, afterId = 0): { messages: NativeMessageLocator[]; nextCursor: number | null } {
     const peers = this.nativeMessagePeerIds(agentId);
     if (!peers.length) return { messages: [], nextCursor: null };
@@ -557,6 +581,7 @@ interface RoleDefinitionRow { default_provider: Provider | null; role_key: strin
 interface NativeMessageLocatorRow { id: number; message_id: string; sender_id: string; recipient_id: string; session_id: string; created_at: string;
   history_scan_cursor: string | null; history_record_cursor: string | null; history_located: number; }
 interface NativeSessionReferenceRow { id: number; agent_id: string; provider: Provider; session_id: string; workspace: string; created_at: string; }
+interface ConversationNoticeRow { agent_id: string; session_id: string; text: string; created_at: string; }
 interface ChatAttachmentRow { id: string; agent_id: string; name: string; media_type: string; kind: "image" | "document"; size_bytes: number; storage_path: string; extracted_text: string | null; page_count: number; }
 function chatAttachmentFromRow(row: ChatAttachmentRow): ChatAttachmentInput {
   return { id: row.id, agentId: row.agent_id, name: row.name, mediaType: row.media_type, kind: row.kind,
