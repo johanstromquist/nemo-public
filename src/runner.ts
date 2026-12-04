@@ -1411,22 +1411,32 @@ function correlateAntigravityUserInputs(items: NativeHistoryItem[], liveEntries:
     const time = Date.parse(entry.createdAt);
     if (Number.isFinite(time)) candidates.push({ entry, clientMessageId: entry.nativeClientMessageId, time });
   }
-  const used = new Set<string>();
   const result = [...items];
   const inputs = items.map((item, index) => ({ item, index })).filter(({ item }) => item.role === "user" && item.kind === "message"
-    && !item.clientMessageId && !item.delivery && item.createdAtMs !== null)
-    .sort((left, right) => left.item.createdAtMs! - right.item.createdAtMs!);
+    && !item.clientMessageId && !item.delivery && item.createdAtMs !== null);
   for (const { item, index } of inputs) {
-    const matches = candidates.filter(candidate => !used.has(candidate.clientMessageId) && candidate.entry.text === item.text
-      && Math.abs(candidate.time - item.createdAtMs!) <= 5 * 60_000)
-      .sort((left, right) => Math.abs(left.time - item.createdAtMs!) - Math.abs(right.time - item.createdAtMs!));
-    const match = matches[0];
-    if (!match) continue;
-    const clientMessageId = match.clientMessageId;
-    used.add(clientMessageId);
-    result[index] = { ...item, clientMessageId };
+    const nearbyCandidates = candidates.filter(candidate => candidate.entry.text === item.text
+      && Math.abs(candidate.time - item.createdAtMs!) <= 5 * 60_000);
+    const candidate = uniqueClosest(nearbyCandidates, value => Math.abs(value.time - item.createdAtMs!));
+    if (!candidate) continue;
+    const nearbyInputs = inputs.filter(input => input.item.text === item.text
+      && Math.abs(candidate.time - input.item.createdAtMs!) <= 5 * 60_000);
+    const closestInput = uniqueClosest(nearbyInputs, value => Math.abs(candidate.time - value.item.createdAtMs!));
+    if (closestInput?.index === index) result[index] = { ...item, clientMessageId: candidate.clientMessageId };
   }
   return result;
+}
+
+function uniqueClosest<T>(values: T[], distance: (value: T) => number): T | null {
+  let closest: T | null = null;
+  let closestDistance = Number.POSITIVE_INFINITY;
+  let tied = false;
+  for (const value of values) {
+    const currentDistance = distance(value);
+    if (currentDistance < closestDistance) { closest = value; closestDistance = currentDistance; tied = false; }
+    else if (currentDistance === closestDistance) tied = true;
+  }
+  return tied ? null : closest;
 }
 
 function sessionRecoveryTimelineItem(notice: ConversationNotice): ConversationTimelineItem {

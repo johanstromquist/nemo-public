@@ -185,11 +185,18 @@ test("native provider acknowledgement records one direct message without a Nemo 
   } finally { await runner.close(); await rm(root, { recursive: true, force: true }); }
 });
 
-test("Antigravity direct prompt reconciles its native input on history reload", async () => {
+test("Antigravity repeated direct prompts pair the live overlay with the nearest native input on reload", async () => {
   const root = await mkdtemp(path.join(os.tmpdir(), "nemo-antigravity-direct-history-"));
   const sessionId = "agy-direct-history-session";
   let liveSession = false;
-  let history: NativeHistoryItem[] = [];
+  const prompt = "synthetic direct prompt";
+  const olderCreatedAt = new Date(Date.now() - 60_000).toISOString();
+  const history: NativeHistoryItem[] = [
+    ...decodeAntigravityRecord(sessionId, { type: "USER_INPUT", status: "DONE", source: "USER_EXPLICIT", step_index: 0,
+      created_at: olderCreatedAt, content: prompt }),
+    ...decodeAntigravityRecord(sessionId, { type: "PLANNER_RESPONSE", status: "DONE", source: "MODEL", step_index: 1,
+      created_at: new Date(Date.parse(olderCreatedAt) + 1).toISOString(), content: "synthetic older assistant reply" }),
+  ];
   let finish!: (result: TurnResult) => void;
   const completion = new Promise<TurnResult>(resolve => { finish = resolve; });
   const runtime: RuntimeAdapter = {
@@ -198,11 +205,11 @@ test("Antigravity direct prompt reconciles its native input on history reload", 
     async openSession() { liveSession = true; return "idle"; },
     async submitMessage(_agentId, text, _onToolCall, clientMessageId) {
       const createdAt = new Date().toISOString();
-      history = [
-        ...decodeAntigravityRecord(sessionId, { type: "USER_INPUT", status: "DONE", source: "USER_EXPLICIT", step_index: 0, created_at: createdAt, content: text }),
-        ...decodeAntigravityRecord(sessionId, { type: "PLANNER_RESPONSE", status: "DONE", source: "MODEL", step_index: 1,
+      history.push(
+        ...decodeAntigravityRecord(sessionId, { type: "USER_INPUT", status: "DONE", source: "USER_EXPLICIT", step_index: 2, created_at: createdAt, content: text }),
+        ...decodeAntigravityRecord(sessionId, { type: "PLANNER_RESPONSE", status: "DONE", source: "MODEL", step_index: 3,
           created_at: new Date(Date.parse(createdAt) + 1).toISOString(), content: "synthetic assistant reply" }),
-      ];
+      );
       return { clientMessageId: clientMessageId!, nativeSessionId: sessionId, completion };
     },
     async readHistoryPage() { return { items: history, nextCursor: null }; },
@@ -218,7 +225,7 @@ test("Antigravity direct prompt reconciles its native input on history reload", 
     await runner.start();
     const agent = runner.store.createAgent({ id: "agy-direct-agent", name: "Antigravity direct", provider: "antigravity", role: "master", teamId: null,
       workspace: root, providerConversationId: sessionId, permissionProfile: "command" });
-    await runner.talkToAgent(agent.id, "synthetic direct prompt");
+    const accepted = await runner.talkToAgent(agent.id, prompt);
     finish({ turnId: "agy-direct-turn", conversationId: sessionId, text: "synthetic assistant reply", usage: null,
       plan: { available: false, reason: "not reported", status: null, utilizationPercent: null, updatedAt: null, windows: [] },
       guardEvidence: { evaluations: 0, denials: 0, failures: 0 }, exitCode: 0 });
@@ -226,10 +233,18 @@ test("Antigravity direct prompt reconciles its native input on history reload", 
 
     const reloaded = await runner.conversationHistoryPage(agent.id);
     assert.deepEqual(reloaded.items.map(item => item.kind === "entry" ? { role: item.entry.role, text: item.entry.text } : null), [
-      { role: "user", text: "synthetic direct prompt" }, { role: "assistant", text: "synthetic assistant reply" },
+      { role: "user", text: prompt }, { role: "assistant", text: "synthetic older assistant reply" },
+      { role: "user", text: prompt }, { role: "assistant", text: "synthetic assistant reply" },
     ]);
-    assert.equal(reloaded.items.filter(item => item.kind === "entry" && item.entry.role === "user" && item.entry.text === "synthetic direct prompt").length, 1);
+    assert.equal(reloaded.items.filter(item => item.kind === "entry" && item.entry.role === "user" && item.entry.text === prompt).length, 2);
+    const olderNative = reloaded.items.find(item => item.kind === "entry" && item.entry.nativeId === `antigravity:user:${sessionId}:0`);
+    const currentNative = reloaded.items.find(item => item.kind === "entry" && item.entry.nativeId === `antigravity:user:${sessionId}:2`);
+    assert.equal(olderNative?.kind, "entry");
+    assert.equal(currentNative?.kind, "entry");
+    assert.notEqual(olderNative?.entry.nativeClientMessageId, accepted.nativeClientMessageId);
+    assert.equal(currentNative?.entry.nativeClientMessageId, accepted.nativeClientMessageId);
     assert.equal(reloaded.items.filter(item => item.kind === "entry" && item.entry.role === "assistant" && item.entry.text === "synthetic assistant reply").length, 1);
+    assert.equal(reloaded.items.filter(item => item.kind === "entry" && item.entry.role === "assistant" && item.entry.text === "synthetic older assistant reply").length, 1);
   } finally { await runner.close(); await rm(root, { recursive: true, force: true }); }
 });
 
