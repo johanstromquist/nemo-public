@@ -57,6 +57,7 @@ const HISTORY_CHUNK_BYTES = 8_192;
 const HISTORY_PROGRESS_MAX_STATES = 16;
 const HISTORY_PROGRESS_TTL_MS = 5 * 60_000;
 const historyProgress = new Map<string, { state: HistoryProgressState; touchedAt: number }>();
+const historyProgressRequests = new Map<string, Promise<JsonlHistoryRead>>();
 
 class OversizedHistoryRecordError extends Error {
   constructor() {
@@ -70,7 +71,22 @@ class PhysicalHistoryScanLimitError extends Error {
 }
 
 /** Reads backward under separate logical and physical page budgets without skipping a row. */
-export async function readJsonlHistoryPage(options: JsonlReaderOptions): Promise<JsonlHistoryRead> {
+export function readJsonlHistoryPage(options: JsonlReaderOptions): Promise<JsonlHistoryRead> {
+  const cursor = options.cursor;
+  if (!cursor?.startsWith("hp:")) return readJsonlHistoryPageInternal(options);
+  const existing = historyProgressRequests.get(cursor);
+  if (existing) return existing;
+  if (historyProgressRequests.size >= HISTORY_PROGRESS_MAX_STATES) {
+    return Promise.reject(new Error("Too many native history continuations are being read at once."));
+  }
+  const request = readJsonlHistoryPageInternal(options);
+  historyProgressRequests.set(cursor, request);
+  const clear = () => { if (historyProgressRequests.get(cursor) === request) historyProgressRequests.delete(cursor); };
+  void request.then(clear, clear);
+  return request;
+}
+
+async function readJsonlHistoryPageInternal(options: JsonlReaderOptions): Promise<JsonlHistoryRead> {
   const { file, provider, sessionId, cursor, pageSize, decode } = options;
   validatePageSize(pageSize);
   const started = performance.now();

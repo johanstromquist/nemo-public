@@ -585,7 +585,15 @@ test("large attachment records use the stripped logical budget and preserve page
     let progressPages = 0;
     let totalPages = 0;
     do {
-      const page = await readJsonlHistoryPage({ file, provider: "claude", sessionId, cursor, pageSize: 1, decode });
+      const readPage = () => readJsonlHistoryPage({ file, provider: "claude", sessionId, cursor, pageSize: 1, decode });
+      let page: Awaited<ReturnType<typeof readJsonlHistoryPage>>;
+      if (cursor?.startsWith("hp:")) {
+        const [first, duplicate] = await Promise.all([readPage(), readPage()]);
+        assert.deepEqual(duplicate.items, first.items);
+        assert.equal(duplicate.nextCursor, first.nextCursor);
+        assert.equal(duplicate.bytesRead, first.bytesRead);
+        page = first;
+      } else page = await readPage();
       totalPages++;
       assert.ok(page.bytesRead <= 1024 * 1024);
       assert.ok(page.items.length <= 1);
