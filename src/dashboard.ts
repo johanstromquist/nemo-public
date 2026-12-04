@@ -15,6 +15,7 @@ import { redactSecretShaped } from "./provider/diagnostics.js";
 import { MAX_MESSAGE_LENGTH } from "./message-limits.js";
 import { fullModelId, setupConfirmationsMatch, setupRolesReady } from "./setup-wizard.js";
 import { MAX_PDF_BYTES } from "./chat-attachments.js";
+import type { RoleDefinition } from "./types.js";
 
 const MAX_REQUEST_BYTES = 256 * 1024;
 const here = path.dirname(fileURLToPath(import.meta.url));
@@ -371,8 +372,10 @@ export class NemoDashboard {
         if (url.pathname === "/api/roles") {
           const role = roleInput(body);
           if (!role.key || !role.name) { this.fail(response, 400, "Custom role name is required."); return; }
+          const previous = this.runner.store.getRoleDefinition(role.key);
           await validateRoleEfforts(this.runner, role, role.key);
-          const saved = this.runner.store.saveCustomRole(role);
+          const effortResets = await roleModelEffortFallbacks(this.runner, role, previous);
+          const saved = this.runner.store.saveCustomRole(role, effortResets);
           this.json(response, 201, saved); return;
         }
         // POST /api/roles/:key updates a custom role or an editable built-in role.
@@ -382,10 +385,13 @@ export class NemoDashboard {
           if (!current) { this.fail(response, 404, "Role was not found."); return; }
           const values = roleInput(body);
           await validateRoleEfforts(this.runner, values, current.key);
+          const savedValues = { ...values, key: current.key };
+          const effortResets = await roleModelEffortFallbacks(this.runner, savedValues, current);
           const saved = current.kind === "custom-worker"
-            ? this.runner.store.saveCustomRole({ ...values, key: current.key, name: values.name || current.name })
+            ? this.runner.store.saveCustomRole({ ...values, key: current.key, name: values.name || current.name }, effortResets)
             : this.runner.store.updateBuiltinRole({ key: current.key, claudeModel: values.claudeModel, codexModel: values.codexModel,
-              claudeEffort: values.claudeEffort, codexEffort: values.codexEffort, instructions: values.instructions, ...(values.defaultProvider ? { defaultProvider: values.defaultProvider } : {}) });
+              claudeEffort: values.claudeEffort, codexEffort: values.codexEffort, instructions: values.instructions,
+              ...(values.defaultProvider ? { defaultProvider: values.defaultProvider } : {}) }, effortResets);
           this.json(response, 200, saved); return;
         }
         // POST /api/agents creates a lead or worker and submits its required initial task.
@@ -747,6 +753,27 @@ async function validateRoleEfforts(runner: NemoRunner, role: ReturnType<typeof r
       }
     }
   }
+}
+
+async function roleModelEffortFallbacks(runner: NemoRunner, role: ReturnType<typeof roleInput>, previous: RoleDefinition | undefined): Promise<Map<string, string | null>> {
+  const resets = new Map<string, string | null>();
+  if (!previous) return resets;
+  for (const [provider, model, priorModel, effort] of [
+    ["claude", role.claudeModel, previous.claudeModel, role.claudeEffort],
+    ["codex", role.codexModel, previous.codexModel, role.codexEffort],
+  ] as const) {
+    const affectedAgents = runner.store.listAgents().filter(item => item.assignedRole === role.key && item.provider === provider
+      && !item.modelOverride && item.effortOverride && item.effort);
+    if (!affectedAgents.length) continue;
+    if ((priorModel ?? "").trim() === model.trim()) continue;
+    if (!await effectiveModelsDiffer(runner, provider, priorModel || null, model || null)) continue;
+    for (const agent of affectedAgents) {
+      if (await supportsEffort(runner, provider, model || null, agent.effort!)) continue;
+      const fallback = effort && await supportsEffort(runner, provider, model || null, effort) ? effort : null;
+      resets.set(agent.id, fallback);
+    }
+  }
+  return resets;
 }
 
 function safeDashboardFailure(error: unknown): string {

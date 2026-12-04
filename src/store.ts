@@ -158,7 +158,8 @@ export class AgentStore {
     this.publish();
   }
 
-  saveCustomRole(role: Pick<RoleDefinition, "key" | "name" | "claudeModel" | "codexModel" | "instructions"> & Partial<Pick<RoleDefinition, "claudeEffort" | "codexEffort">>): RoleDefinition {
+  saveCustomRole(role: Pick<RoleDefinition, "key" | "name" | "claudeModel" | "codexModel" | "instructions"> & Partial<Pick<RoleDefinition, "claudeEffort" | "codexEffort">>,
+    effortResets: ReadonlyMap<string, string | null> = new Map()): RoleDefinition {
     const saved = this.batch(() => this.db.transaction(() => {
     const current = this.getRoleDefinition(role.key);
     this.db.prepare(`INSERT INTO role_definitions (role_key, name, kind, claude_model, codex_model, claude_effort, codex_effort, instructions, built_in)
@@ -168,7 +169,7 @@ export class AgentStore {
         instructions = excluded.instructions WHERE role_definitions.built_in = 0`).run({ ...role, claudeEffort: role.claudeEffort ?? "", codexEffort: role.codexEffort ?? "" });
     const saved = this.getRoleDefinition(role.key);
     if (!saved || saved.kind !== "custom-worker") throw new Error("Role key is reserved for a built-in role.");
-    if (current) this.propagateRoleModels(saved);
+    if (current) this.propagateRoleModels(saved, effortResets);
     return saved;
     })());
     this.publish();
@@ -185,7 +186,8 @@ export class AgentStore {
     this.publish();
   }
 
-  updateBuiltinRole(role: Pick<RoleDefinition, "key" | "claudeModel" | "codexModel" | "instructions" | "defaultProvider"> & Partial<Pick<RoleDefinition, "claudeEffort" | "codexEffort">>): RoleDefinition {
+  updateBuiltinRole(role: Pick<RoleDefinition, "key" | "claudeModel" | "codexModel" | "instructions" | "defaultProvider"> & Partial<Pick<RoleDefinition, "claudeEffort" | "codexEffort">>,
+    effortResets: ReadonlyMap<string, string | null> = new Map()): RoleDefinition {
     const saved = this.batch(() => this.db.transaction(() => {
       const result = this.db.prepare(`UPDATE role_definitions SET claude_model = @claudeModel, codex_model = @codexModel, claude_effort = @claudeEffort, codex_effort = @codexEffort, instructions = @instructions, default_provider = CASE COALESCE(@defaultProvider, default_provider)
           WHEN 'claude' THEN CASE WHEN @claudeModel <> '' THEN 'claude' END
@@ -193,20 +195,23 @@ export class AgentStore {
         .run({ ...role, claudeEffort: role.claudeEffort ?? "", codexEffort: role.codexEffort ?? "", defaultProvider: role.defaultProvider ?? null });
       if (result.changes !== 1) throw new Error("Built-in role was not found.");
       const saved = this.getRoleDefinition(role.key)!;
-      this.propagateRoleModels(saved);
+      this.propagateRoleModels(saved, effortResets);
       return saved;
     })());
     this.publish();
     return saved;
   }
 
-  private propagateRoleModels(role: RoleDefinition): void {
+  private propagateRoleModels(role: RoleDefinition, effortResets: ReadonlyMap<string, string | null> = new Map()): void {
     for (const [provider, model] of [["claude", role.claudeModel], ["codex", role.codexModel]] as const) {
       this.db.prepare("UPDATE agents SET model = ? WHERE assigned_role = ? AND provider = ? AND model_override = 0")
         .run(model.trim() || null, role.key, provider);
       this.db.prepare("UPDATE agents SET effort = ? WHERE assigned_role = ? AND provider = ? AND effort_override = 0")
         .run(effortForRole(provider, role), role.key, provider);
     }
+    const resetAgentEffort = this.db.prepare(`UPDATE agents SET effort = ?, effort_override = 0
+      WHERE id = ? AND assigned_role = ? AND model_override = 0 AND effort_override = 1`);
+    for (const [agentId, effort] of effortResets) resetAgentEffort.run(effort, agentId, role.key);
   }
 
   setTeamLead(teamId: string, agentId: string): void {

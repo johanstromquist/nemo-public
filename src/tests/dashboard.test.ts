@@ -579,6 +579,15 @@ test("effort API validates harness choices and persists role inheritance and age
     });
     assert.equal(roleReset.status, 200, await roleReset.clone().text());
     assert.deepEqual([runner.store.getAgent(roleResetAgent.id)?.effort, runner.store.getAgent(roleResetAgent.id)?.effortOverride], [null, false]);
+
+    await updateRole("codex-effort", "high");
+    const roleModelResetAgent = runner.store.createAgent({ id: "effort-role-model-reset", name: "Effort role model reset", provider: "codex", role: "worker", teamId: null,
+      assignedRole: "default-worker", workspace: root, providerConversationId: null, permissionProfile: "command", model: "codex-effort", modelOverride: false,
+      effort: "high", effortOverride: true });
+    const roleModelChanged = await updateRole("codex-no-effort", "");
+    assert.equal(roleModelChanged.status, 200, await roleModelChanged.clone().text());
+    assert.deepEqual([runner.store.getAgent(roleModelResetAgent.id)?.model, runner.store.getAgent(roleModelResetAgent.id)?.modelOverride,
+      runner.store.getAgent(roleModelResetAgent.id)?.effort, runner.store.getAgent(roleModelResetAgent.id)?.effortOverride], ["codex-no-effort", false, null, false]);
   } finally {
     await dashboard.close();
     await runner.close();
