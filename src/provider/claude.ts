@@ -12,6 +12,7 @@ import { readFile } from "node:fs/promises";
 import type { ChatAttachmentInput } from "../types.js";
 import { parseClaudeModelCatalog } from "./model-catalog.js";
 import type { ProviderModelCatalog } from "../types.js";
+import { claudeDocumentInputBlock } from "./native-message.js";
 import { renderToolCallUpdate } from "../tool-call.js";
 import { claudeTranscriptPath, readClaudeHistoryPage, type NativeHistoryPage } from "./history.js";
 
@@ -206,7 +207,7 @@ export class ClaudeRuntime implements RuntimeAdapter {
         const data = (await readFile(attachment.storagePath)).toString("base64");
         content.push({ type: "document", source: { type: "base64", media_type: "application/pdf", data } });
       } else if (attachment.extractedText) {
-        content.push({ type: "text", text: `Attached document: ${attachment.name}\n${attachment.extractedText}` });
+        content.push({ type: "text", text: claudeDocumentInputBlock(attachment) });
       }
     }
     const input: SDKUserMessage = { type: "user", message: { role: "user", content }, parent_tool_use_id: null, uuid: id };

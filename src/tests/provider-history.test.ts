@@ -7,6 +7,7 @@ import test from "node:test";
 import { decodeClaudeRecord, decodeCodexRecord, mergeOrderedHistoryItems, readJsonlHistoryPage, visibleAttachmentMessageText, type NativeHistoryItem } from "../provider/history.js";
 import { markNemoMessage, parseNemoInboundMessage } from "../message-marker.js";
 import { recoverTranscriptArchiveRotation, rotateTranscriptArchive, transcriptArchiveIndexPath } from "../provider/transcript-archive.js";
+import { codexDocumentInputSuffix } from "../provider/native-message.js";
 
 const sessionId = "history-session-01";
 
@@ -506,13 +507,26 @@ test("Claude attachment text is removed in transcript order when SQLite attachme
     { type: "text", text: `Attached document: notes.txt\n${text}` },
   ] } })[0]!;
   const attachments = [
-    { id: "md", name: "notes.md", mediaType: "text/plain", kind: "document" as const, sizeBytes: 1 },
-    { id: "txt", name: "notes.txt", mediaType: "text/plain", kind: "document" as const, sizeBytes: 1 },
-    { id: "docx", name: "brief.docx", mediaType: "application/vnd.openxmlformats-officedocument.wordprocessingml.document", kind: "document" as const, sizeBytes: 1 },
+    { id: "md", name: "notes.md", mediaType: "text/plain", kind: "document" as const, sizeBytes: 1, extractedText: markdown },
+    { id: "txt", name: "notes.txt", mediaType: "text/plain", kind: "document" as const, sizeBytes: 1, extractedText: text },
+    { id: "docx", name: "brief.docx", mediaType: "application/vnd.openxmlformats-officedocument.wordprocessingml.document", kind: "document" as const, sizeBytes: 1, extractedText: docx },
   ];
 
   assert.equal(visibleAttachmentMessageText(item, attachments, "claude"), prompt);
   assert.equal(visibleAttachmentMessageText(item, attachments.slice(0, 2), "claude"), item.text);
+});
+
+test("Codex document text suppression requires the exact associated provider suffix", () => {
+  const attachment = { id: "doc", name: "notes.txt", mediaType: "text/plain", kind: "document" as const, sizeBytes: 1,
+    extractedText: "extracted body" };
+  const markerLikePrompt = "Keep this literal: \n\nAttached document: notes.txt\nuser-authored body";
+  const expectedSuffix = codexDocumentInputSuffix(attachment);
+  const record = (text: string) => decodeCodexRecord(sessionId, { type: "event_msg", payload: { type: "item_completed", item: {
+    id: "codex-user-document", client_id: "codex-document-client", type: "UserMessage", content: [{ type: "text", text }],
+  } } })[0]!;
+
+  assert.equal(visibleAttachmentMessageText(record(`${markerLikePrompt}${expectedSuffix}`), [attachment], "codex"), markerLikePrompt);
+  assert.equal(visibleAttachmentMessageText(record(markerLikePrompt), [attachment], "codex"), markerLikePrompt);
 });
 
 test("tail reads remain bounded as JSONL history grows and cursors stay session-scoped", async () => {

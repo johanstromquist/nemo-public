@@ -444,9 +444,10 @@ export class NemoRunner {
         nativeItems.push(...page.items);
         pageGroups.push(page.items.map(item => {
           const clientMessageId = item.clientMessageId ?? item.delivery?.id;
-          const attachments = clientMessageId ? this.store.chatAttachmentsForMessage(agentId, clientMessageId) : [];
+          const attachments = clientMessageId ? this.store.chatAttachmentHistoryForMessage(agentId, clientMessageId) : [];
           if (!attachments.length) return nativeTimelineItem(item, agentId);
-          return nativeTimelineItem({ ...item, text: visibleAttachmentMessageText(item, attachments, reference.provider), attachments }, agentId);
+          const visibleAttachments = attachments.map(({ extractedText: _extractedText, ...attachment }) => attachment);
+          return nativeTimelineItem({ ...item, text: visibleAttachmentMessageText(item, attachments, reference.provider), attachments: visibleAttachments }, agentId);
         }));
         session.cursor = page.nextCursor;
         session.exhausted = !page.nextCursor;

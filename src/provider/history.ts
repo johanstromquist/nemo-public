@@ -8,10 +8,11 @@ import { renderToolCallUpdate } from "../tool-call.js";
 import { sanitizeToolCallData } from "../tool-call-data.js";
 import { parseNemoInboundMessage, type NemoMessageMarker } from "../message-marker.js";
 import type { ChatAttachmentSummary, NativeHistoryItem, NativeHistoryPage, Provider, ToolCallRecord, ToolCallUpdate } from "../types.js";
+import { claudeDocumentInputBlock, codexDocumentInputSuffix } from "./native-message.js";
 
 export type { NativeHistoryItem, NativeHistoryPage } from "../types.js";
 
-export function visibleAttachmentMessageText(item: NativeHistoryItem, attachments: ChatAttachmentSummary[], provider: Provider): string {
+export function visibleAttachmentMessageText(item: NativeHistoryItem, attachments: Array<ChatAttachmentSummary & { extractedText: string | null }>, provider: Provider): string {
   const documents = attachments.filter(attachment => attachment.kind === "document"
     && (provider === "codex" || attachment.mediaType !== "application/pdf"));
   if (!documents.length) return item.text;
@@ -19,7 +20,8 @@ export function visibleAttachmentMessageText(item: NativeHistoryItem, attachment
   if (provider === "claude" && item.providerDocumentBlocks?.length) {
     const remainingAttachments = [...documents];
     for (const block of [...item.providerDocumentBlocks].reverse()) {
-      const attachmentIndex = remainingAttachments.findIndex(attachment => attachment.name === block.name);
+      const attachmentIndex = remainingAttachments.findIndex(attachment => attachment.name === block.name && attachment.extractedText
+        && block.text === redactSecretShaped(claudeDocumentInputBlock(attachment)));
       if (attachmentIndex < 0 || !text.endsWith(block.text)) return item.text;
       text = text.slice(0, -block.text.length);
       remainingAttachments.splice(attachmentIndex, 1);
@@ -27,10 +29,12 @@ export function visibleAttachmentMessageText(item: NativeHistoryItem, attachment
     return text;
   }
   if (provider === "codex") {
-    for (const attachment of [...documents].reverse()) {
-      const marker = `\n\nAttached document: ${attachment.name}\n`;
-      const index = text.lastIndexOf(marker);
-      if (index >= 0) text = text.slice(0, index);
+    const remainingAttachments = documents.filter(attachment => attachment.extractedText);
+    while (remainingAttachments.length) {
+      const attachmentIndex = remainingAttachments.findIndex(attachment => text.endsWith(redactSecretShaped(codexDocumentInputSuffix(attachment))));
+      if (attachmentIndex < 0) return item.text;
+      text = text.slice(0, -redactSecretShaped(codexDocumentInputSuffix(remainingAttachments[attachmentIndex]!)).length);
+      remainingAttachments.splice(attachmentIndex, 1);
     }
   }
   return text;

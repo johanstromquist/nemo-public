@@ -14,9 +14,17 @@ export interface CodexQueueSubmission {
   params: { threadId: string; clientUserMessageId: string; input: Array<{ type: "text"; text: string; text_elements: [] } | { type: "localImage"; path: string }> };
 }
 
+export function claudeDocumentInputBlock(attachment: Pick<ChatAttachmentInput, "name" | "extractedText">): string {
+  return `Attached document: ${attachment.name}\n${attachment.extractedText ?? ""}`;
+}
+
+export function codexDocumentInputSuffix(attachment: Pick<ChatAttachmentInput, "name" | "extractedText">): string {
+  return `\n\nAttached document: ${attachment.name}\n${attachment.extractedText ?? ""}`;
+}
+
 export function codexQueueSubmission(threadId: string, text: string, clientMessageId: string = randomUUID(), attachments: ChatAttachmentInput[] = []): CodexQueueSubmission {
   const documentText = attachments.filter(item => item.kind === "document" && item.extractedText)
-    .map(item => `\n\nAttached document: ${item.name}\n${item.extractedText}`).join("");
+    .map(codexDocumentInputSuffix).join("");
   const input: CodexQueueSubmission["params"]["input"] = [];
   const prompt = `${text}${documentText}`;
   if (prompt) input.push({ type: "text", text: prompt, text_elements: [] });

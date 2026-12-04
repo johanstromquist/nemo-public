@@ -497,9 +497,15 @@ export class AgentStore {
   }
 
   chatAttachmentsForMessage(agentId: string, clientMessageId: string): ChatAttachmentSummary[] {
-    return (this.db.prepare(`SELECT id, agent_id, name, media_type, kind, size_bytes, storage_path, extracted_text, page_count
-      FROM chat_attachments WHERE agent_id = ? AND client_message_id = ? ORDER BY created_at, id`).all(agentId, clientMessageId) as ChatAttachmentRow[])
-      .map(row => chatAttachmentSummary(chatAttachmentFromRow(row)));
+    return this.chatAttachmentHistoryForMessage(agentId, clientMessageId).map(({ extractedText: _extractedText, ...attachment }) => attachment);
+  }
+
+  chatAttachmentHistoryForMessage(agentId: string, clientMessageId: string): Array<ChatAttachmentSummary & { extractedText: string | null }> {
+    const rows = this.db.prepare(`SELECT id, name, media_type, kind, size_bytes, extracted_text
+      FROM chat_attachments WHERE agent_id = ? AND client_message_id = ? ORDER BY created_at, id`)
+      .all(agentId, clientMessageId) as Array<Pick<ChatAttachmentRow, "id" | "name" | "media_type" | "kind" | "size_bytes" | "extracted_text">>;
+    return rows.map(row => ({ id: row.id, name: row.name, mediaType: row.media_type, kind: row.kind, sizeBytes: row.size_bytes,
+      extractedText: row.extracted_text }));
   }
 
   getChatAttachment(id: string): ChatAttachmentInput | undefined {
