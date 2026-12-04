@@ -35,7 +35,7 @@ export async function validateChatAttachment(name: string, bytes: Uint8Array, pr
   if (extension === "pdf") {
     if (bytes.byteLength > MAX_PDF_BYTES) throw new Error("PDFs can be up to 32 MB.");
     if (!startsWith(bytes, "%PDF-")) throw new Error("The PDF file is malformed.");
-    const document = await getDocument({ data: bytes.slice(), useSystemFonts: true }).promise;
+    const document = await getDocument({ data: Uint8Array.from(bytes), useSystemFonts: true }).promise;
     try {
       if (document.numPages > MAX_PDF_PAGES) throw new Error("PDFs can have up to 100 pages.");
       if (provider === "claude") return { kind: "document", mediaType: "application/pdf", extractedText: null, pageCount: document.numPages };

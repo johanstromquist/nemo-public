@@ -59,6 +59,7 @@ const HISTORY_CHUNK_BYTES = 8_192;
 const HISTORY_PROGRESS_MAX_STATES = 16;
 const HISTORY_PROGRESS_TTL_MS = 5 * 60_000;
 const historyProgress = new Map<string, { state: HistoryProgressState; touchedAt: number }>();
+const activeHistoryProgress = new Set<string>();
 const historyDecoderKeys = new WeakMap<RecordDecoder, number>();
 let nextHistoryDecoderKey = 1;
 const historyProgressRequests = new Map<string, {
@@ -139,6 +140,7 @@ async function readJsonlHistoryPageInternal(options: JsonlReaderOptions): Promis
     let partial: HistoryCursor["partial"];
     if (cursor?.startsWith("hp:")) {
       activeProgress = getProgress(cursor, provider, sessionId, absoluteFile, fileSize, options.decoderKey!);
+      activeHistoryProgress.add(activeProgress.id);
       boundary = activeProgress.state.continuationOffset;
     } else if (cursor) {
       const state = decodeCursor(cursor, provider, sessionId, fileSize);
@@ -150,6 +152,7 @@ async function readJsonlHistoryPageInternal(options: JsonlReaderOptions): Promis
           scanOffset: partial.lineEnd, rowStart: boundary, parseOffset: boundary, parser: new StreamingJsonLineParser(HISTORY_READ_BUDGET_BYTES),
           partialItemCount: partial.itemCount, continuationOffset: boundary,
         });
+        activeHistoryProgress.add(activeProgress.id);
       }
     }
 
@@ -206,6 +209,7 @@ async function readJsonlHistoryPageInternal(options: JsonlReaderOptions): Promis
         provider, sessionId, file: absoluteFile, fileSize, decoderKey: options.decoderKey!, phase: "locate", rowEnd, scanOffset: rowEnd,
         rowStart: null, parseOffset: 0, parser: null, continuationOffset: boundary,
       });
+      activeHistoryProgress.add(activeProgress.id);
       const completed = await advanceProgress(activeProgress.state, readAt, () => HISTORY_PHYSICAL_SCAN_BUDGET_BYTES - bytesRead,
         scanCacheBuffer ? { buffer: scanCacheBuffer, offset: scanCacheOffset } : undefined);
       if (!completed) {
@@ -242,6 +246,7 @@ async function readJsonlHistoryPageInternal(options: JsonlReaderOptions): Promis
     if (activeProgress) deleteProgress(activeProgress.id);
     throw error;
   } finally {
+    if (activeProgress) activeHistoryProgress.delete(activeProgress.id);
     await handle.close();
   }
 }
@@ -269,7 +274,12 @@ function cursorBeforeRecord(provider: Provider, sessionId: string, offset: numbe
 
 function createProgress(file: string, fileSize: number, state: HistoryProgressState): { id: string; state: HistoryProgressState } {
   pruneProgress();
-  if (historyProgress.size >= HISTORY_PROGRESS_MAX_STATES) throw new Error("Too many native history pages are waiting for large-record continuation.");
+  while (historyProgress.size >= HISTORY_PROGRESS_MAX_STATES) {
+    const abandoned = [...historyProgress.entries()].filter(([id]) => !activeHistoryProgress.has(id))
+      .sort((left, right) => left[1].touchedAt - right[1].touchedAt)[0];
+    if (!abandoned) throw new Error("Too many native history scans are active to open another continuation.");
+    historyProgress.delete(abandoned[0]);
+  }
   const id = randomUUID();
   historyProgress.set(id, { state, touchedAt: Date.now() });
   return { id, state: { ...state, file, fileSize } };
@@ -291,7 +301,8 @@ function getProgress(cursor: string, provider: Provider, sessionId: string, file
 function assertProgressContext(cursor: string, provider: Provider, sessionId: string, file: string, decoderKey: string): void {
   const match = /^hp:([0-9a-f-]{36})$/.exec(cursor);
   const stored = match ? historyProgress.get(match[1]!) : undefined;
-  if (!stored || stored.state.provider !== provider || stored.state.sessionId !== sessionId || stored.state.file !== file
+  if (!stored) throw new Error("Native history continuation cursor is invalid or expired. Reload history and retry.");
+  if (stored.state.provider !== provider || stored.state.sessionId !== sessionId || stored.state.file !== file
     || stored.state.decoderKey !== decoderKey) {
     throw new Error("Native history continuation cursor does not belong to this request.");
   }
@@ -305,16 +316,22 @@ function historyDecoderKey(decode: RecordDecoder): string {
 
 function touchProgress(id: string, state: HistoryProgressState): string {
   historyProgress.delete(id);
+  activeHistoryProgress.delete(id);
   const nextId = randomUUID();
   historyProgress.set(nextId, { state, touchedAt: Date.now() });
   return `hp:${nextId}`;
 }
 
-function deleteProgress(id: string): void { historyProgress.delete(id); }
+function deleteProgress(id: string): void {
+  historyProgress.delete(id);
+  activeHistoryProgress.delete(id);
+}
 
 function pruneProgress(): void {
   const cutoff = Date.now() - HISTORY_PROGRESS_TTL_MS;
-  for (const [id, value] of historyProgress) if (value.touchedAt < cutoff) historyProgress.delete(id);
+  for (const [id, value] of historyProgress) {
+    if (!activeHistoryProgress.has(id) && value.touchedAt < cutoff) historyProgress.delete(id);
+  }
 }
 
 async function advanceProgress(state: HistoryProgressState, readAt: (position: number, length: number) => Promise<Buffer>,
@@ -412,6 +429,7 @@ export function decodeClaudeRecord(sessionId: string, raw: unknown): NativeHisto
   }
   if (type !== "user" && type !== "assistant" && type !== "system") return [];
   const message = asRecord(row.message);
+  if (type === "user" && isImageDocumentCompanion(row, message)) return [];
   if (type === "system") {
     return message.subtype === "compact_boundary" || row.subtype === "compact_boundary"
       ? [{ id: `claude:message:${uuid}`, sessionId, role: "system", kind: "message", text: "Context compacted", createdAtMs, toolCall: null }]
@@ -748,6 +766,14 @@ function isJsonSpace(value: number): boolean { return value === 0x20 || value ==
 
 function isEligibleInboundRecord(row: Record<string, unknown>): boolean {
   return row.isSidechain !== true && row.isMeta !== true && row.isVisibleInTranscriptOnly !== true;
+}
+
+function isImageDocumentCompanion(row: Record<string, unknown>, message: Record<string, unknown>): boolean {
+  if (row.isMeta !== true || row.turnCompanion !== true || !Array.isArray(message.content)) return false;
+  return message.content.some(value => {
+    const text = typeof value === "string" ? value : asRecord(value).type === "text" ? asRecord(value).text : undefined;
+    return typeof text === "string" && /^\[(?:Image|Document): source: (?:\/|[A-Za-z]:[\\/])/.test(text);
+  });
 }
 
 function codexToolUpdate(callId: string, type: string, item: Record<string, unknown>, eventType: string): ToolCallUpdate | null {

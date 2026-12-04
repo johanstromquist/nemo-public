@@ -458,6 +458,20 @@ test("Codex marked delivery binds to the persisted client id, not the provider i
   assert.equal(assistantEcho.text, marked);
 });
 
+test("Claude image and document companion rows do not expose provider-local paths", () => {
+  for (const [label, companion] of [
+    ["image", "[Image: source: /private/tmp/claude-session/images/1.jpg]"],
+    ["document", "[Document: source: /private/tmp/claude-session/files/brief.pdf]"],
+  ]) {
+    const hidden = decodeClaudeRecord(sessionId, { type: "user", uuid: `companion-${label}`, isMeta: true, turnCompanion: true,
+      message: { content: [{ type: "text", text: companion }] } });
+    assert.deepEqual(hidden, []);
+    const ordinary = decodeClaudeRecord(sessionId, { type: "user", uuid: `ordinary-${label}`,
+      message: { content: [{ type: "text", text: `Visible ${label} message` }] } });
+    assert.equal(ordinary[0]!.text, `Visible ${label} message`);
+  }
+});
+
 test("tail reads remain bounded as JSONL history grows and cursors stay session-scoped", async () => {
   const root = await mkdtemp(path.join(os.tmpdir(), "nemo-history-scale-"));
   const file = path.join(root, "session.jsonl");
@@ -619,6 +633,59 @@ test("large attachment records resume across changing runner page capacities and
     assert.deepEqual(texts, ["before", "attached image", "after"]);
     assert.ok(progressPages >= 2);
     assert.ok(totalPages >= 5);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("abandoned large-record continuations are reclaimed by LRU while new history remains readable", async () => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "nemo-history-progress-capacity-"));
+  const file = path.join(root, "session.jsonl");
+  try {
+    const row = { type: "user", uuid: "large-image", message: { content: [
+      { type: "text", text: "image attached" },
+      { type: "image", source: { type: "base64", media_type: "image/jpeg", data: "A".repeat(2_500_000) } },
+    ] } };
+    await writeFile(file, `${JSON.stringify(row)}\n`);
+    const decode = (value: unknown) => decodeClaudeRecord(sessionId, value);
+    const cursors: string[] = [];
+    for (let index = 0; index < 16; index++) {
+      const page = await readJsonlHistoryPage({ file, provider: "claude", sessionId, cursor: null, pageSize: 1, decode });
+      assert.equal(page.items.length, 0);
+      assert.ok(page.bytesRead <= 1024 * 1024);
+      assert.match(page.nextCursor ?? "", /^hp:/);
+      cursors.push(page.nextCursor!);
+    }
+    const refreshedLeastRecent = await readJsonlHistoryPage({ file, provider: "claude", sessionId, cursor: cursors[0]!, pageSize: 1, decode });
+    assert.ok(refreshedLeastRecent.nextCursor);
+    assert.ok(refreshedLeastRecent.bytesRead <= 1024 * 1024);
+    const seventeenth = await readJsonlHistoryPage({ file, provider: "claude", sessionId, cursor: null, pageSize: 1, decode });
+    assert.ok(seventeenth.nextCursor);
+    assert.ok(seventeenth.bytesRead <= 1024 * 1024);
+    await assert.rejects(readJsonlHistoryPage({ file, provider: "claude", sessionId, cursor: cursors[1]!, pageSize: 1, decode }),
+      /continuation cursor is invalid or expired/);
+    let cursor: string | null = refreshedLeastRecent.nextCursor!;
+    const continuedItems: NativeHistoryItem[] = [];
+    let continuationPages = 0;
+    while (cursor) {
+      const continued = await readJsonlHistoryPage({ file, provider: "claude", sessionId, cursor, pageSize: 1, decode });
+      assert.ok(continued.bytesRead <= 1024 * 1024);
+      continuedItems.push(...continued.items);
+      cursor = continued.nextCursor;
+      assert.ok(++continuationPages <= 4);
+    }
+    assert.deepEqual(continuedItems.map(item => item.text), ["image attached"]);
+    cursor = seventeenth.nextCursor!;
+    continuedItems.length = 0;
+    continuationPages = 0;
+    while (cursor) {
+      const continued = await readJsonlHistoryPage({ file, provider: "claude", sessionId, cursor, pageSize: 1, decode });
+      assert.ok(continued.bytesRead <= 1024 * 1024);
+      continuedItems.push(...continued.items);
+      cursor = continued.nextCursor;
+      assert.ok(++continuationPages <= 4);
+    }
+    assert.deepEqual(continuedItems.map(item => item.text), ["image attached"]);
   } finally {
     await rm(root, { recursive: true, force: true });
   }
