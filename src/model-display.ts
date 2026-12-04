@@ -1,4 +1,4 @@
-import type { PermissionProfile, Provider, ProviderModelCatalog, ProviderModelOption } from "./types.js";
+import type { PermissionProfile, Provider, ProviderModelCatalog, ProviderModelOption, ProviderPlanStatus } from "./types.js";
 
 /** Returns the fixed panel name for the master while preserving configured names for other seats. */
 export function dashboardAgentDisplayName(agent: { name: string; role: string }): string {
@@ -39,4 +39,23 @@ export function resolveDisplayedModel(
 export function resolvePendingModel(agent: { reportedModel: string | null; model: string | null }, modelNames: Record<string, string> = {}): string | null {
   if (!agent.model || agent.model === agent.reportedModel) return null;
   return modelNames[agent.model] ?? agent.model;
+}
+
+export function providerPlanDisplay(plan: ProviderPlanStatus | null | undefined): {
+  available: boolean;
+  statusLabel: string;
+  reason: string;
+  utilizationPercent: number | null;
+  updatedAt: string | null;
+  windows: ProviderPlanStatus["windows"];
+} {
+  const value = plan ?? { available: false, reason: null, status: null, utilizationPercent: null, updatedAt: null, windows: [] };
+  return {
+    available: value.available,
+    statusLabel: value.available ? value.status ?? "Available" : "Unavailable",
+    reason: value.reason ?? "Plan status unavailable.",
+    utilizationPercent: value.utilizationPercent,
+    updatedAt: value.updatedAt,
+    windows: value.windows,
+  };
 }

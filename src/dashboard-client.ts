@@ -3,7 +3,7 @@ import { chronologicalConversationTimeline, ConversationRequestOwner } from "./c
 import type { AgentRecord, ArtifactRecord, ChatAttachmentSummary, ConversationTimelineItem, ConversationTimelinePage, Provider, ProviderAccountStatus, ProviderModelCatalog, ProviderPlanStatus, ToolCallRecord } from "./types.js";
 import { renderMarkdown } from "./markdown.js";
 import { harnessChipLabel } from "./harness.js";
-import { dashboardAgentDisplayName, permissionProfileLabel, resolveDisplayedModel, resolvePendingModel } from "./model-display.js";
+import { dashboardAgentDisplayName, permissionProfileLabel, providerPlanDisplay, resolveDisplayedModel, resolvePendingModel } from "./model-display.js";
 import { fullModelId, preselectedModels, setupSelectionsReady, type SetupChoiceConfirmations } from "./setup-wizard.js";
 import { modelCatalogChoices, modelForSelection, type ModelSelectChoice } from "./dashboard-model-options.js";
 import { ComposerDraftState } from "./composer-drafts.js";
@@ -745,18 +745,19 @@ function setTextIfChanged(element: HTMLElement, value: string): void {
   if (element.textContent !== value) element.textContent = value;
 }
 
-function renderPlan(container: HTMLElement, provider: Provider, plan: ProviderPlanStatus): void {
+function renderPlan(container: HTMLElement, provider: Provider, plan: ProviderPlanStatus | null | undefined): void {
+  const display = providerPlanDisplay(plan);
   const card = node("div"); card.className = "usage-provider";
   const title = node("h4", providerMetadata(provider)?.displayName ?? provider);
-  title.append(node("span", plan.available ? plan.status ?? "Available" : "Unavailable")); card.append(title);
-  if (!plan.available) { card.append(node("p", plan.reason ?? "Plan status unavailable.")); container.append(card); return; }
-  if (plan.windows.length) {
-    for (const window of plan.windows) {
+  title.append(node("span", display.statusLabel)); card.append(title);
+  if (!display.available) { card.append(node("p", display.reason)); container.append(card); return; }
+  if (display.windows.length) {
+    for (const window of display.windows) {
       const reset = window.resetsAt ? ` · resets ${new Date(window.resetsAt).toLocaleString()}` : "";
       const line = node("p", `${window.label}: ${window.usedPercent}% used${reset}`); card.append(line);
     }
-  } else if (plan.utilizationPercent !== null) card.append(node("p", `${plan.utilizationPercent}% used`));
-  card.append(node("p", plan.updatedAt ? `Updated ${new Date(plan.updatedAt).toLocaleString()}` : "Update time unavailable."));
+  } else if (display.utilizationPercent !== null) card.append(node("p", `${display.utilizationPercent}% used`));
+  card.append(node("p", display.updatedAt ? `Updated ${new Date(display.updatedAt).toLocaleString()}` : "Update time unavailable."));
   container.append(card);
 }
 

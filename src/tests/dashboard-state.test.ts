@@ -5,7 +5,7 @@ import path from "node:path";
 import test from "node:test";
 import Database from "better-sqlite3";
 import { countAgents, diffDashboardState, readDashboardState } from "../dashboard-state.js";
-import { dashboardAgentDisplayName, permissionProfileLabel } from "../model-display.js";
+import { dashboardAgentDisplayName, permissionProfileLabel, providerPlanDisplay } from "../model-display.js";
 import { AgentStore } from "../store.js";
 import { resolveDisplayedModel, resolvePendingModel } from "../model-display.js";
 import type { ProviderPlanStatus } from "../types.js";
@@ -24,6 +24,17 @@ test("dashboard panel labels the master Nemo Control and preserves other agent n
 test("dashboard permission labels describe the effective profile", () => {
   assert.equal(permissionProfileLabel("command"), "Full access");
   assert.equal(permissionProfileLabel("read-only"), "Read-only");
+});
+
+test("usage plan rendering treats a null provider plan as unavailable", () => {
+  assert.deepEqual(providerPlanDisplay(null), {
+    available: false,
+    statusLabel: "Unavailable",
+    reason: "Plan status unavailable.",
+    utilizationPercent: null,
+    updatedAt: null,
+    windows: [],
+  });
 });
 
 test("displayed model prefers reported model, then role model, then provider default", () => {
