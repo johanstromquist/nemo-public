@@ -61,6 +61,19 @@ export interface NativeSessionReference {
   workspace: string;
   createdAt: string;
 }
+/** A saved Codex thread could not resume, so the provider opened a replacement thread. */
+export interface NativeSessionRecovery {
+  previousSessionId: string;
+  sessionId: string;
+  occurredAt: string;
+}
+/** Durable inline notice associated with one native session boundary. */
+export interface ConversationNotice {
+  agentId: string;
+  sessionId: string;
+  text: string;
+  createdAt: string;
+}
 /** Live or locally reconciled conversation item, including tool activity and submission status. */
 export interface ConversationEntry {
   id: number;
@@ -199,6 +212,7 @@ export interface TurnResult {
   exitCode: number;
   reportedModel?: string | null;
   clientMessageIds?: string[];
+  sessionRecovery?: NativeSessionRecovery;
 }
 
 /** Decoded visible message or tool item from one provider-native transcript. */
@@ -267,6 +281,7 @@ export interface TurnOptions {
 export interface NativeMessageSubmission {
   clientMessageId: string;
   nativeSessionId?: string;
+  sessionRecovery?: NativeSessionRecovery;
   completion: Promise<TurnResult>;
 }
 
@@ -283,10 +298,12 @@ export interface ProviderAccountStatus {
 /** Contract implemented by each provider runtime for turns, native sessions, history, and cleanup. */
 export interface RuntimeAdapter {
   readonly provider: Provider;
-  /** Starts one turn and returns only after its provider completion is known. */
-  runTurn(options: TurnOptions, onText?: (text: string) => void, onToolCall?: (tool: ToolCallUpdate) => void, onModel?: (model: string) => void): Promise<TurnResult>;
-  /** Opens or resumes a saved session without submitting a new user message. */
-  openSession?(options: TurnOptions, onStatus?: (status: Exclude<ProviderSessionStatus, null>) => void, onModel?: (model: string) => void): Promise<ProviderSessionStatus>;
+  /** Starts one turn, reports any replacement Codex session before submission, and returns after provider completion. */
+  runTurn(options: TurnOptions, onText?: (text: string) => void, onToolCall?: (tool: ToolCallUpdate) => void, onModel?: (model: string) => void,
+    onSessionRecovery?: (recovery: NativeSessionRecovery) => void): Promise<TurnResult>;
+  /** Opens or resumes a saved session without submitting input and reports any replacement Codex session before returning. */
+  openSession?(options: TurnOptions, onStatus?: (status: Exclude<ProviderSessionStatus, null>) => void, onModel?: (model: string) => void,
+    onSessionRecovery?: (recovery: NativeSessionRecovery) => void): Promise<ProviderSessionStatus>;
   /** Submits through the harness native input path and separates acknowledgement from completion. */
   submitMessage?(agentId: string, text: string, onToolCall?: (tool: ToolCallUpdate) => void, clientMessageId?: string, attachments?: ChatAttachmentInput[]): Promise<NativeMessageSubmission>;
   /** Stops the owned native session and settles its pending submissions. */

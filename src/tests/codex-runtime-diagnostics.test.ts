@@ -5,7 +5,7 @@ import { PassThrough } from "node:stream";
 import { mkdtemp, realpath, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import { CodexRuntime, parseCodexThreadStatus } from "../provider/codex.js";
+import { CodexRuntime, parseCodexThreadStatus, resumeCodexThread } from "../provider/codex.js";
 import { windowsCodexGuardShim } from "../provider/codex-guard-shim.js";
 import { StderrTail } from "../provider/diagnostics.js";
 import type { TurnOptions } from "../types.js";
@@ -16,6 +16,30 @@ test("Codex session restoration trusts the thread status returned by the harness
   assert.equal(parseCodexThreadStatus({ thread: { turns: [{ status: "inProgress" }] } }), "working");
   assert.equal(parseCodexThreadStatus({ thread: { turns: [{ status: "completed" }] } }), "idle");
   assert.equal(parseCodexThreadStatus({ thread: { status: { type: "notLoaded" } } }), null);
+});
+
+test("Codex replaces a missing rollout only for the specific missing-rollout error", async () => {
+  const options = turnOptions("/tmp", "agent-a", "/tmp/guard", "/tmp/state");
+  options.conversationId = "missing-thread";
+  const calls: string[] = [];
+  const opened = await resumeCodexThread(async (method, params) => {
+    calls.push(method);
+    if (method === "thread/resume") throw new Error("No rollout found for thread id missing-thread");
+    assert.equal(params.threadId, undefined);
+    return { thread: { id: "replacement-thread", status: { type: "idle" } } };
+  }, options);
+  assert.deepEqual(calls, ["thread/resume", "thread/start"]);
+  assert.equal(opened.response.thread && (opened.response.thread as { id: string }).id, "replacement-thread");
+  assert.deepEqual(opened.recovery && { previousSessionId: opened.recovery.previousSessionId, sessionId: opened.recovery.sessionId },
+    { previousSessionId: "missing-thread", sessionId: "replacement-thread" });
+  assert.ok(opened.recovery?.occurredAt);
+
+  const unrelatedCalls: string[] = [];
+  await assert.rejects(resumeCodexThread(async method => {
+    unrelatedCalls.push(method);
+    throw new Error("Codex app-server authentication failed");
+  }, options), /authentication failed/);
+  assert.deepEqual(unrelatedCalls, ["thread/resume"]);
 });
 
 test("Codex usage updates are correlated by turn id and use per-turn last totals", () => {

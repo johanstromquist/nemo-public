@@ -18,7 +18,7 @@ import { resolveTrustedCodexWorkspace } from "./provider/codex-workspace.js";
 import { hasUnsetBuiltinRoleModels } from "./setup-wizard.js";
 import { markNemoMessage } from "./message-marker.js";
 import { MAX_MESSAGE_LENGTH } from "./message-limits.js";
-import type { AgentRecord, ChatAttachmentInput, ChatAttachmentSummary, ConversationEntry, ConversationTimelineItem, ConversationTimelinePage, MessageRecord, NativeHistoryItem, NativeMessageLocator, NativeMessageSubmission, Provider, ProviderAccountStatus, ProviderModelCatalog, ProviderPlanStatus, ProviderSessionStatus, RuntimeAdapter, TokenUsage, ToolCallUpdate, TurnOptions, TurnResult } from "./types.js";
+import type { AgentRecord, ChatAttachmentInput, ChatAttachmentSummary, ConversationEntry, ConversationNotice, ConversationTimelineItem, ConversationTimelinePage, MessageRecord, NativeHistoryItem, NativeMessageLocator, NativeMessageSubmission, NativeSessionRecovery, Provider, ProviderAccountStatus, ProviderModelCatalog, ProviderPlanStatus, ProviderSessionStatus, RuntimeAdapter, TokenUsage, ToolCallUpdate, TurnOptions, TurnResult } from "./types.js";
 import { sanitizeToolCallData } from "./tool-call-data.js";
 import { recoverAllTranscriptArchiveRotations, rotateTranscriptArchive, transcriptArchiveIndexPath } from "./provider/transcript-archive.js";
 import { enforceAttachmentBatch, validateChatAttachment } from "./chat-attachments.js";
@@ -33,6 +33,7 @@ const seatIdentity = {
 } as const;
 const startupPrompt = "This is your startup check. Do not start work, call tools, or delegate. Respond with READY and wait for your first instruction.";
 const NATIVE_MESSAGE_LOOKUP_PAGES_PER_REQUEST = 4;
+const CODEX_HISTORY_RESET_NOTICE = "Earlier history could not be resumed; started a new Codex session.";
 const ARCHIVE_THRESHOLD_BYTES: Record<Provider, number> = { claude: 2_000_000_000, codex: 200_000_000 };
 
 /** Submission rejection used when a seat stops before its native input is accepted. */
@@ -405,7 +406,7 @@ export class NemoRunner {
     if (!agent) throw new Error("Nemo agent was not found.");
     const storedSessions = this.store.nativeSessionsFor(agentId);
     const state = cursor ? decodeNativeTimelineCursor(cursor, agentId, storedSessions, agent.providerConversationId)
-      : { sessions: storedSessions.map(session => ({ id: session.id, sessionId: session.sessionId, cursor: null, exhausted: false })),
+      : { sessions: storedSessions.map(session => ({ id: session.id, sessionId: session.sessionId, cursor: null, exhausted: false, noticeIncluded: false })),
         outgoingCursor: null as number | null, outgoingExhausted: false };
     if (agent.providerConversationId && storedSessions.length === 0) {
       throw new Error("Native transcript history is unavailable for this existing chat; legacy SQLite history is retained but is not used as a fallback.");
@@ -431,25 +432,51 @@ export class NemoRunner {
     const sessionStates = state.sessions.map(session => ({ ...session }));
     const pageGroups: ConversationTimelineItem[][] = [];
     const nativeItems: NativeHistoryItem[] = [];
+    const noticesBySession = new Map(this.store.conversationNoticesFor(agentId).map(notice => [notice.sessionId, notice]));
     let remainingItems = limit - outgoingItems.length;
     if (outgoingExhausted && remainingItems > 0) {
       // Traverse session references newest-first; reverse fetched groups for older-to-newer display.
       for (const session of [...sessionStates].reverse()) {
-        if (session.exhausted || readBudget === 0 || remainingItems === 0) continue;
+        if (remainingItems === 0) break;
         const reference = storedSessions.find(item => item.id === session.id);
         if (!reference || reference.sessionId !== session.sessionId) throw new Error("Native history session reference is unavailable.");
+        const group: ConversationTimelineItem[] = [];
+        const notice = noticesBySession.get(session.sessionId);
+        if (!session.noticeIncluded && session.exhausted) {
+          session.noticeIncluded = true;
+          if (notice) {
+            group.push(sessionRecoveryTimelineItem(notice));
+            remainingItems--;
+          }
+        }
+        if (remainingItems === 0 || session.exhausted || readBudget === 0) {
+          if (group.length) pageGroups.push(group);
+          if (remainingItems === 0) break;
+          continue;
+        }
         const sessionRuntime = this.runtimes[reference.provider];
         if (!sessionRuntime.readHistoryPage) throw new Error(`${reference.provider} native history is unavailable for this agent.`);
         const page = await sessionRuntime.readHistoryPage(session.sessionId, reference.workspace, session.cursor, Math.min(remainingItems, 100));
         readBudget--;
         nativeItems.push(...page.items);
-        pageGroups.push(page.items.map(item => {
+        if (!session.noticeIncluded && !page.nextCursor) {
+          session.exhausted = true;
+          if (!notice || page.items.length < remainingItems) {
+            session.noticeIncluded = true;
+            if (notice) {
+              group.push(sessionRecoveryTimelineItem(notice));
+              remainingItems--;
+            }
+          }
+        }
+        group.push(...page.items.map(item => {
           const clientMessageId = item.clientMessageId ?? item.delivery?.id;
           const attachments = clientMessageId ? this.store.chatAttachmentHistoryForMessage(agentId, clientMessageId) : [];
           if (!attachments.length) return nativeTimelineItem(item, agentId);
           const visibleAttachments = attachments.map(({ extractedText: _extractedText, ...attachment }) => attachment);
           return nativeTimelineItem({ ...item, text: visibleAttachmentMessageText(item, attachments, reference.provider), attachments: visibleAttachments }, agentId);
         }));
+        pageGroups.push(group);
         session.cursor = page.nextCursor;
         session.exhausted = !page.nextCursor;
         remainingItems -= page.items.length;
@@ -464,7 +491,7 @@ export class NemoRunner {
       : [];
     const nativeTimelineItems = pageGroups.reverse().flat();
     const items = [...nativeTimelineItems, ...outgoingItems.reverse(), ...liveItems];
-    const nextCursor = sessionStates.some(session => !session.exhausted) || !outgoingExhausted
+    const nextCursor = sessionStates.some(session => !session.exhausted || (!session.noticeIncluded && noticesBySession.has(session.sessionId))) || !outgoingExhausted
       ? encodeNativeTimelineCursor(agentId, sessionStates, outgoingCursor, outgoingExhausted)
       : null;
     return { items, nextCursor };
@@ -694,7 +721,7 @@ export class NemoRunner {
       const status = await runtime.openSession(options, value => {
         providerReportedState = true;
         this.applyProviderStatus(agent.id, value);
-      }, model => this.store.updateAgent(agent.id, { reportedModel: model }));
+      }, model => this.store.updateAgent(agent.id, { reportedModel: model }), recovery => this.recordCodexHistoryReset(agent.id, recovery));
       // A legacy "working" flag is only a hint. If the provider has no active
       // session or cannot report its state, do not leave a ghost active row.
       if (status) providerReportedState = true;
@@ -734,7 +761,8 @@ export class NemoRunner {
       const turnOptions = await this.createTurnOptions(current, nativePrompt);
       if (!runtime.hasLiveSession(current.id)) {
         if (!runtime.openSession) throw new Error(`${current.provider} cannot open a native input session for this agent.`);
-        const status = await runtime.openSession(turnOptions, value => this.applyProviderStatus(current.id, value), model => this.store.updateAgent(current.id, { reportedModel: model }));
+        const status = await runtime.openSession(turnOptions, value => this.applyProviderStatus(current.id, value),
+          model => this.store.updateAgent(current.id, { reportedModel: model }), recovery => this.recordCodexHistoryReset(current.id, recovery));
         if (status) this.applyProviderStatus(current.id, status);
       }
       if (!runtime.hasLiveSession(current.id)) throw new Error(`${current.provider} did not open a native session for this agent.`);
@@ -764,6 +792,7 @@ export class NemoRunner {
       if (submission.nativeSessionId && submission.nativeSessionId !== current.providerConversationId) {
         this.store.updateAgent(current.id, { providerConversationId: submission.nativeSessionId });
       }
+      if (submission.sessionRecovery) this.recordCodexHistoryReset(current.id, submission.sessionRecovery);
       const entry: ConversationEntry = { id: stableNumericId(`live:${clientMessageId}`), nativeId: `live:${clientMessageId}`,
         nativeClientMessageId: clientMessageId, agentId: current.id,
         role: "user", text: prompt, status: "working", createdAt: new Date().toISOString(), kind: "message", toolCall: null,
@@ -783,6 +812,13 @@ export class NemoRunner {
     if (!entries) { entries = new Map(); this.liveConversationEntries.set(agentId, entries); }
     entries.set(key, entry);
     this.store.notifyAgentChanged(agentId);
+  }
+
+  private recordCodexHistoryReset(agentId: string, recovery: NativeSessionRecovery): void {
+    if (!this.store.recordCodexHistoryReset(agentId, recovery.previousSessionId, recovery.sessionId,
+      CODEX_HISTORY_RESET_NOTICE, recovery.occurredAt)) {
+      throw new Error("Codex opened a replacement thread after its saved conversation changed.");
+    }
   }
 
   private recordLiveToolCall(agentId: string, clientMessageId: string, update: ToolCallUpdate): string {
@@ -896,7 +932,8 @@ export class NemoRunner {
           if (!runtime.openSession) throw new Error(`${agent.provider} cannot resume its native conversation after transcript rotation.`);
           const options = await this.createTurnOptions(current, startupPrompt);
           if (this.closing) return;
-          await runtime.openSession(options, status => this.applyProviderStatus(agent.id, status), model => this.store.updateAgent(agent.id, { reportedModel: model }));
+          await runtime.openSession(options, status => this.applyProviderStatus(agent.id, status), model => this.store.updateAgent(agent.id, { reportedModel: model }),
+            recovery => this.recordCodexHistoryReset(agent.id, recovery));
           if (!runtime.hasLiveSession(agent.id)) throw new Error("Native conversation did not resume after transcript rotation.");
         },
       });
@@ -1191,6 +1228,7 @@ export class NemoRunner {
     }
 
     const result = outcome.result;
+    if (result.sessionRecovery) this.recordCodexHistoryReset(agent.id, result.sessionRecovery);
     const current = this.store.getAgent(agent.id);
     if (!current) return;
     for (const messageId of result.clientMessageIds ?? []) {
@@ -1313,14 +1351,20 @@ function nativeTimelineItem(item: NativeHistoryItem, agentId: string): Conversat
     text: item.text, status, createdAt, kind: item.kind, toolCall: item.toolCall, ...(item.attachments ? { attachments: item.attachments } : {}) } };
 }
 
+function sessionRecoveryTimelineItem(notice: ConversationNotice): ConversationTimelineItem {
+  const nativeId = `codex-history-reset:${notice.sessionId}`;
+  return { kind: "entry", entry: { id: stableNumericId(nativeId), nativeId, agentId: notice.agentId, role: "assistant",
+    text: notice.text, status: "complete", createdAt: notice.createdAt, kind: "message", toolCall: null } };
+}
+
 function stableNumericId(value: string): number {
   return createHash("sha256").update(value).digest().readUIntBE(0, 6) || 1;
 }
 
-interface NativeSessionCursor { id: number; sessionId: string; cursor: string | null; exhausted: boolean; }
+interface NativeSessionCursor { id: number; sessionId: string; cursor: string | null; exhausted: boolean; noticeIncluded: boolean; }
 
 function encodeNativeTimelineCursor(agentId: string, sessions: NativeSessionCursor[], outgoingCursor: number | null, outgoingExhausted: boolean): string {
-  return Buffer.from(JSON.stringify({ version: 5, agentId, sessions, outgoingCursor, outgoingExhausted }), "utf8").toString("base64url");
+  return Buffer.from(JSON.stringify({ version: 6, agentId, sessions, outgoingCursor, outgoingExhausted }), "utf8").toString("base64url");
 }
 
 function decodeNativeTimelineCursor(value: string, agentId: string, references: Array<{ id: number; sessionId: string }>, currentSessionId: string | null): {
@@ -1334,22 +1378,24 @@ function decodeNativeTimelineCursor(value: string, agentId: string, references: 
       if (parsed.nativeCursor !== null && !current) throw new Error();
       return { sessions: references.map(reference => ({ id: reference.id, sessionId: reference.sessionId,
         cursor: reference.id === current?.id ? parsed.nativeCursor as string | null : null,
-        exhausted: reference.id !== current?.id || parsed.nativeCursor === null })), outgoingCursor: null, outgoingExhausted: false };
+        exhausted: reference.id !== current?.id || parsed.nativeCursor === null, noticeIncluded: false })), outgoingCursor: null, outgoingExhausted: false };
     }
-    if (![2, 3, 4, 5].includes(Number(parsed.version)) || !Array.isArray(parsed.sessions)) throw new Error();
+    if (![2, 3, 4, 5, 6].includes(Number(parsed.version)) || !Array.isArray(parsed.sessions)) throw new Error();
     if (parsed.version === 2 && (!Number.isSafeInteger(parsed.outgoingCursor) || Number(parsed.outgoingCursor) < 0)) throw new Error();
-    if ([3, 4, 5].includes(Number(parsed.version)) && parsed.outgoingCursor !== null
+    if ([3, 4, 5, 6].includes(Number(parsed.version)) && parsed.outgoingCursor !== null
       && (!Number.isSafeInteger(parsed.outgoingCursor) || Number(parsed.outgoingCursor) < 0)) throw new Error();
-    if ([4, 5].includes(Number(parsed.version)) && typeof parsed.outgoingExhausted !== "boolean") throw new Error();
+    if ([4, 5, 6].includes(Number(parsed.version)) && typeof parsed.outgoingExhausted !== "boolean") throw new Error();
     const sessions = parsed.sessions.map((value): NativeSessionCursor => {
       if (!value || typeof value !== "object") throw new Error();
       const session = value as Record<string, unknown>;
       const reference = references.find(item => item.id === session.id && item.sessionId === session.sessionId);
-      if (!reference || (session.cursor !== null && typeof session.cursor !== "string") || typeof session.exhausted !== "boolean") throw new Error();
-      return { id: reference.id, sessionId: reference.sessionId, cursor: session.cursor as string | null, exhausted: session.exhausted };
+      if (!reference || (session.cursor !== null && typeof session.cursor !== "string") || typeof session.exhausted !== "boolean"
+        || (Number(parsed.version) === 6 && typeof session.noticeIncluded !== "boolean")) throw new Error();
+      return { id: reference.id, sessionId: reference.sessionId, cursor: session.cursor as string | null, exhausted: session.exhausted,
+        noticeIncluded: Number(parsed.version) === 6 ? session.noticeIncluded as boolean : false };
     });
     sessions.sort((left, right) => left.id - right.id);
-    return { sessions, outgoingCursor: [3, 4, 5].includes(Number(parsed.version)) ? parsed.outgoingCursor as number | null : null,
-      outgoingExhausted: [4, 5].includes(Number(parsed.version)) ? parsed.outgoingExhausted as boolean : false };
+    return { sessions, outgoingCursor: [3, 4, 5, 6].includes(Number(parsed.version)) ? parsed.outgoingCursor as number | null : null,
+      outgoingExhausted: [4, 5, 6].includes(Number(parsed.version)) ? parsed.outgoingExhausted as boolean : false };
   } catch { throw new Error("Conversation cursor is invalid."); }
 }

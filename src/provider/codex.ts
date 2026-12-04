@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import { spawnOwned, stopProcessTree } from "../process.js";
 import { abortError as abortReason, throwIfAborted as throwForAbort, waitWithAbort as waitForAbort } from "./abort.js";
 import { findProviderExecutable } from "../paths.js";
-import type { ChatAttachmentInput, NativeMessageSubmission, ProviderAccountStatus, ProviderPlanStatus, ProviderSessionStatus, RuntimeAdapter, TokenUsage, TurnOptions, TurnResult, ToolCallUpdate } from "../types.js";
+import type { ChatAttachmentInput, NativeMessageSubmission, NativeSessionRecovery, ProviderAccountStatus, ProviderPlanStatus, ProviderSessionStatus, RuntimeAdapter, TokenUsage, TurnOptions, TurnResult, ToolCallUpdate } from "../types.js";
 import type { ChildProcess } from "node:child_process";
 import { readGuardEvidence } from "./guard-evidence.js";
 import { isAbsolute, join } from "node:path";
@@ -43,6 +43,7 @@ interface CodexSession {
   nativeMessages: Map<string, NativeMessageCorrelation>;
   nativeActiveId: string | null;
   restoredStatus: ProviderSessionStatus;
+  historyReset?: NativeSessionRecovery;
   onStatusChange?: ((status: "idle" | "working") => void) | undefined;
   turnOptions?: TurnOptions;
   onToolCall: ((tool: ToolCallUpdate) => void) | undefined;
@@ -166,11 +167,16 @@ export class CodexRuntime implements RuntimeAdapter {
     }
   }
 
-  async openSession(options: TurnOptions, onStatus?: (status: "idle" | "working") => void, onModel?: (model: string) => void): Promise<ProviderSessionStatus> {
+  async openSession(options: TurnOptions, onStatus?: (status: "idle" | "working") => void, onModel?: (model: string) => void,
+    onSessionRecovery?: (recovery: NativeSessionRecovery) => void): Promise<ProviderSessionStatus> {
     const session = await this.getSession({ ...options, workspace: await canonicalWorkspacePath(options.workspace) });
     session.turnOptions = { ...options, workspace: await canonicalWorkspacePath(options.workspace) };
     session.onStatusChange = onStatus;
     session.onModel = onModel;
+    if (session.historyReset && onSessionRecovery) {
+      onSessionRecovery(session.historyReset);
+      delete session.historyReset;
+    }
     if (session.restoredStatus) onStatus?.(session.restoredStatus);
     if (session.reportedModel) onModel?.(session.reportedModel);
     return session.restoredStatus;
@@ -190,7 +196,9 @@ export class CodexRuntime implements RuntimeAdapter {
     try {
       const response = await request(session, "thread/queue/add", submission.params, 30_000);
       const ack = confirmedCodexQueueSubmission(response, submission.clientMessageId);
-      return { ...ack, nativeSessionId: session.threadId, completion };
+      const sessionRecovery = session.historyReset;
+      delete session.historyReset;
+      return { ...ack, nativeSessionId: session.threadId, ...(sessionRecovery ? { sessionRecovery } : {}), completion };
     } catch (error) {
       session.nativeMessages.delete(submission.clientMessageId);
       reject(error instanceof Error ? error : new Error(String(error)));
@@ -221,9 +229,15 @@ export class CodexRuntime implements RuntimeAdapter {
     }
   }
 
-  async runTurn(options: TurnOptions, onText?: (text: string) => void, onToolCall?: (tool: ToolCallUpdate) => void, onModel?: (model: string) => void): Promise<TurnResult> {
+  async runTurn(options: TurnOptions, onText?: (text: string) => void, onToolCall?: (tool: ToolCallUpdate) => void, onModel?: (model: string) => void,
+    onSessionRecovery?: (recovery: NativeSessionRecovery) => void): Promise<TurnResult> {
     options = { ...options, workspace: await canonicalWorkspacePath(options.workspace) };
     const session = await this.getSession(options);
+    const sessionRecovery = session.historyReset;
+    if (sessionRecovery) {
+      onSessionRecovery?.(sessionRecovery);
+      delete session.historyReset;
+    }
     session.turnOptions = options;
     session.onToolCall = onToolCall;
     session.onModel = onModel;
@@ -306,7 +320,8 @@ export class CodexRuntime implements RuntimeAdapter {
       const turnId = typeof done.id === "string" ? done.id : currentTurnId;
       const usage = turnId ? this.takeTurnUsage(session.threadId, turnId) : null;
       return { turnId: turnId || `turn-${Date.now()}`, conversationId: session.threadId, text: latestText, usage, plan: this.plan,
-        guardEvidence: await readGuardEvidence(options.guardEvidencePath), ...(guardLaunchDiagnostics ? { guardLaunchDiagnostics } : {}), exitCode: 0, reportedModel: session.reportedModel };
+        guardEvidence: await readGuardEvidence(options.guardEvidencePath), ...(guardLaunchDiagnostics ? { guardLaunchDiagnostics } : {}), exitCode: 0, reportedModel: session.reportedModel,
+        ...(sessionRecovery ? { sessionRecovery } : {}) };
     } catch (error) {
       if (currentTurnId) this.discardTurnUsage(session.threadId, currentTurnId);
       if (turnWasInterrupted) {
@@ -400,10 +415,11 @@ export class CodexRuntime implements RuntimeAdapter {
       }
       throwIfAborted(signal);
       if (options.conversationId) {
-        const response = asRecord(await request(session, "thread/resume", threadParams(options)));
-        session.reportedModel = parseCodexThreadModel(response) ?? session.reportedModel;
-        session.threadId = readThreadId(response, options.conversationId);
-        session.restoredStatus = parseCodexThreadStatus(response);
+        const resumed = await resumeCodexThread((method, params) => request(session, method, params), options);
+        session.reportedModel = parseCodexThreadModel(resumed.response) ?? session.reportedModel;
+        if (resumed.recovery) session.historyReset = resumed.recovery;
+        session.threadId = readThreadId(resumed.response, resumed.recovery ? undefined : options.conversationId);
+        session.restoredStatus = parseCodexThreadStatus(resumed.response);
       } else {
         const response = asRecord(await request(session, "thread/start", threadParams(options)));
         session.reportedModel = parseCodexThreadModel(response) ?? session.reportedModel;
@@ -722,6 +738,22 @@ function readThreadId(response: Record<string, unknown>, fallback?: string): str
   const result = typeof id === "string" ? id : fallback;
   if (!result) throw new Error("Codex app-server did not return a thread ID.");
   return result;
+}
+
+function isMissingCodexRollout(error: unknown): boolean {
+  return error instanceof Error && /no rollout found for thread id/i.test(error.message);
+}
+
+/** Resumes a saved thread or starts a replacement only when Codex reports that its rollout is missing. */
+export async function resumeCodexThread(requestThread: (method: string, params: Record<string, unknown>) => Promise<unknown>,
+  options: TurnOptions): Promise<{ response: Record<string, unknown>; recovery?: NativeSessionRecovery }> {
+  try {
+    return { response: asRecord(await requestThread("thread/resume", threadParams(options))) };
+  } catch (error) {
+    if (!isMissingCodexRollout(error)) throw error;
+    const response = asRecord(await requestThread("thread/start", threadParams({ ...options, conversationId: null })));
+    return { response, recovery: { previousSessionId: options.conversationId!, sessionId: readThreadId(response), occurredAt: new Date().toISOString() } };
+  }
 }
 
 export function parseCodexThreadStatus(response: Record<string, unknown>): ProviderSessionStatus {

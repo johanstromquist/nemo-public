@@ -14,6 +14,7 @@ import { CodexGuardUnavailableError } from "../provider/codex-project-guard.js";
 import type { NativeHistoryItem, Provider, RuntimeAdapter, TurnOptions, TurnResult } from "../types.js";
 import { MAX_MESSAGE_LENGTH } from "../message-limits.js";
 import { parseNemoInboundMessage } from "../message-marker.js";
+import { chronologicalConversationTimeline } from "../conversation-timeline.js";
 
 test("dashboard honors NEMO_PORT and fails clearly when that port is occupied", async () => {
   const reservation = createServer();
@@ -125,6 +126,95 @@ test("default talk route honors the provider page-size cap and continues beyond 
     assert.equal(second.nextCursor, null);
     assert.deepEqual(pageSizes, [100, 100]);
   } finally { await dashboard.close(); await runner.close(); await rm(root, { recursive: true, force: true }); }
+});
+
+test("missing Codex rollout persists a visible notice at the replacement session boundary", async () => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "nemo-codex-history-reset-"));
+  const previousSessionId = "missing-codex-thread";
+  const sessionId = "replacement-codex-thread";
+  const noticeText = "Earlier history could not be resumed; started a new Codex session.";
+  const liveAgents = new Set<string>();
+  let failedAgentId: string | null = null;
+  const runtime: RuntimeAdapter = {
+    provider: "codex",
+    async runTurn(): Promise<TurnResult> {
+      return { turnId: "startup", conversationId: sessionId, text: "READY", usage: null,
+        plan: { available: false, reason: "offline test", status: null, utilizationPercent: null, updatedAt: null, windows: [] },
+        guardEvidence: { evaluations: 0, denials: 0, failures: 0 }, exitCode: 0 };
+    },
+    async openSession(options, onStatus, _onModel, onSessionRecovery) {
+      if (options.agentId === failedAgentId) throw new Error("Codex authentication failed");
+      liveAgents.add(options.agentId);
+      onSessionRecovery?.({ previousSessionId, sessionId, occurredAt: "2026-12-04T12:00:00.000Z" });
+      onStatus?.("idle");
+      return "idle";
+    },
+    async submitMessage(agentId, text, _onToolCall, clientMessageId) {
+      const completion = this.runTurn({ agentId, workspace: root, prompt: text, conversationId: sessionId,
+        permissionProfile: "command", mcpConfigPath: "mcp", hookConfigPath: "hooks", mcpServerPath: "server",
+        guardHookPath: "guard", ipcEndpoint: "ipc", agentToken: "token", privateConfigRoot: "private",
+        guardEvidencePath: "evidence", codexGuardStatePath: "state" });
+      return { clientMessageId: clientMessageId ?? "startup-message", nativeSessionId: sessionId, completion };
+    },
+    async readHistoryPage(readSessionId, _workspace, cursor = null, pageSize = 100) {
+      assert.equal(readSessionId, sessionId);
+      const history: NativeHistoryItem[] = [
+        { id: "startup-user", sessionId, role: "user", kind: "message", text: "startup check", createdAtMs: 1, toolCall: null },
+        { id: "startup-assistant", sessionId, role: "assistant", kind: "message", text: "READY", createdAtMs: 2, toolCall: null },
+      ];
+      const end = cursor === null ? history.length : Number(cursor);
+      const start = Math.max(0, end - pageSize);
+      return { items: history.slice(start, end), nextCursor: start > 0 ? String(start) : null };
+    },
+    async stop(agentId) { liveAgents.delete(agentId); },
+    hasLiveSession(agentId) { return liveAgents.has(agentId); },
+    async close() { liveAgents.clear(); },
+  };
+  const runner = new NemoRunner({ dataDirectory: root, runtimes: { codex: runtime } });
+  const dashboard = new NemoDashboard(runner);
+  try {
+    runner.store.createAgent({ id: "codex-reset", name: "Codex reset", provider: "codex", role: "worker", teamId: null,
+      workspace: root, providerConversationId: previousSessionId, permissionProfile: "command" });
+    await runner.start();
+    await dashboard.start();
+    await waitUntil(() => runner.store.getAgent("codex-reset")?.providerConversationId === sessionId
+      && runner.store.getAgent("codex-reset")?.status === "idle");
+
+    const response = await fetch(new URL("api/agents/codex-reset/talk", dashboard.url));
+    assert.equal(response.status, 200);
+    const page = await response.json() as { items: Array<{ entry?: { text: string } }>; nextCursor: string | null };
+    assert.equal(page.items.filter(item => item.entry?.text === noticeText).length, 1);
+    assert.equal(page.items[0]?.entry?.text, noticeText);
+    assert.equal(runner.store.getAgent("codex-reset")?.providerConversationId, sessionId);
+
+    runner.store.createAgent({ id: "codex-auth-failure", name: "Codex auth failure", provider: "codex", role: "worker", teamId: null,
+      workspace: root, providerConversationId: "auth-failure-thread", permissionProfile: "command" });
+    failedAgentId = "codex-auth-failure";
+    await assert.rejects(runner.talkToAgent(failedAgentId, "Do not replace this session"), /authentication failed/);
+    assert.equal(runner.store.getAgent(failedAgentId)?.providerConversationId, "auth-failure-thread");
+    assert.deepEqual(runner.store.conversationNoticesFor(failedAgentId), []);
+
+    await dashboard.close();
+    await runner.close();
+    const reloaded = new NemoRunner({ dataDirectory: root, runtimes: { codex: runtime } });
+    try {
+      const pages = [];
+      let cursor: string | null = null;
+      do {
+        const page = await reloaded.conversationHistoryPage("codex-reset", cursor, 1);
+        pages.push(page);
+        cursor = page.nextCursor;
+      } while (cursor);
+      const chronological = chronologicalConversationTimeline(pages);
+      assert.deepEqual(chronological.map(item => item.kind === "entry" ? item.entry.text : item.message.text),
+        [noticeText, "startup check", "READY"]);
+      assert.equal(chronological.filter(item => item.kind === "entry" && item.entry.text === noticeText).length, 1);
+    } finally { await reloaded.close(); }
+  } finally {
+    await dashboard.close();
+    await runner.close();
+    await rm(root, { recursive: true, force: true });
+  }
 });
 
 test("catalog reload updates open dashboard streams and fresh state reads", async () => {
