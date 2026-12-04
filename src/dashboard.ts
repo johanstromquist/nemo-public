@@ -249,6 +249,10 @@ export class NemoDashboard {
         response.setHeader("Content-Type", "text/javascript; charset=utf-8");
         response.end(await readFile(path.join(here, "dashboard-model-options.js"))); return;
       }
+      if (request.method === "GET" && url.pathname === "/roles.js") {
+        response.setHeader("Content-Type", "text/javascript; charset=utf-8");
+        response.end(await readFile(path.join(here, "roles.js"))); return;
+      }
       if (request.method === "GET" && url.pathname.startsWith("/vendor/three/")) { await this.serveThreeModule(url.pathname, response); return; }
       // GET /api/state returns the current agent, role, usage, plan, and diagnostic projection.
       if (request.method === "GET" && url.pathname === "/api/state") {

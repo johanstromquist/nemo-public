@@ -561,6 +561,10 @@ test("dashboard serves state and requires same-origin session authorization for 
     assert.equal((await fetch(new URL("model-display.js", dashboard.url))).status, 200);
     assert.equal((await fetch(new URL("harness.js", dashboard.url))).status, 200);
     assert.equal((await fetch(new URL("dashboard-model-options.js", dashboard.url))).status, 200);
+    const roles = await fetch(new URL("roles.js", dashboard.url));
+    assert.equal(roles.status, 200);
+    assert.equal(roles.headers.get("content-type"), "text/javascript; charset=utf-8");
+    assert.match(await roles.text(), /rolesAvailableForAgent/);
     assert.equal((await fetch(new URL("model-viewer.js", dashboard.url))).status, 200);
     assert.equal((await fetch(new URL("vendor/three/build/three.module.js", dashboard.url))).status, 200);
     assert.equal((await fetch(new URL("vendor/three/examples/jsm/loaders/STLLoader.js", dashboard.url))).status, 200);
@@ -655,6 +659,14 @@ test("dashboard serves state and requires same-origin session authorization for 
     assert.equal(disallowedRole.status, 400);
     assert.match(await disallowedRole.text(), /not available for this agent position/);
     assert.equal(runner.store.getAgent(worker.id)?.assignedRole, "default-worker");
+    const inheritedCustomRole = await updatePreferences({ assignedRole: "research-worker" });
+    assert.equal(inheritedCustomRole.status, 200, await inheritedCustomRole.clone().text());
+    const inherited = await inheritedCustomRole.json() as { assignedRole: string; model: string; modelOverride: boolean };
+    assert.deepEqual([inherited.assignedRole, inherited.model, inherited.modelOverride], ["research-worker", "codex-research", false]);
+    const inheritedDefaultRole = await updatePreferences({ assignedRole: "default-worker" });
+    assert.equal(inheritedDefaultRole.status, 200, await inheritedDefaultRole.clone().text());
+    const defaulted = await inheritedDefaultRole.json() as { assignedRole: string; model: string; modelOverride: boolean };
+    assert.deepEqual([defaulted.assignedRole, defaulted.model, defaulted.modelOverride], ["default-worker", "codex-role-model", false]);
     const explicitPreference = await updatePreferences({ model: "codex-user-selected" });
     assert.equal(explicitPreference.status, 200, await explicitPreference.clone().text());
     const explicitlyModeled = await explicitPreference.json() as { model: string; modelOverride: boolean };

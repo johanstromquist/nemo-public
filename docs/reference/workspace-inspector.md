@@ -6,7 +6,7 @@ Use the right-hand panel in the Nemo dashboard to inspect your workspace and man
 
 **Agent activity** shows counts for all seats. **Selected agent** shows the seat’s name, role, harness, model, workspace, and any recent error.
 
-To change the seat’s model, choose a **Model** and click **Save harness and model**. Choose **Use role’s model** to clear a seat override. An idle seat uses the saved model on its next turn. If the seat is busy, the running turn finishes with its current model and later turns use the saved choice.
+The **Role** selector offers the built-in role for the seat’s position in the chain and any custom worker roles. Changing role updates the seat’s inherited model unless it has an explicit model override. The **Model** selector uses the selected harness’s live catalog and shows the harness-reported model when available. Choose a catalog model and click **Save harness and model** to pin it, or choose **Use role’s model** to clear the override. An idle seat uses the saved model on its next turn. If the seat is busy, the running turn finishes with its current model and later turns use the saved choice. The overview updates from the saved response while preserving the focused control.
 
 To switch harnesses, wait until the seat is idle, choose a **Harness**, then choose from that harness’s model list and save. Nemo keeps the seat identity and earlier transcript history. [Change an agent runtime](../how-to/change-agent-runtime.md)
 
