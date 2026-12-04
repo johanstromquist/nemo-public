@@ -24,6 +24,8 @@ export function initializeStoreSchema(db: Database.Database): void {
       assigned_role TEXT NOT NULL DEFAULT 'default-worker',
       model TEXT,
       model_override INTEGER NOT NULL DEFAULT 0 CHECK (model_override IN (0, 1)),
+      effort TEXT,
+      effort_override INTEGER NOT NULL DEFAULT 0 CHECK (effort_override IN (0, 1)),
       created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
     );
     CREATE TABLE IF NOT EXISTS role_definitions (
@@ -32,6 +34,8 @@ export function initializeStoreSchema(db: Database.Database): void {
       kind TEXT NOT NULL CHECK (kind IN ('nemo-control', 'team-lead', 'default-worker', 'custom-worker')),
       claude_model TEXT NOT NULL DEFAULT '',
       codex_model TEXT NOT NULL DEFAULT '',
+      claude_effort TEXT NOT NULL DEFAULT '',
+      codex_effort TEXT NOT NULL DEFAULT '',
       instructions TEXT NOT NULL DEFAULT '',
       built_in INTEGER NOT NULL DEFAULT 0 CHECK (built_in IN (0, 1))
     );
@@ -153,11 +157,15 @@ export function initializeStoreSchema(db: Database.Database): void {
   if (addedRole) db.exec("ALTER TABLE agents ADD COLUMN assigned_role TEXT NOT NULL DEFAULT 'default-worker'");
   if (!agentColumns.some(column => column.name === "model")) db.exec("ALTER TABLE agents ADD COLUMN model TEXT");
   if (!agentColumns.some(column => column.name === "model_override")) db.exec("ALTER TABLE agents ADD COLUMN model_override INTEGER NOT NULL DEFAULT 0 CHECK (model_override IN (0, 1))");
+  if (!agentColumns.some(column => column.name === "effort")) db.exec("ALTER TABLE agents ADD COLUMN effort TEXT");
+  if (!agentColumns.some(column => column.name === "effort_override")) db.exec("ALTER TABLE agents ADD COLUMN effort_override INTEGER NOT NULL DEFAULT 0 CHECK (effort_override IN (0, 1))");
   if (!agentColumns.some(column => column.name === "reported_model")) db.exec("ALTER TABLE agents ADD COLUMN reported_model TEXT");
   const roleColumns = db.prepare("PRAGMA table_info(role_definitions)").all() as Array<{ name: string }>;
   if (!roleColumns.some(column => column.name === "default_provider")) {
     db.exec("ALTER TABLE role_definitions ADD COLUMN default_provider TEXT CHECK (default_provider IN ('claude', 'codex'))");
   }
+  if (!roleColumns.some(column => column.name === "claude_effort")) db.exec("ALTER TABLE role_definitions ADD COLUMN claude_effort TEXT NOT NULL DEFAULT ''");
+  if (!roleColumns.some(column => column.name === "codex_effort")) db.exec("ALTER TABLE role_definitions ADD COLUMN codex_effort TEXT NOT NULL DEFAULT ''");
   const nativeMessageColumns = db.prepare("PRAGMA table_info(native_message_index)").all() as Array<{ name: string }>;
   if (!nativeMessageColumns.some(column => column.name === "history_scan_cursor")) db.exec("ALTER TABLE native_message_index ADD COLUMN history_scan_cursor TEXT");
   if (!nativeMessageColumns.some(column => column.name === "history_record_cursor")) db.exec("ALTER TABLE native_message_index ADD COLUMN history_record_cursor TEXT");

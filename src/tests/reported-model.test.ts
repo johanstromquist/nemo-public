@@ -20,23 +20,24 @@ test("provider model catalogs retain harness order and resolved defaults", () =>
   assert.deepEqual(parseClaudeModelCatalog([
     { value: "default", displayName: "Default", resolvedModel: "claude-opus-current" },
     { value: "opus", displayName: "Opus", resolvedModel: "claude-opus-current" },
-    { value: "sonnet", displayName: "Sonnet", resolvedModel: "claude-sonnet-current" },
+    { value: "sonnet", displayName: "Sonnet", resolvedModel: "claude-sonnet-current", supportsEffort: true, supportedEffortLevels: ["low", "medium", "high"] },
     { value: "haiku", displayName: "Haiku", resolvedModel: "claude-haiku-current" },
   ]), {
     models: [
       { value: "opus", displayName: "Opus", resolvedModel: "claude-opus-current" },
-      { value: "sonnet", displayName: "Sonnet", resolvedModel: "claude-sonnet-current" },
+      { value: "sonnet", displayName: "Sonnet", resolvedModel: "claude-sonnet-current", supportedEffortLevels: ["low", "medium", "high"] },
       { value: "haiku", displayName: "Haiku", resolvedModel: "claude-haiku-current" },
     ],
     defaultModel: "claude-opus-current",
   });
   assert.deepEqual(parseCodexModelCatalog({ data: [
-    { id: "codex-strong", model: "codex-strong", displayName: "Codex Strong", hidden: false, isDefault: true },
+    { id: "codex-strong", model: "codex-strong", displayName: "Codex Strong", hidden: false, isDefault: true,
+      supportedReasoningEfforts: [{ reasoningEffort: "low" }, { reasoningEffort: "high" }], defaultReasoningEffort: "high" },
     { id: "codex-small", model: "codex-small", displayName: "Codex Small", hidden: false, isDefault: false },
     { id: "codex-hidden", model: "codex-hidden", hidden: true, isDefault: false },
   ], nextCursor: null }), {
     models: [
-      { value: "codex-strong", displayName: "Codex Strong", isDefault: true },
+      { value: "codex-strong", displayName: "Codex Strong", isDefault: true, supportedEffortLevels: ["low", "high"], defaultEffortLevel: "high" },
       { value: "codex-small", displayName: "Codex Small" },
     ],
     defaultModel: "codex-strong",

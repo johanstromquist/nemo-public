@@ -16,6 +16,8 @@ export interface DashboardAgent {
   assignedRole: string;
   model: string | null;
   modelOverride: boolean;
+  effort: string | null;
+  effortOverride: boolean;
   reportedModel: string | null;
   teamId: string | null;
   parentId: string | null;
@@ -76,8 +78,8 @@ export function readDashboardState(store: AgentStore, providerDefaults: Record<P
 
   return {
     counts: countAgents(agents),
-    agents: agents.map(({ id, name, provider, role, assignedRole, model, modelOverride, reportedModel, teamId, parentId, workspace, status, permissionProfile, finishedReason }) =>
-      ({ id, name, provider, role, assignedRole, model, modelOverride: Boolean(modelOverride), reportedModel, teamId, parentId, workspace, status, permissionProfile, finishedReason, lastError: lastErrors[id] ?? null })),
+    agents: agents.map(({ id, name, provider, role, assignedRole, model, modelOverride, effort, effortOverride, reportedModel, teamId, parentId, workspace, status, permissionProfile, finishedReason }) =>
+      ({ id, name, provider, role, assignedRole, model, modelOverride: Boolean(modelOverride), effort: effort ?? null, effortOverride: Boolean(effortOverride), reportedModel, teamId, parentId, workspace, status, permissionProfile, finishedReason, lastError: lastErrors[id] ?? null })),
     teams: store.listTeams().filter(team => !occupiedTeamIds.has(team.id) || activeTeamIds.has(team.id)),
     usage,
     plans,

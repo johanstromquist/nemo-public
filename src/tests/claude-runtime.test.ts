@@ -48,6 +48,22 @@ test("Claude runtime catches an immediate process error after closing stdin", as
   assert.equal(runtime.hasLiveSession("agent-1"), false);
 });
 
+test("Claude forwards effort and restarts an idle session with the same conversation id when it changes", async () => {
+  const launches: SpawnSpec[] = [];
+  const fakes = [createFakeClaude("success"), createFakeClaude("success")];
+  let spawnIndex = 0;
+  const runtime = new ClaudeRuntime({ findExecutable: async () => "/test/claude", spawn: spec => {
+    launches.push(spec);
+    return fakes[spawnIndex++]!.child as unknown as ChildProcess;
+  } });
+  try {
+    await runtime.runTurn(turnOptions(null));
+    await runtime.runTurn({ ...turnOptions("session-1"), effort: "high" });
+    assert.equal(launches.length, 2);
+    assert.deepEqual(launches[1]?.args.slice(-5), ["--effort", "high", "--dangerously-skip-permissions", "--resume", "session-1"]);
+  } finally { await runtime.close(); }
+});
+
 test("Claude runtime reports a nonzero exit and captured stderr after closing stdin", async () => {
   const fake = createFakeClaude("nonzero");
   const runtime = new ClaudeRuntime({ findExecutable: async () => "/test/claude", spawn: () => fake.child as unknown as ChildProcess });

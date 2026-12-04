@@ -5,7 +5,7 @@ import { renderMarkdown } from "./markdown.js";
 import { harnessChipLabel } from "./harness.js";
 import { dashboardAgentDisplayName, resolveDisplayedModel, resolvePendingModel } from "./model-display.js";
 import { fullModelId, preselectedModels, setupSelectionsReady, type SetupChoiceConfirmations } from "./setup-wizard.js";
-import { modelCatalogChoices, type ModelSelectChoice } from "./dashboard-model-options.js";
+import { modelCatalogChoices, modelForSelection, type ModelSelectChoice } from "./dashboard-model-options.js";
 import { ComposerDraftState } from "./composer-drafts.js";
 import { DashboardSettings } from "./dashboard-settings.js";
 import { rolesAvailableForAgent } from "./roles.js";
@@ -432,6 +432,7 @@ const settingsPanel = new DashboardSettings({
   notice,
   modelLabel,
   modelSelect,
+  loadModelCatalog,
   inspectorRow,
   openSetupWizard: () => { void openSetupWizard(false); },
 });
@@ -806,6 +807,9 @@ function renderOverviewAgent(workspace: HTMLElement, current: DashboardState, ag
     harnessField.append(harnessSelect);
     const modelField = node("label"); modelField.className = "field"; modelField.append(node("span", "Model"));
     const modelSelect = node("select"); modelSelect.setAttribute("aria-label", "Model"); modelField.append(modelSelect);
+    const effortField = node("label"); effortField.className = "field"; effortField.hidden = true;
+    effortField.append(node("span", "Effort"));
+    const effortSelect = node("select"); effortSelect.setAttribute("aria-label", "Effort"); effortField.append(effortSelect);
     const save = node("button", "Save harness and model"); save.type = "button"; save.className = "button";
     const hint = node("p"); hint.className = "notice-line"; hint.setAttribute("role", "status");
     let loading = false;
@@ -818,6 +822,7 @@ function renderOverviewAgent(workspace: HTMLElement, current: DashboardState, ag
       roleSelect.disabled = saving || roleSaving;
       harnessSelect.disabled = saving;
       modelSelect.disabled = loading || saving;
+      effortSelect.disabled = loading || saving;
       save.disabled = loading || saving || switchUnavailable || modelSelect.value === "__current_model__" || !modelSelect.value;
       hint.textContent = switchUnavailable ? "Wait until the seat is idle before changing its harness."
         : selectedAgent.status === "working" ? "A saved model change takes effect after the current work ends, on the next turn." : "";
@@ -836,15 +841,45 @@ function renderOverviewAgent(workspace: HTMLElement, current: DashboardState, ag
       loading = true;
       updateControls();
       void loadModelCatalog(provider).then(catalog => {
-        if (requestId === catalogRequest) renderModelChoices(modelSelect, provider, catalog, modelSelect.value, choices);
+        if (requestId === catalogRequest) {
+          renderModelChoices(modelSelect, provider, catalog, modelSelect.value, choices);
+          renderEffortChoices(catalog, provider);
+        }
       }).catch(() => {
         if (requestId === catalogRequest) notice("The harness model list is unavailable.");
       }).finally(() => {
         if (requestId === catalogRequest) { loading = false; updateControls(); }
       });
     };
+    const renderEffortChoices = (catalog: ProviderModelCatalog, provider: Provider): void => {
+      const selected = modelSelect.value;
+      const assigned = current.roles.find(role => role.key === selectedAgent.assignedRole);
+      const roleModel = assigned ? provider === "claude" ? assigned.claudeModel : assigned.codexModel : "";
+      const selectedModel = selected === "__role_model__" ? roleModel
+        : selected === "__current_model__" ? selectedAgent.reportedModel ?? selectedAgent.model ?? roleModel
+          : selected;
+      const effectiveModel = selectedModel || (provider === selectedAgent.provider ? selectedAgent.reportedModel : null) || catalog.defaultModel || "";
+      const model = modelForSelection(provider, catalog, effectiveModel);
+      const levels = model?.supportedEffortLevels ?? [];
+      effortField.hidden = levels.length === 0;
+      if (!levels.length) { effortSelect.replaceChildren(); return; }
+      const inherited = { value: "", label: selectedAgent.effortOverride && !selectedAgent.effort ? "Use model default" : "Use role’s effort" };
+      const choicesWithSaved = [inherited, ...levels.map(level => ({ value: level, label: level }))];
+      const currentEffectiveModel = selectedAgent.reportedModel ?? selectedAgent.model ?? (roleModel || catalog.defaultModel);
+      const sameModel = provider === selectedAgent.provider && effectiveModel === currentEffectiveModel;
+      const selectedEffort = sameModel && selectedAgent.effortOverride ? selectedAgent.effort ?? "" : "";
+      if (selectedEffort && !levels.includes(selectedEffort)) choicesWithSaved.push({ value: selectedEffort, label: `${selectedEffort} (saved)` });
+      effortSelect.replaceChildren(...choicesWithSaved.map(choice => { const option = node("option", choice.label); option.value = choice.value; return option; }));
+      effortSelect.value = selectedEffort;
+    };
     harnessSelect.addEventListener("change", loadChoices);
-    modelSelect.addEventListener("change", updateControls);
+    modelSelect.addEventListener("change", () => {
+      const provider: Provider = harnessSelect.value === "codex" ? "codex" : "claude";
+      const requestId = catalogRequest;
+      void loadModelCatalog(provider).then(catalog => { if (requestId === catalogRequest) renderEffortChoices(catalog, provider); }).catch(() => { effortField.hidden = true; });
+      updateControls();
+    });
+    effortSelect.addEventListener("change", updateControls);
     roleSelect.addEventListener("change", async () => {
       roleSaving = true;
       updateControls();
@@ -860,18 +895,21 @@ function renderOverviewAgent(workspace: HTMLElement, current: DashboardState, ag
     save.addEventListener("click", async () => {
       const provider = harnessSelect.value;
       const model = modelSelect.value === "__role_model__" ? null : modelSelect.value;
+      const effort = effortSelect.value || null;
       const base = `/api/agents/${encodeURIComponent(selectedAgent.id)}`;
       const switching = provider !== selectedAgent.provider;
       saving = true;
       updateControls();
       try {
         const saved = await request<AgentRecord>(`${base}/${switching ? "runtime" : "preferences"}`, { method: "POST",
-          body: JSON.stringify(switching ? { provider, model } : { model }) });
+          body: JSON.stringify(switching ? { provider, model } : { model, effort }) });
+        if (switching && effort) await request<AgentRecord>(`${base}/preferences`, { method: "POST", body: JSON.stringify({ effort }) });
         if (!switching) {
           selectedAgent = applyAgentPreferenceResult(selectedAgent, saved);
           modelSelect.value = "__current_model__";
           const currentModel = modelSelect.querySelector<HTMLOptionElement>('option[value="__current_model__"]');
           if (currentModel) currentModel.textContent = modelLabel(selectedAgent);
+          loadChoices();
         }
         notice(switching ? "Harness and model saved." : selectedAgent.status === "working"
           ? "Model saved. It will take effect after the seat goes idle." : "Model saved. It will take effect on the next turn.");
@@ -879,7 +917,7 @@ function renderOverviewAgent(workspace: HTMLElement, current: DashboardState, ag
         notice(error instanceof Error ? error.message : "The harness or model could not be saved.");
       } finally { saving = false; updateControls(); }
     });
-    workspace.append(harnessField, modelField, save, hint, inspectorRow("Workspace", agent.workspace));
+    workspace.append(harnessField, modelField, effortField, save, hint, inspectorRow("Workspace", agent.workspace));
     if (activePanel === "overview") loadChoices();
     else updateControls();
   }
@@ -888,7 +926,7 @@ function renderOverviewAgent(workspace: HTMLElement, current: DashboardState, ag
 
 function agentInspectorValues(agent: DashboardAgent | undefined): unknown {
   return agent ? [agent.id, agent.name, agent.provider, agent.role, agent.assignedRole, agent.model,
-    agent.modelOverride, agent.reportedModel, agent.permissionProfile, agent.workspace, agent.status, agent.lastError] : null;
+    agent.modelOverride, agent.effort, agent.effortOverride, agent.reportedModel, agent.permissionProfile, agent.workspace, agent.status, agent.lastError] : null;
 }
 
 function renderInspectorPart(key: string, root: HTMLElement, values: unknown, draw: () => void, preserveFocus = false): void {
@@ -917,7 +955,7 @@ function renderUsage(current: DashboardState): void {
   }
 }
 
-async function updateAgentPreferences(agent: DashboardAgent, update: { assignedRole?: string; model?: string | null }): Promise<DashboardAgent | null> {
+async function updateAgentPreferences(agent: DashboardAgent, update: { assignedRole?: string; model?: string | null; effort?: string | null }): Promise<DashboardAgent | null> {
   try {
     const saved = await request<AgentRecord>(`/api/agents/${encodeURIComponent(agent.id)}/preferences`, { method: "POST", body: JSON.stringify(update) });
     notice("Agent preferences saved.");

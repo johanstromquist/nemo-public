@@ -8,6 +8,17 @@ export function modelForRole(provider: Provider, role: RoleDefinition): string |
   return model.trim() || null;
 }
 
+export function effortForRole(provider: Provider, role: RoleDefinition): string | null {
+  const effort = provider === "claude" ? role.claudeEffort : role.codexEffort;
+  return effort?.trim() || null;
+}
+
+export function configuredEffortForAgent(agent: Pick<AgentRecord, "provider" | "assignedRole" | "effort" | "effortOverride">,
+  role: RoleDefinition | undefined): string | null {
+  if (agent.effortOverride) return agent.effort ?? null;
+  return role?.key === agent.assignedRole ? effortForRole(agent.provider, role) : null;
+}
+
 export function configuredModelForAgent(agent: Pick<AgentRecord, "provider" | "assignedRole" | "model" | "modelOverride">,
   role: RoleDefinition | undefined): string | null {
   if (agent.modelOverride) return agent.model;

@@ -509,6 +509,92 @@ test("dashboard separates client input errors from safe provider failure respons
   }
 });
 
+test("effort API validates harness choices and persists role inheritance and agent overrides", async () => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "nemo-dashboard-effort-"));
+  const codex = fakeRuntime("codex");
+  codex.listModels = async () => ({ defaultModel: "codex-effort", models: [
+    { value: "codex-effort", displayName: "Codex Effort", supportedEffortLevels: ["low", "high"], defaultEffortLevel: "high" },
+    { value: "codex-no-effort", displayName: "Codex No Effort" },
+  ] });
+  const runner = new NemoRunner({ dataDirectory: root, runtimes: { claude: fakeRuntime("claude"), codex } });
+  const dashboard = new NemoDashboard(runner);
+  try {
+    await runner.start();
+    const worker = runner.store.createAgent({ id: "effort-api-worker", name: "Effort API worker", provider: "codex", role: "worker", teamId: null,
+      assignedRole: "default-worker", workspace: root, providerConversationId: null, permissionProfile: "command" });
+    await dashboard.start();
+    const page = await (await fetch(dashboard.url)).text();
+    const token = /<meta name="nemo-session" content="([A-Za-z0-9_-]+)">/.exec(page)?.[1];
+    assert.ok(token);
+    const headers = { "Content-Type": "application/json", Origin: new URL(dashboard.url).origin, "X-Nemo-Session": token };
+    const updateRole = (codexModel: string, codexEffort: string) => fetch(new URL("api/roles/default-worker", dashboard.url), {
+      method: "POST", headers, body: JSON.stringify({ codexModel, codexEffort, claudeModel: "", claudeEffort: "", instructions: "" }),
+    });
+    const preferenceUrl = new URL(`api/agents/${worker.id}/preferences`, dashboard.url);
+    const updatePreferences = (body: Record<string, unknown>) => fetch(preferenceUrl, { method: "POST", headers, body: JSON.stringify(body) });
+    const defaultModelPreference = await updatePreferences({ effort: "low" });
+    assert.equal(defaultModelPreference.status, 200, await defaultModelPreference.clone().text());
+    assert.deepEqual([runner.store.getAgent(worker.id)?.effort, runner.store.getAgent(worker.id)?.effortOverride], ["low", true]);
+    await updatePreferences({ effort: null });
+    const defaultModelRole = await updateRole("", "high");
+    assert.equal(defaultModelRole.status, 200, await defaultModelRole.clone().text());
+    assert.deepEqual([runner.store.getAgent(worker.id)?.effort, runner.store.getAgent(worker.id)?.effortOverride], ["high", false]);
+
+    const roleSaved = await updateRole("codex-effort", "high");
+    assert.equal(roleSaved.status, 200, await roleSaved.clone().text());
+    assert.equal((await roleSaved.json() as { codexEffort: string }).codexEffort, "high");
+    assert.deepEqual([runner.store.getAgent(worker.id)?.effort, runner.store.getAgent(worker.id)?.effortOverride], ["high", false]);
+
+    const invalid = await updatePreferences({ effort: "medium" });
+    assert.equal(invalid.status, 400);
+    assert.deepEqual([runner.store.getAgent(worker.id)?.effort, runner.store.getAgent(worker.id)?.effortOverride], ["high", false]);
+    const explicit = await updatePreferences({ effort: "low" });
+    assert.equal(explicit.status, 200, await explicit.clone().text());
+    assert.deepEqual([runner.store.getAgent(worker.id)?.effort, runner.store.getAgent(worker.id)?.effortOverride], ["low", true]);
+    await updateRole("codex-effort", "high");
+    assert.deepEqual([runner.store.getAgent(worker.id)?.effort, runner.store.getAgent(worker.id)?.effortOverride], ["low", true]);
+    const inherited = await updatePreferences({ effort: null });
+    assert.equal(inherited.status, 200);
+    assert.deepEqual([runner.store.getAgent(worker.id)?.effort, runner.store.getAgent(worker.id)?.effortOverride], ["high", false]);
+    const changedModel = await updatePreferences({ model: "codex-no-effort", effort: null });
+    assert.equal(changedModel.status, 200, await changedModel.clone().text());
+    assert.deepEqual([runner.store.getAgent(worker.id)?.effort, runner.store.getAgent(worker.id)?.effortOverride], [null, true]);
+
+    await updateRole("codex-no-effort", "");
+    const modelResetAgent = runner.store.createAgent({ id: "effort-model-reset", name: "Effort model reset", provider: "codex", role: "worker", teamId: null,
+      assignedRole: "default-worker", workspace: root, providerConversationId: null, permissionProfile: "command", model: "codex-effort", modelOverride: true,
+      effort: "high", effortOverride: true });
+    const modelReset = await fetch(new URL(`api/agents/${modelResetAgent.id}/preferences`, dashboard.url), {
+      method: "POST", headers, body: JSON.stringify({ model: null }),
+    });
+    assert.equal(modelReset.status, 200, await modelReset.clone().text());
+    assert.deepEqual([runner.store.getAgent(modelResetAgent.id)?.effort, runner.store.getAgent(modelResetAgent.id)?.effortOverride], [null, false]);
+
+    runner.store.saveCustomRole({ key: "effort-source", name: "Effort source", claudeModel: "", codexModel: "codex-effort", codexEffort: "", instructions: "" });
+    const roleResetAgent = runner.store.createAgent({ id: "effort-role-reset", name: "Effort role reset", provider: "codex", role: "worker", teamId: null,
+      assignedRole: "effort-source", workspace: root, providerConversationId: null, permissionProfile: "command", model: "codex-effort", modelOverride: false,
+      effort: "high", effortOverride: true });
+    const roleReset = await fetch(new URL(`api/agents/${roleResetAgent.id}/preferences`, dashboard.url), {
+      method: "POST", headers, body: JSON.stringify({ assignedRole: "default-worker" }),
+    });
+    assert.equal(roleReset.status, 200, await roleReset.clone().text());
+    assert.deepEqual([runner.store.getAgent(roleResetAgent.id)?.effort, runner.store.getAgent(roleResetAgent.id)?.effortOverride], [null, false]);
+
+    await updateRole("codex-effort", "high");
+    const roleModelResetAgent = runner.store.createAgent({ id: "effort-role-model-reset", name: "Effort role model reset", provider: "codex", role: "worker", teamId: null,
+      assignedRole: "default-worker", workspace: root, providerConversationId: null, permissionProfile: "command", model: "codex-effort", modelOverride: false,
+      effort: "high", effortOverride: true });
+    const roleModelChanged = await updateRole("codex-no-effort", "");
+    assert.equal(roleModelChanged.status, 200, await roleModelChanged.clone().text());
+    assert.deepEqual([runner.store.getAgent(roleModelResetAgent.id)?.model, runner.store.getAgent(roleModelResetAgent.id)?.modelOverride,
+      runner.store.getAgent(roleModelResetAgent.id)?.effort, runner.store.getAgent(roleModelResetAgent.id)?.effortOverride], ["codex-no-effort", false, null, false]);
+  } finally {
+    await dashboard.close();
+    await runner.close();
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
 test("HTTP and runner message limits preserve raw and trimmed boundary checks", async () => {
   const root = await mkdtemp(path.join(os.tmpdir(), "nemo-message-limit-api-"));
   const runner = new NemoRunner({ dataDirectory: root, runtimes: { claude: fakeRuntime("claude"), codex: fakeRuntime("codex") } });
@@ -622,6 +708,7 @@ test("dashboard serves state and requires same-origin session authorization for 
     assert.match(home.headers.get("content-security-policy") ?? "", /script-src 'self' 'nonce-[A-Za-z0-9_-]+'/);
     assert.match(page, /"three\/addons\/":"\/vendor\/three\/examples\/jsm\/"/);
     assert.match(page, /<script type="module" src="\/dashboard\.js"><\/script>/);
+    assert.match(page, /\[hidden\]\{display:none!important\}/);
     assert.match(page, /rel="icon" type="image\/png" sizes="16x16" href="\/icons\/nemo-helmet-16\.png"/);
     assert.match(page, /rel="icon" type="image\/png" sizes="32x32" href="\/icons\/nemo-helmet-32\.png"/);
     assert.match(page, /src="\/icons\/nemo-helmet-header-1x\.png" srcset="\/icons\/nemo-helmet-header-2x\.png 2x"/);

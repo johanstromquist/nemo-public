@@ -18,6 +18,32 @@ test("Codex session restoration trusts the thread status returned by the harness
   assert.equal(parseCodexThreadStatus({ thread: { status: { type: "notLoaded" } } }), null);
 });
 
+test("Codex forwards configured effort on the native turn start request", async t => {
+  const workspace = await mkdtemp(path.join(os.tmpdir(), "nemo-codex-effort-"));
+  const runtime = new CodexRuntime();
+  const sessions = new Map<string, ReturnType<typeof fakeSession>>();
+  (runtime as unknown as { getSession(options: TurnOptions): Promise<unknown> }).getSession = async options => {
+    let session = sessions.get(options.agentId);
+    if (!session) {
+      session = fakeSession(false, false, (current, event) => runtimeInternals.handleNativeQueueEvent(current, event), "completed");
+      sessions.set(options.agentId, session);
+    }
+    return session;
+  };
+  const runtimeInternals = runtime as unknown as {
+    handleNativeQueueEvent(session: unknown, event: { method: string; params: unknown }): void;
+  };
+  try {
+    const { hookPath, statePath } = await mockTrustedGuard(t, workspace);
+    const options = { ...turnOptions(workspace, "agent-effort", hookPath, statePath), effort: "high" };
+    await runtime.runTurn(options);
+    assert.equal(sessions.get("agent-effort")?.requests.find(request => request.method === "turn/start")?.params.effort, "high");
+  } finally {
+    await Promise.all([...sessions.values()].map(session => session.stop()));
+    await rm(workspace, { recursive: true, force: true });
+  }
+});
+
 test("Codex replaces a missing rollout only for the specific missing-rollout error", async () => {
   const options = turnOptions("/tmp", "agent-a", "/tmp/guard", "/tmp/state");
   options.conversationId = "missing-thread";
@@ -311,9 +337,11 @@ async function mockTrustedGuard(t: import("node:test").TestContext, workspace: s
 }
 
 function fakeSession(includeDiagnostic: boolean, emitToolEvents = false,
-  onNativeEvent?: (session: unknown, event: { method: string; params: unknown }) => void) {
+  onNativeEvent?: (session: unknown, event: { method: string; params: unknown }) => void,
+  completionStatus: "failed" | "completed" = "failed") {
   const stderr = new StderrTail();
   const pending = new Map<number, { resolve(value: unknown): void; reject(error: Error): void; timer?: NodeJS.Timeout }>();
+  const requests: Array<{ method: string; params: Record<string, unknown> }> = [];
   let nextId = 0;
   let turn = 0;
   const session: {
@@ -325,6 +353,7 @@ function fakeSession(includeDiagnostic: boolean, emitToolEvents = false,
     busy: boolean;
     nativeMessages: Map<string, unknown>;
     nativeActiveId: string | null;
+    requests: typeof requests;
     onModel: ((model: string) => void) | undefined;
     onToolCall: ((update: import("../types.js").ToolCallUpdate) => void) | undefined;
     cancelTurn: ((error: Error) => void) | undefined;
@@ -332,7 +361,8 @@ function fakeSession(includeDiagnostic: boolean, emitToolEvents = false,
     stop(): Promise<void>;
   } = {
     child: { stdin: { write(data, callback) {
-      const message = JSON.parse(data) as { id: number; method: string };
+      const message = JSON.parse(data) as { id: number; method: string; params?: Record<string, unknown> };
+      requests.push({ method: message.method, params: message.params ?? {} });
       if (message.method === "turn/start") {
         const id = ++turn;
         if (includeDiagnostic && id === 1) stderr.append("codex child failure api_key=old-provider-secret\n");
@@ -353,7 +383,7 @@ function fakeSession(includeDiagnostic: boolean, emitToolEvents = false,
             }
           }
           const completed = { method: "turn/completed", params: {
-            threadId: "thread-1", turn: { id: `turn-${id}`, status: "failed", error: { message: "synthetic failure" } },
+            threadId: "thread-1", turn: { id: `turn-${id}`, status: completionStatus, ...(completionStatus === "failed" ? { error: { message: "synthetic failure" } } : {}) },
           } };
           onNativeEvent?.(session, completed);
           session.notify(completed);
@@ -363,6 +393,7 @@ function fakeSession(includeDiagnostic: boolean, emitToolEvents = false,
     } } },
     stderr, pending, nextId, threadId: "thread-1", busy: false, cancelTurn: undefined, notify: () => {},
     nativeMessages: new Map(), nativeActiveId: null, onModel: undefined, onToolCall: undefined, stop: async () => {},
+    requests,
   };
   return session;
 }

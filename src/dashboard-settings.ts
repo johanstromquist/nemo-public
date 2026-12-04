@@ -1,5 +1,6 @@
 import type { DashboardAgent, DashboardState } from "./dashboard-state.js";
-import type { Provider } from "./types.js";
+import type { Provider, ProviderModelCatalog } from "./types.js";
+import { modelForSelection } from "./dashboard-model-options.js";
 
 interface DashboardSettingsOptions {
   getState(): DashboardState | null;
@@ -11,6 +12,7 @@ interface DashboardSettingsOptions {
   notice(message: string): void;
   modelLabel(agent: DashboardAgent): string;
   modelSelect(label: string, provider: Provider, value: string, loadCatalog: boolean): HTMLSelectElement;
+  loadModelCatalog(provider: Provider): Promise<ProviderModelCatalog>;
   inspectorRow(label: string, value: string): HTMLElement;
   openSetupWizard(): void;
 }
@@ -78,10 +80,35 @@ export class DashboardSettings {
     const current = state.roles.find(item => item.key === updated.key);
     if (!current) return;
     const merged = { ...updated };
-    for (const field of ["name", "claudeModel", "codexModel", "instructions", "defaultProvider"] as const) {
+    for (const field of ["name", "claudeModel", "codexModel", "claudeEffort", "codexEffort", "instructions", "defaultProvider"] as const) {
       if (current[field] !== baseline[field] && current[field] !== submitted[field]) Object.assign(merged, { [field]: current[field] });
     }
     state.roles = state.roles.map(item => item.key === updated.key ? merged : item);
+  }
+
+  private effortSelect(provider: Provider, modelSelect: HTMLSelectElement, value: string, key: string, saveContext: string): HTMLLabelElement {
+    const field = this.options.node("label"); field.className = "field"; field.hidden = true;
+    field.append(this.options.node("span", `${provider === "claude" ? "CC" : "CX"} · Effort`));
+    const select = this.options.node("select");
+    const render = async (): Promise<void> => {
+      try {
+        const catalog = await this.options.loadModelCatalog(provider);
+        const model = modelForSelection(provider, catalog, modelSelect.value);
+        const levels = model?.supportedEffortLevels ?? [];
+        field.hidden = levels.length === 0;
+        if (!levels.length) { select.replaceChildren(); this.drafts.delete(key); return; }
+        const choices = [{ value: "", label: "Use model default" }, ...levels.map(level => ({ value: level, label: level }))];
+        if (value && !levels.includes(value)) choices.push({ value, label: `${value} (saved)` });
+        select.replaceChildren(...choices.map(choice => { const option = this.options.node("option", choice.label); option.value = choice.value; return option; }));
+        select.value = this.drafts.get(key)?.value ?? value;
+      } catch { field.hidden = true; }
+    };
+    select.value = value;
+    this.bindDraft(select, key, value, saveContext);
+    modelSelect.addEventListener("change", () => { void render(); });
+    field.append(select);
+    if (this.options.isActive()) void render();
+    return field;
   }
 
   private roleEditor(role: DashboardState["roles"][number]): HTMLElement {
@@ -98,9 +125,11 @@ export class DashboardSettings {
     }
     const claudeInput = this.options.modelSelect("CC · Claude model", "claude", role.claudeModel, this.options.isActive());
     const codexInput = this.options.modelSelect("CX · Codex model", "codex", role.codexModel, this.options.isActive());
+    const claudeEffort = this.effortSelect("claude", claudeInput, role.claudeEffort ?? "", `role:${role.key}:claudeEffort`, saveContext);
+    const codexEffort = this.effortSelect("codex", codexInput, role.codexEffort ?? "", `role:${role.key}:codexEffort`, saveContext);
     this.bindDraft(claudeInput, `role:${role.key}:claudeModel`, role.claudeModel, saveContext);
     this.bindDraft(codexInput, `role:${role.key}:codexModel`, role.codexModel, saveContext);
-    fields.append(claudeInput.parentElement!, codexInput.parentElement!);
+    fields.append(claudeInput.parentElement!, claudeEffort, codexInput.parentElement!, codexEffort);
     const instructionField = this.options.node("label"); instructionField.className = "field role-instructions"; instructionField.append(this.options.node("span", "Custom instructions"));
     const instructionInput = this.options.node("textarea"); instructionInput.value = role.instructions; instructionInput.rows = 2; instructionInput.maxLength = 20_000; instructionInput.placeholder = "Optional role-specific instructions"; instructionField.append(instructionInput); fields.append(instructionField);
     this.bindDraft(instructionInput, `role:${role.key}:instructions`, role.instructions, saveContext);
@@ -112,15 +141,19 @@ export class DashboardSettings {
       if (this.savingForms.has(saveContext)) return;
       const state = this.options.getState();
       const baseline = state?.roles.find(item => item.key === role.key) ?? role;
-      const submitted = { name: nameInput.value, claudeModel: claudeInput.value, codexModel: codexInput.value, instructions: instructionInput.value };
+      const submitted = { name: nameInput.value, claudeModel: claudeInput.value, codexModel: codexInput.value,
+        claudeEffort: claudeEffort.querySelector("select")!.value, codexEffort: codexEffort.querySelector("select")!.value, instructions: instructionInput.value };
       const submittedDraftRevisions = this.draftRevisions(`role:${role.key}:`, Object.keys(submitted));
-      const submittedRole = { ...baseline, name: submitted.name.trim(), claudeModel: submitted.claudeModel, codexModel: submitted.codexModel, instructions: submitted.instructions };
+      const submittedRole = { ...baseline, name: submitted.name.trim(), claudeModel: submitted.claudeModel, codexModel: submitted.codexModel,
+        claudeEffort: submitted.claudeEffort, codexEffort: submitted.codexEffort, instructions: submitted.instructions };
       this.savingForms.add(saveContext);
       save.disabled = true;
       try {
-        const updated = await this.options.request<DashboardState["roles"][number]>(`/api/roles/${encodeURIComponent(role.key)}`, { method: "POST", body: JSON.stringify({ name: submittedRole.name, claudeModel: submitted.claudeModel, codexModel: submitted.codexModel, instructions: submitted.instructions }) });
+        const updated = await this.options.request<DashboardState["roles"][number]>(`/api/roles/${encodeURIComponent(role.key)}`, { method: "POST", body: JSON.stringify({ name: submittedRole.name, claudeModel: submitted.claudeModel,
+          codexModel: submitted.codexModel, claudeEffort: submitted.claudeEffort, codexEffort: submitted.codexEffort, instructions: submitted.instructions }) });
         this.clearUnchangedDrafts(`role:${role.key}:`, submittedDraftRevisions);
-        this.clearDraftsMatchingValues(`role:${role.key}:`, { name: updated.name, claudeModel: updated.claudeModel, codexModel: updated.codexModel, instructions: updated.instructions });
+        this.clearDraftsMatchingValues(`role:${role.key}:`, { name: updated.name, claudeModel: updated.claudeModel, codexModel: updated.codexModel,
+          claudeEffort: updated.claudeEffort ?? "", codexEffort: updated.codexEffort ?? "", instructions: updated.instructions });
         this.mergeSavedRole(updated, baseline, submittedRole);
         this.options.notice(`${role.name} settings saved.`);
       } catch (error) { this.options.notice(error instanceof Error ? error.message : "Role could not be saved."); }
@@ -185,6 +218,8 @@ export class DashboardSettings {
     const nameInput = options.node("input"); nameInput.name = "name"; nameInput.required = true; nameInput.maxLength = 80; nameInput.placeholder = "e.g. Research analyst"; nameField.append(nameInput);
     const claudeInput = options.modelSelect("CC · Claude model", "claude", "", options.isActive()); claudeInput.name = "claudeModel";
     const codexInput = options.modelSelect("CX · Codex model", "codex", "", options.isActive()); codexInput.name = "codexModel";
+    const claudeEffort = this.effortSelect("claude", claudeInput, "", `${addDraftPrefix}claudeEffort`, addContext);
+    const codexEffort = this.effortSelect("codex", codexInput, "", `${addDraftPrefix}codexEffort`, addContext);
     const instructions = options.node("textarea"); instructions.name = "instructions"; instructions.rows = 2; instructions.maxLength = 20_000; instructions.placeholder = "Optional instructions";
     this.bindDraft(nameInput, `${addDraftPrefix}name`, "", addContext);
     this.bindDraft(claudeInput, `${addDraftPrefix}claudeModel`, "", addContext);
@@ -192,18 +227,20 @@ export class DashboardSettings {
     this.bindDraft(instructions, `${addDraftPrefix}instructions`, "", addContext);
     const create = options.node("button", "Add role"); create.type = "submit"; create.className = "button primary";
     create.disabled = this.savingForms.has(addContext);
-    add.append(nameField, claudeInput.parentElement!, codexInput.parentElement!, instructions, create);
+    add.append(nameField, claudeInput.parentElement!, claudeEffort, codexInput.parentElement!, codexEffort, instructions, create);
     add.addEventListener("submit", async event => {
       event.preventDefault();
       if (this.savingForms.has(addContext)) return;
-      const submitted = { name: nameInput.value, claudeModel: claudeInput.value, codexModel: codexInput.value, instructions: instructions.value };
+      const submitted = { name: nameInput.value, claudeModel: claudeInput.value, codexModel: codexInput.value,
+        claudeEffort: claudeEffort.querySelector("select")!.value, codexEffort: codexEffort.querySelector("select")!.value, instructions: instructions.value };
       const submittedDraftRevisions = this.draftRevisions(addDraftPrefix, Object.keys(submitted));
       const name = submitted.name.trim();
       const key = name.toLowerCase().normalize("NFKD").replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "").slice(0, 64);
       this.savingForms.add(addContext);
       create.disabled = true;
       try {
-        const created = await options.request<DashboardState["roles"][number]>("/api/roles", { method: "POST", body: JSON.stringify({ key, name, claudeModel: submitted.claudeModel, codexModel: submitted.codexModel, instructions: submitted.instructions }) });
+        const created = await options.request<DashboardState["roles"][number]>("/api/roles", { method: "POST", body: JSON.stringify({ key, name, claudeModel: submitted.claudeModel,
+          codexModel: submitted.codexModel, claudeEffort: submitted.claudeEffort, codexEffort: submitted.codexEffort, instructions: submitted.instructions }) });
         this.clearUnchangedDrafts(addDraftPrefix, submittedDraftRevisions);
         const state = options.getState();
         if (state && !state.roles.some(item => item.key === created.key)) state.roles = [...state.roles, created];

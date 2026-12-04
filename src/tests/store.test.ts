@@ -147,6 +147,32 @@ test("Codex role model changes propagate and keep explicit overrides", async () 
   }
 });
 
+test("role efforts propagate to inherited agents while explicit agent effort overrides persist", async () => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "nemo-role-effort-propagation-"));
+  const store = new AgentStore(path.join(root, "nemo.sqlite"));
+  try {
+    store.updateBuiltinRole({ key: "default-worker", claudeModel: "claude-sonnet", codexModel: "codex-strong",
+      claudeEffort: "medium", codexEffort: "high", instructions: "" });
+    const inherited = store.createAgent({ id: "effort-inherited", name: "Effort inherited", provider: "codex", role: "worker", teamId: null,
+      workspace: root, providerConversationId: null, permissionProfile: "command", assignedRole: "default-worker", model: "codex-strong" });
+    const explicit = store.createAgent({ id: "effort-explicit", name: "Effort explicit", provider: "codex", role: "worker", teamId: null,
+      workspace: root, providerConversationId: null, permissionProfile: "command", assignedRole: "default-worker", model: "codex-strong" });
+    store.updateAgentPreferences(explicit.id, { effort: "low" });
+    assert.deepEqual([store.getAgent(inherited.id)?.effort, store.getAgent(inherited.id)?.effortOverride], [null, false]);
+    assert.deepEqual([store.getAgent(explicit.id)?.effort, store.getAgent(explicit.id)?.effortOverride], ["low", true]);
+
+    store.updateBuiltinRole({ key: "default-worker", claudeModel: "claude-sonnet", codexModel: "codex-strong",
+      claudeEffort: "low", codexEffort: "medium", instructions: "" });
+    assert.deepEqual([store.getAgent(inherited.id)?.effort, store.getAgent(inherited.id)?.effortOverride], ["medium", false]);
+    assert.deepEqual([store.getAgent(explicit.id)?.effort, store.getAgent(explicit.id)?.effortOverride], ["low", true]);
+    store.updateAgentPreferences(explicit.id, { effort: null });
+    assert.deepEqual([store.getAgent(explicit.id)?.effort, store.getAgent(explicit.id)?.effortOverride], ["medium", false]);
+    store.saveCustomRole({ key: "research-worker", name: "Research worker", claudeModel: "claude-sonnet", codexModel: "codex-strong",
+      claudeEffort: "high", codexEffort: "low", instructions: "" });
+    assert.equal(store.getRoleDefinition("research-worker")?.codexEffort, "low");
+  } finally { store.close(); await rm(root, { recursive: true, force: true }); }
+});
+
 test("role-only agents without a requested model inherit role settings when the store opens", async () => {
   const root = await mkdtemp(path.join(os.tmpdir(), "nemo-role-inherit-"));
   const store = new AgentStore(path.join(root, "nemo.sqlite"));

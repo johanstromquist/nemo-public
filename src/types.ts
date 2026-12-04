@@ -6,7 +6,7 @@ export type PermissionProfile = "command" | "read-only";
 export type AgentStatus = "idle" | "working" | "finished";
 export type AgentRole = "master" | "lead" | "worker";
 export type RoleKind = "nemo-control" | "team-lead" | "default-worker" | "custom-worker";
-/** Saved model, default-provider, and instruction settings for a structural or custom worker role. */
+/** Saved provider models, optional supported effort levels, defaults, and instructions for a role. Blank effort uses the selected model's default. */
 export interface RoleDefinition {
   key: string;
   name: string;
@@ -14,14 +14,18 @@ export interface RoleDefinition {
   defaultProvider?: Provider;
   claudeModel: string;
   codexModel: string;
+  claudeEffort?: string;
+  codexEffort?: string;
   instructions: string;
 }
-/** Provider catalog choice. `resolvedModel` identifies the concrete model behind an alias. */
+/** Provider catalog choice. Resolved aliases and optional effort choices come from the harness. */
 export interface ProviderModelOption {
   value: string;
   displayName: string;
   resolvedModel?: string;
   isDefault?: boolean;
+  supportedEffortLevels?: string[];
+  defaultEffortLevel?: string;
 }
 /** Provider-reported model choices and default. Model ordering is preserved as returned. */
 export interface ProviderModelCatalog {
@@ -136,7 +140,7 @@ export interface ToolCallRecord {
 /** Provider callback form of a tool call. Nemo decides result truncation during sanitization. */
 export type ToolCallUpdate = Omit<ToolCallRecord, "resultTruncated"> & { resultTruncated?: boolean };
 
-/** Persistent Nemo seat identity and its current provider/session, role, workspace, and status. */
+/** Persistent Nemo seat identity and its current provider/session, role, model/effort overrides, workspace, and status. */
 export interface AgentRecord {
   id: string;
   name: string;
@@ -145,6 +149,8 @@ export interface AgentRecord {
   assignedRole: string;
   model: string | null;
   modelOverride?: boolean;
+  effort?: string | null;
+  effortOverride?: boolean;
   reportedModel: string | null;
   teamId: string | null;
   /** Derived supervisor. Leads report to Nemo Control and workers report to their current team lead. */
@@ -257,7 +263,7 @@ export interface GuardEvidence {
   failures: number;
 }
 
-/** Complete per-turn provider launch configuration, including Nemo-owned IPC and guard paths. */
+/** Complete provider launch configuration. Effort is omitted when the selected model uses its harness default. */
 export interface TurnOptions {
   agentId: string;
   workspace: string;
@@ -265,6 +271,7 @@ export interface TurnOptions {
   conversationId: string | null;
   permissionProfile: PermissionProfile;
   model?: string | null;
+  effort?: string | null;
   roleInstruction?: string;
   mcpConfigPath: string;
   hookConfigPath: string;
@@ -304,8 +311,8 @@ export interface RuntimeAdapter {
   /** Opens or resumes a saved session without submitting input and reports any replacement Codex session before returning. */
   openSession?(options: TurnOptions, onStatus?: (status: Exclude<ProviderSessionStatus, null>) => void, onModel?: (model: string) => void,
     onSessionRecovery?: (recovery: NativeSessionRecovery) => void): Promise<ProviderSessionStatus>;
-  /** Submits through the harness native input path and separates acknowledgement from completion. */
-  submitMessage?(agentId: string, text: string, onToolCall?: (tool: ToolCallUpdate) => void, clientMessageId?: string, attachments?: ChatAttachmentInput[]): Promise<NativeMessageSubmission>;
+  /** Submits through native input, applying options such as effort to this turn or subsequent queued turns. */
+  submitMessage?(agentId: string, text: string, onToolCall?: (tool: ToolCallUpdate) => void, clientMessageId?: string, attachments?: ChatAttachmentInput[], options?: TurnOptions): Promise<NativeMessageSubmission>;
   /** Stops the owned native session and settles its pending submissions. */
   stop(agentId: string): Promise<void>;
   /** Reports whether this adapter currently owns a live session for the Nemo agent. */
