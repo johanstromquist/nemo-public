@@ -1,5 +1,7 @@
 import assert from "node:assert/strict";
+import { EventEmitter } from "node:events";
 import test from "node:test";
+import { PassThrough } from "node:stream";
 import { mkdtemp, realpath, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
@@ -80,6 +82,52 @@ test("Codex failed turns release only the matching turn usage and ignore another
   assert.equal(session.nativeMessages.has("message-a"), false);
   assert.equal(internals.turnUsage.has("thread-a\u0000turn-a"), false);
   assert.match(failure[0]?.message ?? "", /Codex turn failed: synthetic failure/);
+});
+
+test("Codex app-server exit rejects an acknowledged direct turn and returns the session to idle", async t => {
+  const workspace = await mkdtemp(path.join(os.tmpdir(), "nemo-codex-exit-during-turn-"));
+  const stdout = new PassThrough();
+  const stderr = new PassThrough();
+  const child = Object.assign(new EventEmitter(), { stdout, stderr, pid: undefined, stdin: {
+    write(data: string, callback?: (error?: Error | null) => void) {
+      const request = JSON.parse(data) as { id?: number; method?: string };
+      if (request.id !== undefined) {
+        const result = request.method === "turn/start" ? { turn: { id: "turn-crash" } } : {};
+        setImmediate(() => {
+          stdout.write(`${JSON.stringify({ id: request.id, result })}\n`);
+          if (request.method === "turn/start") setImmediate(() => child.emit("exit", 1, null));
+        });
+      }
+      callback?.(null);
+    },
+  } });
+  const runtime = new CodexRuntime({ findExecutable: async () => "/codex", spawn: () => child as never });
+  const internals = runtime as unknown as {
+    startAppServer(cwd: string): Promise<{
+      threadId: string; restoredStatus: "idle" | "working" | null;
+      onStatusChange?: (status: "idle" | "working") => void;
+    }>;
+    sessions: Map<string, unknown>;
+  };
+  try {
+    const guard = await mockTrustedGuard(t, workspace);
+    const session = await internals.startAppServer(workspace);
+    session.threadId = "thread-crash";
+    session.restoredStatus = "working";
+    const statuses: string[] = [];
+    session.onStatusChange = status => statuses.push(status);
+    internals.sessions.set("agent-crash", session);
+
+    await assert.rejects(runtime.runTurn(turnOptions(workspace, "agent-crash", guard.hookPath, guard.statePath)),
+      /Codex app-server exited \(1\)/);
+    assert.equal(session.restoredStatus, "idle");
+    assert.deepEqual(statuses, ["idle"]);
+    assert.equal(internals.sessions.has("agent-crash"), false, "a dead app-server is not reused for the next turn");
+  } finally {
+    stdout.destroy();
+    stderr.destroy();
+    await rm(workspace, { recursive: true, force: true });
+  }
 });
 
 test("direct and queued Codex paths share tool field decoding but retain their event filters", async t => {
