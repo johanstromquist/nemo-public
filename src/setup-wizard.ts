@@ -5,18 +5,18 @@ import { modelForRole } from "./roles.js";
 export const BUILTIN_SETUP_ROLES = ["nemo-control", "team-lead", "default-worker"] as const;
 export type BuiltinSetupRole = typeof BUILTIN_SETUP_ROLES[number];
 export type SetupProviderStatus = { installed: boolean; signedIn: boolean | null };
-export type SetupProviderStatuses = Record<"claude" | "codex", SetupProviderStatus>;
-export type SetupRoleSelections = Record<BuiltinSetupRole, { claude: string; codex: string; defaultProvider?: Provider | undefined }>;
+export type SetupProviderStatuses = Partial<Record<Provider, SetupProviderStatus>>;
+export type SetupRoleSelections = Record<BuiltinSetupRole, Partial<Record<Provider, string>> & { defaultProvider?: Provider | undefined }>;
 export type SetupChoiceConfirmation = {
-  models: Record<Provider, string>;
-  confirmedProviders: Record<Provider, boolean>;
+  models: Partial<Record<Provider, string>>;
+  confirmedProviders: Partial<Record<Provider, boolean>>;
   defaultProvider: Provider;
   confirmedDefault: boolean;
 };
 export type SetupChoiceConfirmations = Record<BuiltinSetupRole, SetupChoiceConfirmation>;
 
 function activeProviders(providers: SetupProviderStatuses): Provider[] {
-  return RUNTIME_PROVIDER_IDS.filter(provider => providers[provider].installed && providers[provider].signedIn === true);
+  return RUNTIME_PROVIDER_IDS.filter(provider => providers[provider]?.installed && providers[provider]?.signedIn === true);
 }
 
 export function setupRolesReady(roles: readonly RoleDefinition[], providers: SetupProviderStatuses): boolean {
@@ -47,13 +47,13 @@ export function setupConfirmationsMatch(roles: readonly RoleDefinition[], provid
 }
 
 export function setupSelectionsReady(selections: SetupRoleSelections, providers: SetupProviderStatuses,
-  confirmed: Record<BuiltinSetupRole, Record<Provider, boolean>>, confirmedDefaults: Record<BuiltinSetupRole, boolean>): boolean {
+  confirmed: Record<BuiltinSetupRole, Partial<Record<Provider, boolean>>>, confirmedDefaults: Record<BuiltinSetupRole, boolean>): boolean {
   const active = activeProviders(providers);
   if (!active.length) return false;
   return BUILTIN_SETUP_ROLES.every(key => {
     const selection = selections[key];
-    return active.every(provider => selection[provider].trim() && confirmed[key][provider])
-      && Boolean(confirmedDefaults[key] && selection.defaultProvider && active.includes(selection.defaultProvider) && selection[selection.defaultProvider].trim());
+    return active.every(provider => selection[provider]?.trim() && confirmed[key][provider])
+      && Boolean(confirmedDefaults[key] && selection.defaultProvider && active.includes(selection.defaultProvider) && selection[selection.defaultProvider]?.trim());
   });
 }
 
@@ -62,11 +62,11 @@ export function hasUnsetBuiltinRoleModels(roles: readonly RoleDefinition[], prov
   return !setupRolesReady(roles, providers);
 }
 
-export function preselectedModels(catalogs: Partial<Record<"claude" | "codex", ProviderModelCatalog>>): Record<BuiltinSetupRole, { claude: string; codex: string }> {
-  const result: Record<BuiltinSetupRole, { claude: string; codex: string }> = {
-    "nemo-control": { claude: "", codex: "" },
-    "team-lead": { claude: "", codex: "" },
-    "default-worker": { claude: "", codex: "" },
+export function preselectedModels(catalogs: Partial<Record<Provider, ProviderModelCatalog>>): Record<BuiltinSetupRole, Record<Provider, string>> {
+  const result: Record<BuiltinSetupRole, Record<Provider, string>> = {
+    "nemo-control": emptyModels(),
+    "team-lead": emptyModels(),
+    "default-worker": emptyModels(),
   };
   for (const provider of RUNTIME_PROVIDER_IDS) {
     const catalog = catalogs[provider];
@@ -86,10 +86,15 @@ export function builtinRoles(roles: readonly RoleDefinition[]): RoleDefinition[]
   return BUILTIN_SETUP_ROLES.map(key => roles.find(role => role.key === key)).filter((role): role is RoleDefinition => Boolean(role));
 }
 
-export function fullModelId(provider: "claude" | "codex", model: ProviderModelCatalog["models"][number]): string | null {
+export function fullModelId(provider: Provider, model: ProviderModelCatalog["models"][number]): string | null {
   const value = model.value.trim();
+  if (provider === "antigravity") return value || null;
   if (providerMetadata(provider)?.id === "codex") return model.resolvedModel?.trim() || value || null;
   if (value.startsWith("claude-")) return value;
   const resolved = model.resolvedModel?.trim();
   return resolved?.startsWith("claude-") ? resolved : null;
+}
+
+function emptyModels(): Record<Provider, string> {
+  return Object.fromEntries(RUNTIME_PROVIDER_IDS.map(provider => [provider, ""])) as Record<Provider, string>;
 }

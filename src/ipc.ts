@@ -289,7 +289,7 @@ export class LocalIpcServer {
 
 function requireString(value: unknown, label: string): string { if (typeof value !== "string" || !value.trim()) throw new Error(`${label} is required.`); return value; }
 function requireRoleValue(value: unknown): "master" | "lead" | "worker" { if (value === "lead" || value === "worker") return value; throw new Error("Spawned role must be lead or worker."); }
-function requireProvider(value: unknown): "claude" | "codex" { if (value === "claude" || value === "codex") return value; throw new Error("Provider must be claude or codex."); }
+function requireProvider(value: unknown): Provider { if (value === "claude" || value === "codex" || value === "antigravity") return value; throw new Error("Provider must be a supported harness."); }
 
 /** Calls the local agent service with its seat token and method-specific bounded deadline. */
 export async function callLocalService(endpoint: string, token: string, agentId: string, method: string, params: Record<string, unknown> = {}, timeoutMs = requestTimeout(method)): Promise<unknown> {

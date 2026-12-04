@@ -4,12 +4,59 @@ import { createHash } from "node:crypto";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
-import { decodeClaudeRecord, decodeCodexRecord, mergeOrderedHistoryItems, readJsonlHistoryPage, visibleAttachmentMessageText, type NativeHistoryItem } from "../provider/history.js";
+import { decodeAntigravityRecord, decodeClaudeRecord, decodeCodexRecord, mergeOrderedHistoryItems, readJsonlHistoryPage, visibleAttachmentMessageText, type NativeHistoryItem } from "../provider/history.js";
 import { markNemoMessage, parseNemoInboundMessage } from "../message-marker.js";
 import { recoverTranscriptArchiveRotation, rotateTranscriptArchive, transcriptArchiveIndexPath } from "../provider/transcript-archive.js";
 import { codexDocumentInputSuffix } from "../provider/native-message.js";
 
 const sessionId = "history-session-01";
+
+test("Antigravity transcript decodes native user, planner, tool result and final assistant records", () => {
+  const conversationId = "agy-transcript-fixture";
+  const user = decodeAntigravityRecord(conversationId, { type: "USER_INPUT", status: "DONE", source: "USER_EXPLICIT",
+    step_index: 0, created_at: "2026-12-04T20:00:00.000Z", content: "synthetic user prompt" });
+  const planner = decodeAntigravityRecord(conversationId, { type: "PLANNER_RESPONSE", status: "DONE", source: "MODEL",
+    step_index: 4, created_at: "2026-12-04T20:00:01.000Z", thinking: "synthetic private reasoning",
+    tool_calls: [{ name: "read_file", args: { Path: "/workspace/example.txt" } }, { name: "run_command", args: { CommandLine: "pwd" } }] });
+  const toolRead = decodeAntigravityRecord(conversationId, { type: "GENERIC", status: "DONE", source: "MODEL", step_index: 5,
+    created_at: "2026-12-04T20:00:02.000Z", content: "synthetic file result" });
+  const toolCommand = decodeAntigravityRecord(conversationId, { type: "GENERIC", status: "ERROR", source: "MODEL", step_index: 6,
+    created_at: "2026-12-04T20:00:03.000Z", content: "synthetic failure", error: { code: "fixture-error" } });
+  const assistant = decodeAntigravityRecord(conversationId, { type: "PLANNER_RESPONSE", status: "DONE", source: "MODEL",
+    step_index: 7, created_at: "2026-12-04T20:00:04.000Z", content: "synthetic final assistant reply", thinking: "synthetic private reasoning" });
+
+  assert.equal(user[0]?.role, "user");
+  assert.equal(user[0]?.text, "synthetic user prompt");
+  const ordered = mergeOrderedHistoryItems([...user, ...planner, ...toolRead, ...toolCommand, ...assistant]);
+  assert.equal(ordered.length, 4);
+  const [userItem, readItem, commandItem, assistantItem] = ordered;
+  assert.equal(userItem?.text, "synthetic user prompt");
+  assert.equal(readItem?.kind, "tool_call");
+  assert.equal(readItem?.toolCall?.status, "done");
+  assert.equal(readItem?.toolCall?.result, "synthetic file result");
+  assert.equal(commandItem?.kind, "tool_call");
+  assert.equal(commandItem?.toolCall?.status, "failed");
+  assert.equal(assistantItem?.role, "assistant");
+  assert.equal(assistantItem?.text, "synthetic final assistant reply");
+  assert.equal(ordered.some(item => item.text?.includes("private reasoning")), false);
+});
+
+test("Antigravity USER_INPUT extracts the submitted request from native framing and metadata", () => {
+  const prompt = "Reply with AGY-NEMO-OK only. Do not call any tools.";
+  const createdAt = "2026-12-04T19:45:22Z";
+  const decoded = decodeAntigravityRecord("agy-live-shape", {
+    type: "USER_INPUT",
+    status: "DONE",
+    source: "USER_EXPLICIT",
+    step_index: 2,
+    created_at: createdAt,
+    content: `<USER_REQUEST>\n${prompt}\n</USER_REQUEST>\n<ADDITIONAL_METADATA>\nThe current local time is: 2026-12-04T20:45:22+01:00.\n</ADDITIONAL_METADATA>`,
+  });
+
+  assert.equal(decoded.length, 1);
+  assert.equal(decoded[0]?.text, prompt);
+  assert.equal(decoded[0]?.createdAtMs, Date.parse(createdAt));
+});
 
 async function transcriptFixture(prefix: string, fileName: string): Promise<{ root: string; data: string; sourcePath: string; cleanup: () => Promise<void> }> {
   const root = await mkdtemp(path.join(os.tmpdir(), prefix));

@@ -25,7 +25,7 @@ export async function checkPreToolUse(toolName: string, input: unknown, context:
   const command = stringValue(record.command) ?? stringValue(record.cmd) ?? "";
   const targetText = [record.file_path, record.path, record.target, record.paths].flatMap(value =>
     Array.isArray(value) ? value.filter((part): part is string => typeof part === "string") : typeof value === "string" ? [value] : []).join(" ");
-  const isShell = /^(bash|powershell|pwsh|shell|exec|command|cmd)$/i.test(toolName);
+  const isShell = /^(bash|powershell|pwsh|shell|exec|command|cmd|run_command)$/i.test(toolName);
 
   if (context.privateConfigRoot && await referencesPrivateConfig(targetText, command, context, platform, env, isShell)) {
     return deny("Reading Nemo's private runtime configuration is blocked.");

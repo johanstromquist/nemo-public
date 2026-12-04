@@ -194,7 +194,8 @@ export class AgentStore {
     const saved = this.batch(() => this.db.transaction(() => {
       const result = this.db.prepare(`UPDATE role_definitions SET claude_model = @claudeModel, codex_model = @codexModel, claude_effort = @claudeEffort, codex_effort = @codexEffort, provider_models_json = @providerModelsJson, provider_efforts_json = @providerEffortsJson, instructions = @instructions, default_provider = CASE COALESCE(@defaultProvider, default_provider)
           WHEN 'claude' THEN CASE WHEN @claudeModel <> '' THEN 'claude' END
-          WHEN 'codex' THEN CASE WHEN @codexModel <> '' THEN 'codex' END END WHERE role_key = @key AND built_in = 1`)
+          WHEN 'codex' THEN CASE WHEN @codexModel <> '' THEN 'codex' END
+          WHEN 'antigravity' THEN CASE WHEN json_extract(@providerModelsJson, '$.antigravity') <> '' THEN 'antigravity' END END WHERE role_key = @key AND built_in = 1`)
         .run({ ...role, claudeEffort: role.claudeEffort ?? "", codexEffort: role.codexEffort ?? "",
           providerModelsJson: JSON.stringify({ ...role.providerModels, claude: role.claudeModel, codex: role.codexModel }),
           providerEffortsJson: JSON.stringify({ ...role.providerEfforts, claude: role.claudeEffort ?? "", codex: role.codexEffort ?? "" }), defaultProvider: role.defaultProvider ?? null });

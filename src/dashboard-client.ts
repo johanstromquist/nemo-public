@@ -22,12 +22,13 @@ type SetupStatus = { providers: Record<Provider, ProviderAccountStatus>; roles: 
 type SetupSelection = Record<Provider, string> & { defaultProvider?: Provider | undefined };
 let setupStatus: SetupStatus | null = null;
 let setupCatalogs: Partial<Record<Provider, ProviderModelCatalog>> = {};
+const emptyProviderValues = <T>(value: T): Record<Provider, T> => Object.fromEntries(RUNTIME_PROVIDER_IDS.map(provider => [provider, value])) as Record<Provider, T>;
 let setupSelections: Record<"nemo-control" | "team-lead" | "default-worker", SetupSelection> = {
-  "nemo-control": { claude: "", codex: "" }, "team-lead": { claude: "", codex: "" }, "default-worker": { claude: "", codex: "" },
+  "nemo-control": { ...emptyProviderValues("") }, "team-lead": { ...emptyProviderValues("") }, "default-worker": { ...emptyProviderValues("") },
 };
 let setupProjectRoot = "";
 let confirmedSetupModels: Record<"nemo-control" | "team-lead" | "default-worker", Record<Provider, boolean>> = {
-  "nemo-control": { claude: false, codex: false }, "team-lead": { claude: false, codex: false }, "default-worker": { claude: false, codex: false },
+  "nemo-control": emptyProviderValues(false), "team-lead": emptyProviderValues(false), "default-worker": emptyProviderValues(false),
 };
 let confirmedSetupDefaults: Record<"nemo-control" | "team-lead" | "default-worker", boolean> = {
   "nemo-control": false, "team-lead": false, "default-worker": false,
@@ -114,7 +115,7 @@ function loadModelCatalog(provider: Provider): Promise<ProviderModelCatalog> {
 
 async function openSetupWizard(automatic = false): Promise<void> {
   setupStep = 1; setupBusy = false; setupCatalogs = {}; confirmedSetupModels = {
-    "nemo-control": { claude: false, codex: false }, "team-lead": { claude: false, codex: false }, "default-worker": { claude: false, codex: false },
+    "nemo-control": emptyProviderValues(false), "team-lead": emptyProviderValues(false), "default-worker": emptyProviderValues(false),
   };
   confirmedSetupDefaults = { "nemo-control": false, "team-lead": false, "default-worker": false };
   try {
@@ -138,15 +139,12 @@ function initializeSetupSelections(): void {
   if (!setupStatus) return;
   for (const roleKey of ["nemo-control", "team-lead", "default-worker"] as const) {
     const saved = setupStatus.roles.find(item => item.key === roleKey);
-    setupSelections[roleKey] = {
-      defaultProvider: saved?.defaultProvider,
-      claude: saved?.claudeModel ? resolveStoredModelId("claude", saved.claudeModel) : "",
-      codex: saved?.codexModel ? resolveStoredModelId("codex", saved.codexModel) : "",
-    };
-    confirmedSetupModels[roleKey] = {
-      claude: Boolean(setupSelections[roleKey].claude),
-      codex: Boolean(setupSelections[roleKey].codex),
-    };
+    const models = Object.fromEntries(RUNTIME_PROVIDER_IDS.map(provider => {
+      const stored = saved?.providerModels?.[provider] ?? (provider === "claude" ? saved?.claudeModel : provider === "codex" ? saved?.codexModel : "") ?? "";
+      return [provider, stored ? resolveStoredModelId(provider, stored) : ""];
+    })) as Record<Provider, string>;
+    setupSelections[roleKey] = { defaultProvider: saved?.defaultProvider, ...models };
+    confirmedSetupModels[roleKey] = Object.fromEntries(RUNTIME_PROVIDER_IDS.map(provider => [provider, Boolean(models[provider])])) as Record<Provider, boolean>;
     confirmedSetupDefaults[roleKey] = Boolean(saved?.defaultProvider);
   }
 }
@@ -383,13 +381,14 @@ async function saveSetupModels(): Promise<void> {
       const role = setupStatus.roles.find(item => item.key === roleKey)!; const selected = setupSelections[roleKey];
       const defaultProvider = selected.defaultProvider;
       if (!defaultProvider) throw new Error("Choose a default harness for each role.");
-      const claudeModel = providerReady("claude") ? selected.claude : role.claudeModel;
-      const codexModel = providerReady("codex") ? selected.codex : role.codexModel;
-      const saved = await request<DashboardState["roles"][number]>(`/api/roles/${encodeURIComponent(roleKey)}`, { method: "POST", body: JSON.stringify({ name: role.name, claudeModel, codexModel, defaultProvider: selected.defaultProvider, instructions: role.instructions }) });
+      const providerModels = Object.fromEntries(RUNTIME_PROVIDER_IDS.map(provider => [provider,
+        providerReady(provider) ? selected[provider] : role.providerModels?.[provider] ?? (provider === "claude" ? role.claudeModel : provider === "codex" ? role.codexModel : "") ?? ""])) as Record<Provider, string>;
+      const saved = await request<DashboardState["roles"][number]>(`/api/roles/${encodeURIComponent(roleKey)}`, { method: "POST", body: JSON.stringify({ name: role.name, providerModels, defaultProvider, instructions: role.instructions }) });
       setupStatus.roles = setupStatus.roles.map(item => item.key === saved.key ? saved : item);
       if (state) state.roles = state.roles.map(item => item.key === saved.key ? saved : item);
       confirmedChoices[roleKey] = {
-        models: { claude: saved.claudeModel, codex: saved.codexModel },
+        models: Object.fromEntries(RUNTIME_PROVIDER_IDS.map(provider => [provider,
+          saved.providerModels?.[provider] ?? (provider === "claude" ? saved.claudeModel : provider === "codex" ? saved.codexModel : "") ?? ""])) as Record<Provider, string>,
         confirmedProviders: { ...confirmedSetupModels[roleKey] },
         defaultProvider,
         confirmedDefault: confirmedSetupDefaults[roleKey],

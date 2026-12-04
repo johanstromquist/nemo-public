@@ -43,7 +43,7 @@ export interface ProviderExecutableDiscoveryOptions {
 }
 
 export async function findProviderExecutable(
-  provider: "claude" | "codex",
+  provider: import("./types.js").Provider,
   env: NodeJS.ProcessEnv = process.env,
   options: ProviderExecutableDiscoveryOptions = {},
 ): Promise<string> {
@@ -65,6 +65,8 @@ export async function findProviderExecutable(
   const windows = platform === "win32";
   const candidates = [
     ...(home ? executable.userInstallDirectories.map(directory => pathApi.join(home, directory, windows ? `${executable.command}.exe` : executable.command)) : []),
+    ...(windows && provider === "antigravity" && home
+      ? executable.userInstallDirectories.map(directory => path.win32.join(home, directory, `${executable.command}.cmd`)) : []),
     ...(windows && executable.windowsNpmShim && env.APPDATA ? [path.win32.join(env.APPDATA, "npm", `${executable.command}.cmd`)] : []),
     ...(windows ? [] : [...executable.homebrewFallbacks]),
   ];
@@ -109,7 +111,7 @@ export async function resolveWindowsCodexNpmShim(
 }
 
 async function resolveProviderPath(
-  provider: "claude" | "codex",
+  provider: import("./types.js").Provider,
   executable: string,
   platform: NodeJS.Platform,
   architecture: NodeJS.Architecture,

@@ -4,7 +4,7 @@ Build Nemo, choose the workspace and role models, and open the local dashboard.
 
 ## Before you start
 
-You need Node.js 22.23.5 (npm 10.9.9), a browser, and at least one installed provider CLI: Claude Code or Codex. Nemo does not install or package either CLI. Claude Code uses its local sign-in; Codex signs in through Nemo's setup wizard.
+You need Node.js 22.23.5 (npm 10.9.9), a browser, and at least one installed provider CLI: Claude Code, Codex, or Antigravity (`agy`). Nemo does not install or package provider CLIs. Claude Code uses its local sign-in; Codex signs in through Nemo's setup wizard; Antigravity must already be authenticated in its CLI.
 
 ## Steps
 
@@ -42,6 +42,8 @@ You need Node.js 22.23.5 (npm 10.9.9), a browser, and at least one installed pro
 The dashboard opens on localhost. The agent list includes Nemo Control; its status becomes visible as the provider starts. Setup saves the project root and role choices for this Nemo data directory.
 
 A cold Codex launch can take up to two minutes, especially on Windows. If the Codex setup card cannot confirm sign-in, read the diagnostic and select **Retry Codex check** after correcting the reported issue. If Codex is installed, **Sign in with Codex** is available while sign-in is unconfirmed or signed out; selecting it opens the sign-in page in your default browser. If Nemo cannot open the browser, use the fallback sign-in link shown on the setup card. On Windows, Nemo can start Codex from a supported npm installation. If the diagnostic names a missing native executable, check the Codex npm install or set `NEMO_CODEX_PATH` to the full path of a working `codex.exe`, then restart Nemo.
+
+Antigravity readiness uses `agy models`: Nemo treats a successful command with a non-empty model list as ready. Install `agy` on `PATH` or in `~/.local/bin` and authenticate it before choosing Antigravity. Nemo installs its MCP and guard configuration in a workspace-scoped `.agents/plugins` directory and does not change the global Gemini MCP configuration. Antigravity model choices come from the live CLI catalog. Its current Nemo integration accepts text and extracted document input; image attachments, transcript archiving, and runtime switching are unavailable.
 
 Nemo stores Codex sign-in and rollout data under `<NEMO_DATA_DIR>/codex-home` and always launches Codex with that installation-specific home. Sign in once through the Nemo setup wizard. A different Nemo data directory has a separate Codex sign-in.
 

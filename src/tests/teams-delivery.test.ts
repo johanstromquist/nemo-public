@@ -8,7 +8,7 @@ import { LocalIpcServer, callLocalService } from "../ipc.js";
 import { AgentStore } from "../store.js";
 import { NemoRunner } from "../runner.js";
 import { markNemoMessage, parseNemoInboundMessage } from "../message-marker.js";
-import { decodeCodexRecord } from "../provider/history.js";
+import { decodeAntigravityRecord, decodeCodexRecord } from "../provider/history.js";
 import { chronologicalConversationTimeline } from "../conversation-timeline.js";
 import type { ConversationTimelinePage, MessageRecord, NativeHistoryItem, Provider, RuntimeAdapter, ToolCallUpdate, TurnOptions, TurnResult } from "../types.js";
 
@@ -182,6 +182,124 @@ test("native provider acknowledgement records one direct message without a Nemo 
     const leadHistory = await runner.conversationHistoryPage(lead.id);
     assert.ok(leadHistory.items.some(item => item.kind === "message" && item.message.text.includes("inspect the plan")));
     assert.deepEqual(nativeTranscriptWriteCounts(root, lead.id), { messages: 0, entries: 0, usage: 0, plans: 0, results: 0 });
+  } finally { await runner.close(); await rm(root, { recursive: true, force: true }); }
+});
+
+test("Antigravity repeated direct prompts pair the live overlay with the nearest native input on reload", async () => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "nemo-antigravity-direct-history-"));
+  const sessionId = "agy-direct-history-session";
+  let liveSession = false;
+  const prompt = "synthetic direct prompt";
+  const nativeUserContent = (text: string, createdAt: string) => `<USER_REQUEST>\n${text}\n</USER_REQUEST>\n<ADDITIONAL_METADATA>\nThe current local time is: ${createdAt}.\n</ADDITIONAL_METADATA>`;
+  const olderCreatedAt = new Date(Date.now() - 60_000).toISOString();
+  const history: NativeHistoryItem[] = [
+    ...decodeAntigravityRecord(sessionId, { type: "USER_INPUT", status: "DONE", source: "USER_EXPLICIT", step_index: 0,
+      created_at: olderCreatedAt, content: nativeUserContent(prompt, olderCreatedAt) }),
+    ...decodeAntigravityRecord(sessionId, { type: "PLANNER_RESPONSE", status: "DONE", source: "MODEL", step_index: 1,
+      created_at: new Date(Date.parse(olderCreatedAt) + 1).toISOString(), content: "synthetic older assistant reply" }),
+  ];
+  let finish!: (result: TurnResult) => void;
+  const completion = new Promise<TurnResult>(resolve => { finish = resolve; });
+  const runtime: RuntimeAdapter = {
+    provider: "antigravity",
+    async runTurn(): Promise<TurnResult> { throw new Error("unexpected provider turn"); },
+    async openSession() { liveSession = true; return "idle"; },
+    async submitMessage(_agentId, text, _onToolCall, clientMessageId) {
+      const createdAt = new Date().toISOString();
+      history.push(
+        ...decodeAntigravityRecord(sessionId, { type: "USER_INPUT", status: "DONE", source: "USER_EXPLICIT", step_index: 2, created_at: createdAt,
+          content: nativeUserContent(text, createdAt) }),
+        ...decodeAntigravityRecord(sessionId, { type: "PLANNER_RESPONSE", status: "DONE", source: "MODEL", step_index: 3,
+          created_at: new Date(Date.parse(createdAt) + 1).toISOString(), content: "synthetic assistant reply" }),
+      );
+      return { clientMessageId: clientMessageId!, nativeSessionId: sessionId, completion };
+    },
+    async readHistoryPage() { return { items: history, nextCursor: null }; },
+    async stop() { liveSession = false; },
+    hasLiveSession() { return liveSession; },
+    async close() {},
+  };
+  const runner = new NemoRunner({ dataDirectory: root, runtimes: { antigravity: runtime }, prepareRuntimeConfig: async () => ({
+    mcpConfigPath: "mcp", hookConfigPath: "hooks", mcpServerPath: "server", guardHookPath: "guard", ipcEndpoint: "endpoint", agentToken: "token",
+    privateConfigRoot: "private", guardEvidencePath: "evidence", codexGuardStatePath: "state",
+  }) });
+  try {
+    await runner.start();
+    const agent = runner.store.createAgent({ id: "agy-direct-agent", name: "Antigravity direct", provider: "antigravity", role: "master", teamId: null,
+      workspace: root, providerConversationId: sessionId, permissionProfile: "command" });
+    const accepted = await runner.talkToAgent(agent.id, prompt);
+    finish({ turnId: "agy-direct-turn", conversationId: sessionId, text: "synthetic assistant reply", usage: null,
+      plan: { available: false, reason: "not reported", status: null, utilizationPercent: null, updatedAt: null, windows: [] },
+      guardEvidence: { evaluations: 0, denials: 0, failures: 0 }, exitCode: 0 });
+    await waitUntil(() => runner.store.getAgent(agent.id)?.status === "idle");
+
+    const reloaded = await runner.conversationHistoryPage(agent.id);
+    assert.deepEqual(reloaded.items.map(item => item.kind === "entry" ? { role: item.entry.role, text: item.entry.text } : null), [
+      { role: "user", text: prompt }, { role: "assistant", text: "synthetic older assistant reply" },
+      { role: "user", text: prompt }, { role: "assistant", text: "synthetic assistant reply" },
+    ]);
+    assert.equal(reloaded.items.filter(item => item.kind === "entry" && item.entry.role === "user" && item.entry.text === prompt).length, 2);
+    const olderNative = reloaded.items.find(item => item.kind === "entry" && item.entry.nativeId === `antigravity:user:${sessionId}:0`);
+    const currentNative = reloaded.items.find(item => item.kind === "entry" && item.entry.nativeId === `antigravity:user:${sessionId}:2`);
+    assert.equal(olderNative?.kind, "entry");
+    assert.equal(currentNative?.kind, "entry");
+    assert.notEqual(olderNative?.entry.nativeClientMessageId, accepted.nativeClientMessageId);
+    assert.equal(currentNative?.entry.nativeClientMessageId, accepted.nativeClientMessageId);
+    assert.equal(reloaded.items.filter(item => item.kind === "entry" && item.entry.role === "assistant" && item.entry.text === "synthetic assistant reply").length, 1);
+    assert.equal(reloaded.items.filter(item => item.kind === "entry" && item.entry.role === "assistant" && item.entry.text === "synthetic older assistant reply").length, 1);
+  } finally { await runner.close(); await rm(root, { recursive: true, force: true }); }
+});
+
+test("Antigravity startup and direct USER_INPUT framing reloads once in chronological order", async () => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "nemo-antigravity-startup-history-"));
+  const sessionId = "agy-startup-history-session";
+  const history: NativeHistoryItem[] = [];
+  let liveSession = false;
+  let submissions = 0;
+  const runtime: RuntimeAdapter = {
+    provider: "antigravity",
+    async runTurn(): Promise<TurnResult> { throw new Error("unexpected provider turn"); },
+    async openSession() { liveSession = true; return "idle"; },
+    async submitMessage(_agentId, text, _onToolCall, clientMessageId) {
+      const createdAt = new Date(Date.now() + submissions).toISOString();
+      const step = submissions * 2;
+      const userContent = `<USER_REQUEST>\n${text}\n</USER_REQUEST>\n<ADDITIONAL_METADATA>\nThe current local time is: ${createdAt}.\n</ADDITIONAL_METADATA>`
+        + (submissions === 0 ? "\n<USER_SETTINGS_CHANGE>\nA model selection changed.\n</USER_SETTINGS_CHANGE>" : "");
+      history.push(
+        ...decodeAntigravityRecord(sessionId, { type: "USER_INPUT", status: "DONE", source: "USER_EXPLICIT", step_index: step,
+          created_at: createdAt, content: userContent }),
+        ...decodeAntigravityRecord(sessionId, { type: "PLANNER_RESPONSE", status: "DONE", source: "MODEL", step_index: step + 1,
+          created_at: new Date(Date.parse(createdAt) + 1).toISOString(), content: submissions === 0 ? "READY" : "AGY-NEMO-OK" }),
+      );
+      submissions++;
+      return { clientMessageId: clientMessageId!, nativeSessionId: sessionId, completion: Promise.resolve({
+        turnId: `agy-turn-${submissions}`, conversationId: sessionId, text: submissions === 1 ? "READY" : "AGY-NEMO-OK", usage: null,
+        plan: { available: false, reason: "not reported", status: null, utilizationPercent: null, updatedAt: null, windows: [] },
+        guardEvidence: { evaluations: 0, denials: 0, failures: 0 }, exitCode: 0,
+      }) };
+    },
+    async readHistoryPage() { return { items: history, nextCursor: null }; },
+    async stop() { liveSession = false; },
+    hasLiveSession() { return liveSession; },
+    async close() {},
+  };
+  const runner = new NemoRunner({ dataDirectory: root, runtimes: { antigravity: runtime }, prepareRuntimeConfig: async () => ({
+    mcpConfigPath: "mcp", hookConfigPath: "hooks", mcpServerPath: "server", guardHookPath: "guard", ipcEndpoint: "endpoint", agentToken: "token",
+    privateConfigRoot: "private", guardEvidencePath: "evidence", codexGuardStatePath: "state",
+  }) });
+  try {
+    await runner.start();
+    const agent = await runner.startMaster("antigravity", root, "Reply with AGY-NEMO-OK only.");
+    await waitUntil(() => submissions === 2 && runner.store.getAgent(agent.id)?.status === "idle");
+
+    const reloaded = await runner.conversationHistoryPage(agent.id);
+    assert.deepEqual(reloaded.items.map(item => item.kind === "entry" ? `${item.entry.role}: ${item.entry.text}` : "delivery"), [
+      "user: This is your startup check. Do not start work, call tools, or delegate. Respond with READY and wait for your first instruction.",
+      "assistant: READY",
+      "user: Reply with AGY-NEMO-OK only.",
+      "assistant: AGY-NEMO-OK",
+    ]);
+    assert.equal(reloaded.items.filter(item => item.kind === "entry" && item.entry.role === "user").length, 2);
   } finally { await runner.close(); await rm(root, { recursive: true, force: true }); }
 });
 
