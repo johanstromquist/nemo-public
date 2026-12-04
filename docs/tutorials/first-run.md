@@ -4,7 +4,7 @@ Build Nemo, choose the workspace and role models, and open the local dashboard.
 
 ## Before you start
 
-You need Node.js 22.23.5 (npm 10.9.9), a browser, and at least one installed and signed-in provider CLI: Claude Code or Codex. Nemo uses the provider's existing local sign-in and does not install or package either CLI.
+You need Node.js 22.23.5 (npm 10.9.9), a browser, and at least one installed provider CLI: Claude Code or Codex. Nemo does not install or package either CLI. Claude Code uses its local sign-in; Codex signs in through Nemo's setup wizard.
 
 ## Steps
 
@@ -42,6 +42,8 @@ You need Node.js 22.23.5 (npm 10.9.9), a browser, and at least one installed and
 The dashboard opens on localhost. The agent list includes Nemo Control; its status becomes visible as the provider starts. Setup saves the project root and role choices for this Nemo data directory.
 
 A cold Codex launch can take up to two minutes, especially on Windows. If the Codex setup card cannot confirm sign-in, read the diagnostic and select **Retry Codex check** after correcting the reported issue. If Codex is installed, **Sign in with Codex** is available while sign-in is unconfirmed or signed out. On Windows, Nemo can start Codex from a supported npm installation. If the diagnostic names a missing native executable, check the Codex npm install or set `NEMO_CODEX_PATH` to the full path of a working `codex.exe`, then restart Nemo.
+
+Nemo stores Codex sign-in and rollout data under `<NEMO_DATA_DIR>/codex-home` and always launches Codex with that installation-specific home. Sign in once through the Nemo setup wizard. A different Nemo data directory has a separate Codex sign-in.
 
 ## Next steps
 
