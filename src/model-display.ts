@@ -1,8 +1,12 @@
-import type { Provider, ProviderModelCatalog, ProviderModelOption } from "./types.js";
+import type { PermissionProfile, Provider, ProviderModelCatalog, ProviderModelOption } from "./types.js";
 
 /** Returns the fixed panel name for the master while preserving configured names for other seats. */
 export function dashboardAgentDisplayName(agent: { name: string; role: string }): string {
   return agent.role === "master" ? "Nemo Control" : agent.name;
+}
+
+export function permissionProfileLabel(profile: PermissionProfile): string {
+  return profile === "command" ? "Full access" : "Read-only";
 }
 
 export function formatModelDisplayName(provider: Provider, model: ProviderModelOption): string {

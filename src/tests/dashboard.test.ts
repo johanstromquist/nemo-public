@@ -729,7 +729,7 @@ test("dashboard serves state and requires same-origin session authorization for 
     const clientSource = await client.text();
     assert.match(clientSource, /renderMarkdown/);
     assert.match(clientSource, /model-display\.js/);
-    assert.match(clientSource, /inspectorRow\("Profile", agent\.permissionProfile\)/);
+    assert.match(clientSource, /inspectorRow\("Permissions", permissionProfileLabel\(agent\.permissionProfile\)\)/);
     assert.match(clientSource, /Decommission agent/);
     const settings = await fetch(new URL("dashboard-settings.js", dashboard.url));
     assert.equal(settings.status, 200);

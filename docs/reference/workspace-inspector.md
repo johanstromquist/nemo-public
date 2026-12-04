@@ -4,11 +4,13 @@ Use the right-hand panel in the Nemo dashboard to inspect your workspace and man
 
 ## Overview
 
-**Agent activity** shows counts for all seats. **Selected agent** shows the seat’s name, role, harness, model, profile, workspace, and any recent error. Use **Decommission agent** here to stop and hide the selected seat while preserving its conversation.
+**Agent activity** shows counts for all seats. **Selected agent** shows the seat’s name, role, harness, model, permissions, workspace, and any recent error. **Permissions** is read-only: `command` appears as **Full access**, and `read-only` appears as **Read-only**. Use **Decommission agent** here to stop and hide the selected seat while preserving its conversation.
 
 The **Role** selector offers the built-in role for the seat’s position in the chain and any custom worker roles. Changing role updates the seat’s inherited model unless it has an explicit model override. The **Model** selector uses the selected harness’s live catalog and shows the harness-reported model when available. Choose a catalog model and click **Save harness and model** to pin it, or choose **Use role’s model** to clear the override. An idle seat uses the saved model on its next turn. If the seat is busy, the running turn finishes with its current model and later turns use the saved choice. The overview updates from the saved response while preserving the focused control.
 
 To switch harnesses, wait until the seat is idle, choose a **Harness**, then choose from that harness’s model list and save. Nemo keeps the seat identity and earlier transcript history. [Change an agent runtime](../how-to/change-agent-runtime.md)
+
+Select **Browse** beside **Workspace** to choose a folder with the native folder picker. Nemo resolves the selected path and requires it to exist as a directory. Browse is disabled while the selected seat is working; stop the current turn before changing its workspace. Nemo stops an idle provider session, saves the new workspace, and starts a fresh provider session on the next turn. Earlier native-session history remains available under its original workspace.
 
 ## Artefacts
 

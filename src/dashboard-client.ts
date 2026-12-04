@@ -3,7 +3,7 @@ import { chronologicalConversationTimeline, ConversationRequestOwner } from "./c
 import type { AgentRecord, ArtifactRecord, ChatAttachmentSummary, ConversationTimelineItem, ConversationTimelinePage, Provider, ProviderAccountStatus, ProviderModelCatalog, ProviderPlanStatus, ToolCallRecord } from "./types.js";
 import { renderMarkdown } from "./markdown.js";
 import { harnessChipLabel } from "./harness.js";
-import { dashboardAgentDisplayName, resolveDisplayedModel, resolvePendingModel } from "./model-display.js";
+import { dashboardAgentDisplayName, permissionProfileLabel, resolveDisplayedModel, resolvePendingModel } from "./model-display.js";
 import { fullModelId, preselectedModels, setupSelectionsReady, type SetupChoiceConfirmations } from "./setup-wizard.js";
 import { modelCatalogChoices, modelForSelection, type ModelSelectChoice } from "./dashboard-model-options.js";
 import { ComposerDraftState } from "./composer-drafts.js";
@@ -812,7 +812,7 @@ function renderOverviewAgent(workspace: HTMLElement, current: DashboardState, ag
     const effortField = node("label"); effortField.className = "field"; effortField.hidden = true;
     effortField.append(node("span", "Effort"));
     const effortSelect = node("select"); effortSelect.setAttribute("aria-label", "Effort"); effortField.append(effortSelect);
-    const save = node("button", "Save harness and model"); save.type = "button"; save.className = "button";
+    const save = node("button", "Save harness and model"); save.type = "button"; save.className = "button overview-spaced-action";
     const hint = node("p"); hint.className = "notice-line"; hint.setAttribute("role", "status");
     let loading = false;
     let saving = false;
@@ -924,8 +924,40 @@ function renderOverviewAgent(workspace: HTMLElement, current: DashboardState, ag
       } finally { saving = false; updateControls(); }
     });
     workspace.append(harnessField, modelField, effortField, save, hint,
-      inspectorRow("Profile", agent.permissionProfile), inspectorRow("Workspace", agent.workspace));
-    const decommission = node("button", "Decommission agent"); decommission.type = "button"; decommission.className = "button settings-danger";
+      inspectorRow("Permissions", permissionProfileLabel(agent.permissionProfile)));
+    const workspaceRow = node("div"); workspaceRow.className = "inspector-row overview-workspace-row";
+    workspaceRow.append(node("span", "Workspace"));
+    const workspaceControls = node("div"); workspaceControls.className = "overview-workspace-controls";
+    const workspaceValue = node("span", agent.workspace); workspaceValue.className = "inspector-value";
+    const browse = node("button", "Browse"); browse.type = "button"; browse.className = "button overview-inline-button";
+    const updateBrowseState = (): void => {
+      const working = selectedAgent.status === "working";
+      browse.disabled = working || workspaceBusy;
+      browse.title = working ? "Stop the agent's current turn first" : "";
+    };
+    let workspaceBusy = false;
+    browse.addEventListener("click", async () => {
+      if (browse.disabled) return;
+      workspaceBusy = true; updateBrowseState();
+      try {
+        const selected = await request<{ workspace: string | null }>("/api/pick-folder", { method: "POST", body: "{}" });
+        if (!selected.workspace) return;
+        const saved = await request<{ workspace: string; reportedModel: string | null }>(`/api/agents/${encodeURIComponent(selectedAgent.id)}/workspace`, {
+          method: "POST", body: JSON.stringify({ workspace: selected.workspace }),
+        });
+        selectedAgent = { ...selectedAgent, workspace: saved.workspace, reportedModel: saved.reportedModel };
+        if (state) {
+          state = { ...state, agents: state.agents.map(agent => agent.id === selectedAgent.id ? selectedAgent : agent) };
+          renderTree(state); renderHeader(selectedAgent);
+        }
+        workspaceValue.textContent = selectedAgent.workspace;
+        loadChoices();
+      } catch (error) { notice(error instanceof Error ? error.message : "Workspace could not be changed."); }
+      finally { workspaceBusy = false; updateBrowseState(); }
+    });
+    updateBrowseState();
+    workspaceControls.append(workspaceValue, browse); workspaceRow.append(workspaceControls); workspace.append(workspaceRow);
+    const decommission = node("button", "Decommission agent"); decommission.type = "button"; decommission.className = "button settings-danger overview-spaced-action";
     decommission.addEventListener("click", async () => {
       decommission.disabled = true;
       try {
