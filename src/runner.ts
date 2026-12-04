@@ -43,6 +43,11 @@ export class AgentStoppedError extends Error {
   constructor() { super("This Nemo agent is stopped."); }
 }
 
+/** Workspace edits are refused while the agent or its provider lifecycle is active. */
+export class AgentWorkspaceChangeConflictError extends Error {
+  constructor(message = "Stop the agent's current turn first") { super(message); }
+}
+
 /** Hooks for completed provider turns and provider failures. */
 export interface NemoRunnerOptions {
   dataDirectory?: string;
@@ -282,6 +287,45 @@ export class NemoRunner {
   createDashboardTeam(name: string) {
     this.ensureStarted();
     return this.store.createTeam(randomUUID(), name);
+  }
+
+  async changeAgentWorkspace(agentId: string, workspace: string): Promise<AgentRecord> {
+    this.ensureStarted();
+    const first = this.store.getAgent(agentId);
+    if (!first) throw new Error("Nemo agent was not found.");
+    if (first.status === "working") throw new AgentWorkspaceChangeConflictError();
+    if (first.status !== "idle") throw new AgentWorkspaceChangeConflictError("Only an idle agent can change workspace.");
+
+    return this.withRuntimeSwitchLock(agentId, async () => {
+      const current = this.store.getAgent(agentId);
+      if (!current) throw new Error("Nemo agent was not found.");
+      if (current.status === "working" || this.startupTurns.has(agentId) || this.sessionRestores.has(agentId)
+        || (this.nativeTurnCounts.get(agentId) ?? 0) > 0 || (this.pendingNativeInputs.get(agentId) ?? 0) > 0
+        || (this.reservedDispatches.get(agentId) ?? 0) > 0 || this.lifecycleOperations.has(agentId) || this.archivingAgents.has(agentId)) {
+        throw new AgentWorkspaceChangeConflictError();
+      }
+      if (current.status !== "idle") throw new AgentWorkspaceChangeConflictError("Only an idle agent can change workspace.");
+      const trustedRoot = current.role === "master" ? workspace : this.store.getMaster()?.workspace ?? workspace;
+      const nextWorkspace = current.provider === "codex" ? await resolveTrustedCodexWorkspace(workspace, trustedRoot) : workspace;
+      if (current.role === "master") {
+        for (const child of this.store.listAgents()) {
+          if (child.id === current.id || child.provider !== "codex" || child.status === "finished") continue;
+          await resolveTrustedCodexWorkspace(child.workspace, nextWorkspace);
+        }
+      }
+      this.lifecycleOperations.add(agentId);
+      try {
+        this.cancelArchiveCheck(agentId);
+        const runtime = this.runtimes[current.provider];
+        if (runtime.hasLiveSession(agentId)) {
+          await runtime.stop(agentId);
+          if (runtime.hasLiveSession(agentId)) throw new Error("The provider session did not stop.");
+        }
+        const updated = this.store.updateAgentWorkspace(agentId, nextWorkspace);
+        this.lastErrors.delete(agentId);
+        return updated;
+      } finally { this.lifecycleOperations.delete(agentId); }
+    });
   }
 
   async updateAgentPreferences(id: string, update: { assignedRole?: string; model?: string | null; effort?: string | null }): Promise<AgentRecord> {

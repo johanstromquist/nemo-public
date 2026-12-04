@@ -8,7 +8,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { isWithinPath } from "./paths.js";
 import { classifyArtifact } from "./artifacts.js";
-import { AgentStoppedError, type NemoRunner } from "./runner.js";
+import { AgentStoppedError, AgentWorkspaceChangeConflictError, type NemoRunner } from "./runner.js";
 import { dashboardPage } from "./dashboard-page.js";
 import { diffDashboardState, readDashboardState, type DashboardState } from "./dashboard-state.js";
 import { redactSecretShaped } from "./provider/diagnostics.js";
@@ -19,6 +19,8 @@ import type { Provider, RoleDefinition } from "./types.js";
 import { providerMetadata, isRuntimeProvider, RUNTIME_PROVIDER_IDS } from "./provider/metadata.js";
 import { effortForRole } from "./roles.js";
 import { openExternalUrl } from "./open-browser.js";
+import { pickFolder } from "./pick-folder.js";
+import { CodexGuardUnavailableError } from "./provider/codex-project-guard.js";
 
 const MAX_REQUEST_BYTES = 256 * 1024;
 const here = path.dirname(fileURLToPath(import.meta.url));
@@ -59,7 +61,8 @@ export class NemoDashboard {
 
   constructor(private readonly runner: NemoRunner, private readonly portOverride?: number,
     private readonly startup?: { workspace: string; permissionProfile: "command" | "read-only"; prompt: string },
-    private readonly externalUrlOpener: (url: string) => Promise<void> = openExternalUrl) {
+    private readonly externalUrlOpener: (url: string) => Promise<void> = openExternalUrl,
+    private readonly folderPicker: () => Promise<string | null> = pickFolder) {
     this.server = createServer((request, response) => { void this.handle(request, response); });
     this.server.on("connection", socket => {
       this.sockets.add(socket);
@@ -334,6 +337,12 @@ export class NemoDashboard {
       if (request.method === "POST") {
         if (!this.authorizedMutation(request)) { this.fail(response, 403, "Dashboard session check failed."); return; }
         const body = await readJsonBody(request);
+        // POST /api/pick-folder opens the native picker and returns null when canceled.
+        if (url.pathname === "/api/pick-folder") {
+          try { this.json(response, 200, { workspace: await this.folderPicker() }); }
+          catch { throw new DashboardClientError(500, "The folder picker could not be opened."); }
+          return;
+        }
         // POST /api/setup/codex-login starts the provider's interactive login flow.
         if (url.pathname === "/api/setup/codex-login") {
           const login = await this.runner.startCodexLogin();
@@ -353,6 +362,29 @@ export class NemoDashboard {
           if (!resolved || !info?.isDirectory()) { this.fail(response, 400, "Project root must be an existing directory."); return; }
           this.runner.store.setProjectRoot(resolved);
           this.json(response, 200, { projectRoot: resolved }); return;
+        }
+        // POST /api/agents/:id/workspace changes an idle seat's workspace and starts its next turn fresh.
+        const workspaceChange = /^\/api\/agents\/([^/]+)\/workspace$/.exec(url.pathname);
+        if (workspaceChange) {
+          if (typeof body.workspace !== "string" || !body.workspace.trim()) { this.fail(response, 400, "Workspace path is required."); return; }
+          const agentId = decodeURIComponent(workspaceChange[1]!);
+          const current = this.runner.store.getAgent(agentId);
+          if (!current) { this.fail(response, 404, "Nemo agent was not found."); return; }
+          if (current.status === "working") { this.fail(response, 409, "Stop the agent's current turn first"); return; }
+          if (current.status !== "idle") { this.fail(response, 409, "Only an idle agent can change workspace."); return; }
+          const resolved = await realpath(path.resolve(body.workspace.trim())).catch(() => null);
+          const info = resolved ? await stat(resolved).catch(() => null) : null;
+          if (!resolved || !info?.isDirectory()) { this.fail(response, 400, "Workspace must be an existing directory."); return; }
+          try {
+            const updated = await this.runner.changeAgentWorkspace(agentId, resolved);
+            this.json(response, 200, { workspace: updated.workspace, reportedModel: updated.reportedModel });
+          }
+          catch (error) {
+            if (error instanceof AgentWorkspaceChangeConflictError) { this.fail(response, 409, error.message); return; }
+            if (error instanceof CodexGuardUnavailableError) { this.fail(response, 400, error.message); return; }
+            throw error;
+          }
+          return;
         }
         // POST /api/setup/finish validates current signed-in model choices before starting a missing master.
         if (url.pathname === "/api/setup/finish") {

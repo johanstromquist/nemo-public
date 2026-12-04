@@ -417,6 +417,19 @@ export class AgentStore {
     this.publish(id);
   }
 
+  updateAgentWorkspace(id: string, workspace: string): AgentRecord {
+    const saved = this.db.transaction(() => {
+      const current = this.getAgent(id);
+      if (!current) throw new Error("Nemo agent was not found.");
+      if (current.providerConversationId) this.recordNativeSession(id, current.provider, current.providerConversationId, current.workspace);
+      this.db.prepare("UPDATE agents SET workspace = ?, conversation_id = NULL, reported_model = NULL WHERE id = ?")
+        .run(workspace, id);
+      return this.getAgent(id)!;
+    })();
+    this.publish(id);
+    return saved;
+  }
+
   switchAgentRuntime(id: string, provider: Provider, model: string | null, providerConversationId: string | null = null, modelOverride?: boolean): AgentRecord {
     const saved = this.db.transaction(() => {
       const current = this.getAgent(id);
