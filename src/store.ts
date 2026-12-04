@@ -1,4 +1,7 @@
-import Database from "better-sqlite3";
+import { createRequire } from "node:module";
+import { loadBetterSqlite } from "./sqlite-diagnostics.js";
+import type Database from "better-sqlite3";
+const DatabaseRuntime = loadBetterSqlite(() => createRequire(import.meta.url)("better-sqlite3") as typeof Database);
 import { mkdirSync } from "node:fs";
 import path from "node:path";
 import type { AgentRecord, AgentRole, ArtifactRecord, ChatAttachmentInput, ChatAttachmentSummary, NativeMessageLocator, NativeSessionReference, Provider, RoleDefinition, RoleKind, TeamRecord } from "./types.js";
@@ -47,7 +50,7 @@ export class AgentStore {
 
   constructor(filename: string) {
     mkdirSync(path.dirname(filename), { recursive: true });
-    this.db = new Database(filename);
+    this.db = new DatabaseRuntime(filename);
     this.db.pragma("journal_mode = WAL");
     this.db.pragma("foreign_keys = ON");
     initializeStoreSchema(this.db);
