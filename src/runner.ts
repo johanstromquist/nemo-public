@@ -509,7 +509,10 @@ export class NemoRunner {
         if (!sessionRuntime.readHistoryPage) throw new Error(`${reference.provider} native history is unavailable for this agent.`);
         const page = await sessionRuntime.readHistoryPage(session.sessionId, reference.workspace, session.cursor, Math.min(remainingItems, 100));
         readBudget--;
-        nativeItems.push(...page.items);
+        const pageItems = reference.provider === "antigravity"
+          ? correlateAntigravityUserInputs(page.items, [...(this.liveConversationEntries.get(agentId)?.values() ?? [])])
+          : page.items;
+        nativeItems.push(...pageItems);
         if (!session.noticeIncluded && !page.nextCursor) {
           session.exhausted = true;
           if (!notice || page.items.length < remainingItems) {
@@ -520,7 +523,7 @@ export class NemoRunner {
             }
           }
         }
-        group.push(...page.items.map(item => {
+        group.push(...pageItems.map(item => {
           const clientMessageId = item.clientMessageId ?? item.delivery?.id;
           const attachments = clientMessageId ? this.store.chatAttachmentHistoryForMessage(agentId, clientMessageId) : [];
           if (!attachments.length) return nativeTimelineItem(item, agentId);
@@ -1398,6 +1401,32 @@ function nativeTimelineItem(item: NativeHistoryItem, agentId: string): Conversat
   return { kind: "entry", entry: { id: stableNumericId(item.id), nativeId: item.id,
     ...(item.clientMessageId ? { nativeClientMessageId: item.clientMessageId } : {}), agentId, role: item.role === "user" ? "user" : "assistant",
     text: item.text, status, createdAt, kind: item.kind, toolCall: item.toolCall, ...(item.attachments ? { attachments: item.attachments } : {}) } };
+}
+
+function correlateAntigravityUserInputs(items: NativeHistoryItem[], liveEntries: ConversationEntry[]): NativeHistoryItem[] {
+  // Antigravity USER_INPUT rows lack a client ID, so join only exact prompt text near an accepted live entry.
+  const candidates: Array<{ entry: ConversationEntry; clientMessageId: string; time: number }> = [];
+  for (const entry of liveEntries) {
+    if (entry.role !== "user" || entry.kind !== "message" || !entry.nativeClientMessageId) continue;
+    const time = Date.parse(entry.createdAt);
+    if (Number.isFinite(time)) candidates.push({ entry, clientMessageId: entry.nativeClientMessageId, time });
+  }
+  const used = new Set<string>();
+  const result = [...items];
+  const inputs = items.map((item, index) => ({ item, index })).filter(({ item }) => item.role === "user" && item.kind === "message"
+    && !item.clientMessageId && !item.delivery && item.createdAtMs !== null)
+    .sort((left, right) => left.item.createdAtMs! - right.item.createdAtMs!);
+  for (const { item, index } of inputs) {
+    const matches = candidates.filter(candidate => !used.has(candidate.clientMessageId) && candidate.entry.text === item.text
+      && Math.abs(candidate.time - item.createdAtMs!) <= 5 * 60_000)
+      .sort((left, right) => Math.abs(left.time - item.createdAtMs!) - Math.abs(right.time - item.createdAtMs!));
+    const match = matches[0];
+    if (!match) continue;
+    const clientMessageId = match.clientMessageId;
+    used.add(clientMessageId);
+    result[index] = { ...item, clientMessageId };
+  }
+  return result;
 }
 
 function sessionRecoveryTimelineItem(notice: ConversationNotice): ConversationTimelineItem {
