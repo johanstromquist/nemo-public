@@ -495,7 +495,8 @@ export class CodexRuntime implements RuntimeAdapter {
     signal?.addEventListener("abort", stopOnAbort, { once: true });
 
     try {
-      await waitWithAbort(request(session, "initialize", { clientInfo: { name: "nemo", title: "Nemo", version: "0.1.0" }, capabilities: { experimentalApi: true } }, 10_000), signal);
+      // Cold Codex launches on Windows can spend tens of seconds in endpoint scanning.
+      await waitWithAbort(request(session, "initialize", { clientInfo: { name: "nemo", title: "Nemo", version: "0.1.0" }, capabilities: { experimentalApi: true } }, 120_000), signal);
       throwIfAborted(signal);
       child.stdin?.write(`${JSON.stringify({ method: "initialized", params: {} })}\n`);
       return session;
