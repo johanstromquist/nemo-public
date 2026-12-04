@@ -487,8 +487,20 @@ export class CodexRuntime implements RuntimeAdapter {
       session.nativeMessages.clear(); session.nativeActiveId = null;
       this.clearSessionTurnUsage(session.threadId);
     };
-    child.once("error", error => { rejectPending(pending, error); rejectNative(error); });
-    child.once("exit", code => { const error = new Error(`Codex app-server exited (${code})`); rejectPending(pending, error); rejectNative(error); });
+    let sessionFailureHandled = false;
+    const failSession = (error: Error): void => {
+      if (sessionFailureHandled) return;
+      sessionFailureHandled = true;
+      rejectPending(pending, error);
+      // Process exit has no turn/completed event, so reject direct turns and report idle before discarding the dead session.
+      session.cancelTurn?.(error);
+      rejectNative(error);
+      session.restoredStatus = "idle";
+      session.onStatusChange?.("idle");
+      for (const [agentId, current] of this.sessions) if (current === session) this.sessions.delete(agentId);
+    };
+    child.once("error", failSession);
+    child.once("exit", code => failSession(new Error(`Codex app-server exited (${code})`)));
     const stopOnAbort = (): void => {
       rejectPending(pending, abortReason(signal, "Codex session startup was cancelled."));
       void session.stop().catch(() => {});
