@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import { spawnOwned, stopProcessTree } from "../process.js";
 import { abortError as abortReason, throwIfAborted as throwForAbort, waitWithAbort as waitForAbort } from "./abort.js";
 import { findProviderExecutable } from "../paths.js";
-import type { NativeMessageSubmission, ProviderAccountStatus, ProviderPlanStatus, ProviderSessionStatus, RuntimeAdapter, TokenUsage, TurnOptions, TurnResult, ToolCallUpdate } from "../types.js";
+import type { ChatAttachmentInput, NativeMessageSubmission, ProviderAccountStatus, ProviderPlanStatus, ProviderSessionStatus, RuntimeAdapter, TokenUsage, TurnOptions, TurnResult, ToolCallUpdate } from "../types.js";
 import type { ChildProcess } from "node:child_process";
 import { readGuardEvidence } from "./guard-evidence.js";
 import { isAbsolute, join } from "node:path";
@@ -175,13 +175,13 @@ export class CodexRuntime implements RuntimeAdapter {
     return session.restoredStatus;
   }
 
-  async submitMessage(agentId: string, text: string, onToolCall?: (tool: ToolCallUpdate) => void, clientMessageId?: string): Promise<NativeMessageSubmission> {
+  async submitMessage(agentId: string, text: string, onToolCall?: (tool: ToolCallUpdate) => void, clientMessageId?: string, attachments: ChatAttachmentInput[] = []): Promise<NativeMessageSubmission> {
     const session = this.sessions.get(agentId);
     if (!session) throw new Error("Codex has no live thread for this agent; start or resume the agent before messaging it.");
     const options = session.turnOptions;
     if (!options) throw new Error("Codex thread has no verified Nemo guard configuration.");
     await verifyCodexGuardShim(options.guardHookPath, options.workspace, options.codexGuardStatePath);
-    const submission = codexQueueSubmission(session.threadId, text, clientMessageId);
+    const submission = codexQueueSubmission(session.threadId, text, clientMessageId, attachments);
     let resolve!: (value: TurnResult) => void; let reject!: (error: Error) => void;
     const completion = new Promise<TurnResult>((res, rej) => { resolve = res; reject = rej; });
     void completion.catch(() => {});

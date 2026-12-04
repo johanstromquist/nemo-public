@@ -26,7 +26,6 @@ interface HistoryCursor {
 }
 
 type RecordDecoder = (row: unknown) => NativeHistoryItem[];
-interface JsonlRecord { start: number; lineEnd: number; value: unknown; }
 interface JsonlReaderOptions {
   file: string;
   provider: Provider;
@@ -37,26 +36,32 @@ interface JsonlReaderOptions {
 }
 
 const HISTORY_READ_BUDGET_BYTES = 1024 * 1024;
+const HISTORY_PHYSICAL_SCAN_BUDGET_BYTES = 1024 * 1024 * 1024;
 const HISTORY_CHUNK_BYTES = 8_192;
 
 class OversizedHistoryRecordError extends Error {
   constructor() {
-    super("Native history could not be safely bounded within the 1 MiB per-request read limit; no record was skipped.");
+    super("Native history row exceeds the 1 MiB logical page limit; no record was skipped.");
     this.name = "OversizedHistoryRecordError";
   }
 }
 
-/** Reads backward under a per-request byte cap without skipping an oversized complete record. */
+class PhysicalHistoryScanLimitError extends Error {
+  constructor() { super("Native history exceeded the 1 GiB physical scan limit."); }
+}
+
+/** Reads backward under a 1 MiB logical page budget and 1 GiB physical scan cap without skipping a row. */
 export async function readJsonlHistoryPage(options: JsonlReaderOptions): Promise<JsonlHistoryRead> {
   const { file, provider, sessionId, cursor, pageSize, decode } = options;
   validatePageSize(pageSize);
   const started = performance.now();
   const handle = await open(file, "r");
   let bytesRead = 0;
+  let logicalBytesRead = 0;
   let ignoredTrailingBytes = 0;
   const readAt = async (position: number, length: number): Promise<Buffer> => {
     if (length < 0) throw new Error("Native history read length is invalid.");
-    if (bytesRead + length > HISTORY_READ_BUDGET_BYTES) throw new OversizedHistoryRecordError();
+    if (bytesRead + length > HISTORY_PHYSICAL_SCAN_BUDGET_BYTES) throw new PhysicalHistoryScanLimitError();
     const bytes = Buffer.alloc(length);
     if (length === 0) return bytes;
     const result = await handle.read(bytes, 0, length, position);
@@ -66,108 +71,100 @@ export async function readJsonlHistoryPage(options: JsonlReaderOptions): Promise
   };
   try {
     const fileSize = (await handle.stat()).size;
-    let inputOffset = fileSize;
-    let end = fileSize;
+    let boundary = fileSize;
     let partial: HistoryCursor["partial"];
     if (cursor) {
       const state = decodeCursor(cursor, provider, sessionId, fileSize);
-      end = state.offset;
-      inputOffset = state.offset;
+      boundary = state.offset;
       partial = state.partial;
     }
 
     const descending: NativeHistoryItem[] = [];
     let nextCursor: string | null = null;
     let finished = false;
-    if (!cursor && fileSize > 0) {
-      const tail = await readUnterminatedTail(readAt, () => HISTORY_READ_BUDGET_BYTES - bytesRead, fileSize);
-      end = tail.end;
-      ignoredTrailingBytes = tail.ignoredTrailingBytes;
-      if (tail.record) {
-        const items = decode(tail.record.value);
-        const remainder = appendDecodedItems(descending, items, items.length - 1, 0, pageSize);
-        if (remainder !== null) {
-          nextCursor = cursorBeforeRecord(provider, sessionId, tail.record.start, tail.record.lineEnd, remainder);
-          finished = true;
-        }
-      }
-    }
     if (partial) {
-      const bytes = await readAt(end, partial.lineEnd - end);
-      const items = decode(parseLine(bytes));
+      const parsed = await parseLineFromRange(readAt, boundary, partial.lineEnd, HISTORY_READ_BUDGET_BYTES);
+      if (logicalBytesRead + parsed.logicalBytes > HISTORY_READ_BUDGET_BYTES) throw new OversizedHistoryRecordError();
+      logicalBytesRead += parsed.logicalBytes;
+      const items = parsed.value === null ? [] : decode(parsed.value);
       if (partial.itemCount > items.length) throw new Error("Native history cursor no longer matches the transcript.");
       const remainder = appendDecodedItems(descending, items, partial.itemCount - 1, 0, pageSize);
       if (remainder !== null) {
-        nextCursor = cursorBeforeRecord(provider, sessionId, end, partial.lineEnd, remainder);
+        nextCursor = cursorBeforeRecord(provider, sessionId, boundary, partial.lineEnd, remainder);
         finished = true;
       }
     }
 
-    finished ||= Boolean(nextCursor);
-    let readEnd = end;
-    let carry: Buffer<ArrayBufferLike> = Buffer.alloc(0);
-    let continuationOffset = end;
-    const chunkSize = Math.max(HISTORY_CHUNK_BYTES, pageSize * 128);
-    while (!finished && readEnd > 0) {
-      const remainingBudget = HISTORY_READ_BUDGET_BYTES - bytesRead;
-      if (remainingBudget === 0) break;
-      const length = Math.min(readEnd, chunkSize, remainingBudget);
-      const start = readEnd - length;
-      const chunk = await readAt(start, length);
-      const combined = carry.length ? Buffer.concat([chunk, carry]) : chunk;
-      let completeStart = start;
-      let complete = combined;
-      if (start > 0) {
-        const newline = combined.indexOf(10);
-        if (newline < 0) {
-          carry = combined;
-          readEnd = start;
-          if (bytesRead === HISTORY_READ_BUDGET_BYTES) {
-            const madeProgress = continuationOffset < inputOffset || (partial !== undefined && continuationOffset === end) || end < inputOffset;
-            if (!madeProgress) throw new OversizedHistoryRecordError();
+    let scanBuffer: Buffer | null = null;
+    let scanStart = 0;
+    let scanEnd = 0;
+    while (!finished && boundary > 0) {
+      const byteBefore = boundary > scanStart && boundary <= scanEnd
+        ? scanBuffer?.[boundary - scanStart - 1]
+        : (await readAt(boundary - 1, 1))[0];
+      if (byteBefore === 10) boundary--;
+      if (boundary === 0) break;
+
+      let rowStart = -1;
+      let rowBuffer: Buffer | null = null;
+      let rowBufferOffset = 0;
+      let scanPosition = boundary;
+      while (scanPosition > 0 && rowStart < 0) {
+        if (scanBuffer && scanPosition > scanStart && scanPosition <= scanEnd) {
+          const localEnd = scanPosition - scanStart;
+          const newline = scanBuffer.lastIndexOf(10, localEnd - 1);
+          if (newline >= 0) {
+            rowStart = scanStart + newline + 1;
+            rowBuffer = scanBuffer;
+            rowBufferOffset = scanStart;
             break;
           }
+          scanPosition = scanStart;
           continue;
         }
-        carry = combined.subarray(0, newline + 1);
-        completeStart += newline + 1;
-        complete = combined.subarray(newline + 1);
-        continuationOffset = completeStart;
-      } else {
-        carry = Buffer.alloc(0);
-        continuationOffset = 0;
-      }
-
-      const records = parseRecords(complete, completeStart);
-      if (start === 0) {
-        const lastNewline = complete.lastIndexOf(10);
-        const finalStart = lastNewline + 1;
-        if (finalStart < complete.length) {
-          const line = complete.subarray(finalStart);
-          try {
-            records.push({ start: completeStart + finalStart, lineEnd: completeStart + complete.length, value: parseLine(line) });
-          } catch { ignoredTrailingBytes += line.length; }
+        const remainingPhysical = HISTORY_PHYSICAL_SCAN_BUDGET_BYTES - bytesRead;
+        if (remainingPhysical === 0) throw new PhysicalHistoryScanLimitError();
+        const length = Math.min(HISTORY_CHUNK_BYTES, scanPosition, remainingPhysical);
+        scanStart = scanPosition - length;
+        scanEnd = scanPosition;
+        scanBuffer = await readAt(scanStart, length);
+        const newline = scanBuffer.lastIndexOf(10);
+        if (newline >= 0) {
+          rowStart = scanStart + newline + 1;
+          rowBuffer = scanBuffer;
+          rowBufferOffset = scanStart;
+          break;
         }
+        scanPosition = scanStart;
       }
-      for (let index = records.length - 1; index >= 0; index--) {
-        const record = records[index]!;
-        const items = decode(record.value);
-        if (items.length === 0) continue;
+      if (rowStart < 0) rowStart = 0;
+      const rowEnd = boundary;
+      if (rowEnd <= rowStart) { boundary = rowStart; continue; }
+      const parsed = rowBuffer && rowStart >= rowBufferOffset && rowEnd <= rowBufferOffset + rowBuffer.length
+        ? parseLineData(rowBuffer.subarray(rowStart - rowBufferOffset, rowEnd - rowBufferOffset))
+        : await parseLineFromRange(readAt, rowStart, rowEnd, HISTORY_READ_BUDGET_BYTES);
+      if (logicalBytesRead + parsed.logicalBytes > HISTORY_READ_BUDGET_BYTES) {
+        if (logicalBytesRead === 0) throw new OversizedHistoryRecordError();
+        nextCursor = encodeCursor({ version: 1, provider, sessionId, offset: rowEnd });
+        finished = true;
+        break;
+      }
+      logicalBytesRead += parsed.logicalBytes;
+      if (parsed.value === null) ignoredTrailingBytes += rowEnd - rowStart;
+      else {
+        const items = decode(parsed.value);
         const remainder = appendDecodedItems(descending, items, items.length - 1, 0, pageSize);
         if (remainder !== null) {
-          nextCursor = cursorBeforeRecord(provider, sessionId, record.start, record.lineEnd, remainder);
+          nextCursor = cursorBeforeRecord(provider, sessionId, rowStart, rowEnd, remainder);
           finished = true;
           break;
         }
       }
-      if (finished) break;
-      readEnd = start;
-    }
-
-    if (!finished && readEnd > 0 && bytesRead === HISTORY_READ_BUDGET_BYTES) {
-      const madeProgress = continuationOffset < inputOffset || (partial !== undefined && continuationOffset === end) || end < inputOffset;
-      if (!madeProgress || continuationOffset <= 0) throw new OversizedHistoryRecordError();
-      nextCursor = encodeCursor({ version: 1, provider, sessionId, offset: continuationOffset });
+      boundary = rowStart;
+      if (descending.length >= pageSize) {
+        nextCursor = boundary > 0 ? encodeCursor({ version: 1, provider, sessionId, offset: boundary }) : null;
+        finished = true;
+      }
     }
 
     const items = mergeOrderedHistoryItems(descending.reverse());
@@ -175,39 +172,6 @@ export async function readJsonlHistoryPage(options: JsonlReaderOptions): Promise
   } finally {
     await handle.close();
   }
-}
-
-async function readUnterminatedTail(readAt: (position: number, length: number) => Promise<Buffer>, remainingBudget: () => number, fileSize: number): Promise<{
-  end: number;
-  record: JsonlRecord | null;
-  ignoredTrailingBytes: number;
-}> {
-  const last = await readAt(fileSize - 1, 1);
-  if (last[0] === 10) return { end: fileSize, record: null, ignoredTrailingBytes: 0 };
-
-  let scanEnd = fileSize - 1;
-  const newerChunks = [last];
-  while (scanEnd > 0) {
-    const length = Math.min(HISTORY_CHUNK_BYTES, scanEnd, remainingBudget());
-    if (length === 0) throw new OversizedHistoryRecordError();
-    const start = scanEnd - length;
-    const chunk = await readAt(start, length);
-    const newline = chunk.lastIndexOf(10);
-    if (newline >= 0) {
-      const tailStart = start + newline + 1;
-      const tail = Buffer.concat([chunk.subarray(newline + 1), ...newerChunks]);
-      try {
-        return { end: tailStart, record: { start: tailStart, lineEnd: fileSize, value: parseLine(tail) }, ignoredTrailingBytes: 0 };
-      } catch {
-        return { end: tailStart, record: null, ignoredTrailingBytes: fileSize - tailStart };
-      }
-    }
-    newerChunks.unshift(chunk);
-    scanEnd = start;
-  }
-  const tail = Buffer.concat(newerChunks);
-  try { return { end: 0, record: { start: 0, lineEnd: fileSize, value: parseLine(tail) }, ignoredTrailingBytes: 0 }; }
-  catch { return { end: 0, record: null, ignoredTrailingBytes: fileSize }; }
 }
 
 function appendDecodedItems(descending: NativeHistoryItem[], items: NativeHistoryItem[], fromIndex: number,
@@ -369,26 +333,185 @@ function mergeHistoryPair(older: NativeHistoryItem, newer: NativeHistoryItem): N
     status: result.toolCall!.status }) };
 }
 
-function parseRecords(buffer: Buffer, baseOffset: number): JsonlRecord[] {
-  const records: JsonlRecord[] = [];
-  let start = 0;
-  while (start < buffer.length) {
-    const newline = buffer.indexOf(10, start);
-    if (newline < 0) break;
-    const lineEnd = newline > start && buffer[newline - 1] === 13 ? newline - 1 : newline;
-    if (lineEnd > start) {
-      try { records.push({ start: baseOffset + start, lineEnd: baseOffset + lineEnd, value: parseLine(buffer.subarray(start, lineEnd)) }); }
-      catch { }
-    }
-    start = newline + 1;
-  }
-  return records;
+function parseLineData(line: Buffer): { value: unknown | null; logicalBytes: number } {
+  const sanitized = stripNativeAttachmentPayloads(line);
+  const text = sanitized[0] === 0xef && sanitized[1] === 0xbb && sanitized[2] === 0xbf
+    ? sanitized.subarray(3).toString("utf8") : sanitized.toString("utf8");
+  try { return { value: JSON.parse(text), logicalBytes: sanitized.length }; }
+  catch { return { value: null, logicalBytes: sanitized.length }; }
 }
 
-function parseLine(line: Buffer): unknown {
-  const text = line[0] === 0xef && line[1] === 0xbb && line[2] === 0xbf ? line.subarray(3).toString("utf8") : line.toString("utf8");
-  return JSON.parse(text);
+async function parseLineFromRange(readAt: (position: number, length: number) => Promise<Buffer>, start: number, end: number,
+  logicalLimit: number): Promise<{ value: unknown | null; logicalBytes: number }> {
+  const output: Buffer[] = [];
+  let outputLength = 0;
+  const append = (chunk: Buffer, from: number, to: number) => {
+    if (to <= from) return;
+    const length = to - from;
+    if (outputLength + length > logicalLimit) throw new OversizedHistoryRecordError();
+    output.push(Buffer.from(chunk.subarray(from, to)));
+    outputLength += length;
+  };
+  type Frame = { kind: "object" | "array"; key: string; attachment: boolean };
+  let frames: Frame[] = [];
+  let mode: "normal" | "string" | "skip-data" = "normal";
+  let escaped = false;
+  let tokenFrame: Frame | null = null;
+  let token: number[] = [];
+  let tokenValid = true;
+  let pending: { frame: Frame | null; value: string | null } | null = null;
+  const flushPending = (next: number) => {
+    if (!pending) return;
+    const frame = pending.frame;
+    if (next === 0x3a && frame?.kind === "object") frame.key = pending.value ?? "";
+    else {
+      if (frame?.kind === "object" && frame.key === "type"
+        && (pending.value === "image" || pending.value === "document" || pending.value === "input_image")) frame.attachment = true;
+      if (frame?.kind === "object") frame.key = "";
+    }
+    pending = null;
+  };
+
+  for (let position = start; position < end;) {
+    const chunk = await readAt(position, Math.min(HISTORY_CHUNK_BYTES, end - position));
+    let copyStart = 0;
+    for (let index = 0; index < chunk.length;) {
+      const byte = chunk[index]!;
+      if (mode === "skip-data") {
+        if (escaped) escaped = false;
+        else if (byte === 0x5c) escaped = true;
+        else if (byte === 0x22) {
+          append(chunk, index, index + 1);
+          copyStart = index + 1;
+          mode = "normal";
+          const frame = frames.at(-1);
+          if (frame?.kind === "object") frame.key = "";
+        }
+        index++;
+        continue;
+      }
+      if (mode === "string") {
+        if (escaped) { tokenValid = false; escaped = false; }
+        else if (byte === 0x5c) { tokenValid = false; escaped = true; }
+        else if (byte === 0x22) {
+          mode = "normal";
+          pending = { frame: tokenFrame, value: tokenValid ? Buffer.from(token).toString("ascii") : null };
+          tokenFrame = null;
+          token = [];
+        } else if (token.length <= 32) token.push(byte);
+        else tokenValid = false;
+        index++;
+        continue;
+      }
+
+      if (pending && !isJsonSpace(byte)) flushPending(byte);
+      if (byte === 0x22) {
+        const parent = frames.at(-1);
+        if (parent?.kind === "object" && parent.key === "data" && frames.some(frame => frame.attachment)) {
+          append(chunk, copyStart, index + 1);
+          copyStart = index + 1;
+          mode = "skip-data";
+          escaped = false;
+        } else {
+          mode = "string";
+          tokenFrame = parent?.kind === "object" ? parent : null;
+          token = [];
+          tokenValid = true;
+          escaped = false;
+        }
+      } else if (byte === 0x7b || byte === 0x5b) {
+        const parent = frames.at(-1);
+        if (parent?.kind === "object") parent.key = "";
+        frames.push({ kind: byte === 0x7b ? "object" : "array", key: "", attachment: false });
+      } else if (byte === 0x7d || byte === 0x5d) frames.pop();
+      else if (byte === 0x2c) {
+        const frame = frames.at(-1);
+        if (frame?.kind === "object") frame.key = "";
+      } else if (!isJsonSpace(byte) && byte !== 0x3a) {
+        const frame = frames.at(-1);
+        if (frame?.kind === "object") frame.key = "";
+      }
+      index++;
+    }
+    if (mode !== "skip-data") append(chunk, copyStart, chunk.length);
+    position += chunk.length;
+  }
+  const sanitized = Buffer.concat(output, outputLength);
+  const text = sanitized[0] === 0xef && sanitized[1] === 0xbb && sanitized[2] === 0xbf
+    ? sanitized.subarray(3).toString("utf8") : sanitized.toString("utf8");
+  try {
+    const value: unknown = JSON.parse(text);
+    return { value, logicalBytes: sanitized.length };
+  } catch {
+    return { value: null, logicalBytes: sanitized.length };
+  }
 }
+
+/** Removes provider attachment bytes before any transcript JSON string is materialized. */
+export function stripNativeAttachmentPayloads(line: Uint8Array): Buffer {
+  const source = Buffer.from(line.buffer, line.byteOffset, line.byteLength);
+  const stack: Array<{ kind: "object" | "array"; key: string; attachment: boolean }> = [];
+  const ranges: Array<[number, number]> = [];
+  let index = 0;
+  while (index < source.length) {
+    const byte = source[index]!;
+    if (byte === 0x7b || byte === 0x5b) {
+      const parent = stack.at(-1);
+      if (parent?.kind === "object") parent.key = "";
+      stack.push({ kind: byte === 0x7b ? "object" : "array", key: "", attachment: false }); index++; continue;
+    }
+    if (byte === 0x7d || byte === 0x5d) { stack.pop(); index++; continue; }
+    if (byte === 0x22) {
+      const end = jsonStringEnd(source, index);
+      const frame = stack.at(-1);
+      let next = end + 1; while (next < source.length && isJsonSpace(source[next]!)) next++;
+      const isKey = frame?.kind === "object" && source[next] === 0x3a;
+      if (isKey) {
+        frame.key = end - index <= 128 ? source.subarray(index + 1, end).toString("utf8") : "";
+      } else if (frame?.kind === "object") {
+        const key = frame.key;
+        if (key === "type" && end - index <= 32) {
+          const value = source.subarray(index + 1, end).toString("utf8");
+          if (value === "image" || value === "document" || value === "input_image") frame.attachment = true;
+        } else if (key === "data" && stack.some(value => value.attachment) && end > index + 1) {
+          ranges.push([index + 1, end]);
+        }
+        frame.key = "";
+      }
+      index = end + 1; continue;
+    }
+    if (byte === 0x2c || byte === 0x3a || isJsonSpace(byte)) { index++; continue; }
+    const frame = stack.at(-1);
+    if (frame?.kind === "object") {
+      if (frame.key === "type" && (source.subarray(index, index + 5).toString("ascii") === "image"
+        || source.subarray(index, index + 8).toString("ascii") === "document"
+        || source.subarray(index, index + 11).toString("ascii") === "input_image")) {
+        const value = source.subarray(index, Math.min(source.length, index + 11)).toString("ascii").split(/[\s,}\]]/, 1)[0];
+        if (value === "image" || value === "document" || value === "input_image") frame.attachment = true;
+      }
+      frame.key = "";
+    }
+    index++;
+  }
+  if (!ranges.length) return Buffer.from(source);
+  const output: Buffer[] = [];
+  let offset = 0;
+  for (const [start, end] of ranges) { output.push(source.subarray(offset, start)); offset = end; }
+  output.push(source.subarray(offset));
+  return Buffer.concat(output);
+}
+
+function jsonStringEnd(bytes: Buffer, quote: number): number {
+  let index = quote + 1;
+  while (index < bytes.length) {
+    if (bytes[index] === 0x5c) { index += 2; continue; }
+    if (bytes[index] === 0x22) return index;
+    index++;
+  }
+  return bytes.length - 1;
+}
+
+function isJsonSpace(value: number): boolean { return value === 0x20 || value === 0x09 || value === 0x0a || value === 0x0d; }
 
 function isEligibleInboundRecord(row: Record<string, unknown>): boolean {
   return row.isSidechain !== true && row.isMeta !== true && row.isVisibleInTranscriptOnly !== true;

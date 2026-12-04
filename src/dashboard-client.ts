@@ -1,6 +1,6 @@
 import type { DashboardState, DashboardAgent } from "./dashboard-state.js";
 import { chronologicalConversationTimeline, ConversationRequestOwner } from "./conversation-timeline.js";
-import type { ArtifactRecord, ConversationTimelineItem, ConversationTimelinePage, Provider, ProviderAccountStatus, ProviderModelCatalog, ProviderPlanStatus, ToolCallRecord } from "./types.js";
+import type { ArtifactRecord, ChatAttachmentSummary, ConversationTimelineItem, ConversationTimelinePage, Provider, ProviderAccountStatus, ProviderModelCatalog, ProviderPlanStatus, ToolCallRecord } from "./types.js";
 import { renderMarkdown } from "./markdown.js";
 import { harnessChipLabel } from "./harness.js";
 import { resolveDisplayedModel, resolvePendingModel } from "./model-display.js";
@@ -42,6 +42,9 @@ const agentRowNodes = new Map<string, HTMLButtonElement>();
 const modelCatalogs = new Map<Provider, { expiresAt: number; request: Promise<ProviderModelCatalog> }>();
 const inspectorSignatures = new Map<string, string>();
 const composerDrafts = new ComposerDraftState();
+const stagedAttachments = new Map<string, ChatAttachmentSummary[]>();
+const attachmentObjectUrls = new Map<string, string>();
+const attachmentObjectUrlRequests = new Map<string, Promise<string>>();
 const retryingComposerFailureIds = new Set<number>();
 let composerViewAgentId: string | null = null;
 let composerFailuresSignature = "";
@@ -548,6 +551,7 @@ function renderHeader(agent: DashboardAgent | undefined): void {
   const draft = composerDrafts.selectAgent(nextAgentId, input.value);
   composerViewAgentId = nextAgentId;
   if (input.value !== draft) input.value = draft;
+  renderStagedAttachments(agent?.id ?? null);
   renderFailedComposerMessages(agent?.id ?? null);
   if (changedAgent) notice("");
   if (!agent) {
@@ -664,6 +668,7 @@ function renderConversation(current: DashboardState, agent: DashboardAgent | und
         if (failed || entry.role === "user") text.textContent = entry.text;
         else text.innerHTML = renderMarkdown(entry.text);
         body.append(label, text); row.append(avatar, body); elements.set(itemKey, row);
+        if (entry.attachments?.length) body.append(renderAttachmentChips(entry.attachments, false));
       }
     } else {
       const message = item.message;
@@ -1160,19 +1165,24 @@ byId<HTMLFormElement>("agent-form").addEventListener("submit", async event => {
 
 byId<HTMLFormElement>("composer").addEventListener("submit", async event => {
   event.preventDefault(); const agent = state?.agents.find(value => value.id === selectedAgentId); const input = byId<HTMLTextAreaElement>("message-input"); const text = input.value.trim();
-  if (!agent || !text) return;
+  const attachments = agent ? stagedAttachments.get(agent.id) ?? [] : [];
+  if (!agent || (!text && !attachments.length)) return;
   if (agent.status === "finished") return;
   const submission = composerDrafts.begin(agent.id, text);
   input.value = "";
-  await sendComposerMessage(agent.id, text, undefined, submission);
+  await sendComposerMessage(agent.id, text, undefined, submission, attachments.map(item => item.id));
 });
 
-async function sendComposerMessage(agentId: string, text: string, recoveryId?: number, existing?: ReturnType<ComposerDraftState["begin"]>): Promise<void> {
+async function sendComposerMessage(agentId: string, text: string, recoveryId?: number, existing?: ReturnType<ComposerDraftState["begin"]>, attachmentIds: string[] = []): Promise<void> {
   const agent = state?.agents.find(value => value.id === agentId);
   if (!agent || agent.status === "finished") return;
   const submission = existing ?? composerDrafts.begin(agentId, text, recoveryId);
   try {
-    await request<{ entry: unknown }>(`/api/agents/${encodeURIComponent(agentId)}/talk`, { method: "POST", body: JSON.stringify({ text }) });
+    await request<{ entry: unknown }>(`/api/agents/${encodeURIComponent(agentId)}/talk`, { method: "POST", body: JSON.stringify({ text, attachmentIds }) });
+    if (attachmentIds.length) {
+      stagedAttachments.set(agentId, (stagedAttachments.get(agentId) ?? []).filter(item => !attachmentIds.includes(item.id)));
+      if (selectedAgentId === agentId) renderStagedAttachments(agentId);
+    }
     composerDrafts.succeed(submission);
     void refreshConversation(agentId);
     if (selectedAgentId === agentId) {
@@ -1194,6 +1204,107 @@ async function sendComposerMessage(agentId: string, text: string, recoveryId?: n
     }
   }
 }
+
+function renderStagedAttachments(agentId: string | null): void {
+  const root = byId("attachment-drafts"); root.replaceChildren();
+  const attachments = agentId ? stagedAttachments.get(agentId) ?? [] : [];
+  root.hidden = attachments.length === 0;
+  root.append(renderAttachmentChips(attachments, true, id => {
+    if (!agentId) return;
+    stagedAttachments.set(agentId, (stagedAttachments.get(agentId) ?? []).filter(item => item.id !== id));
+    renderStagedAttachments(agentId);
+    void request(`/api/agents/${encodeURIComponent(agentId)}/attachments/${encodeURIComponent(id)}`, { method: "DELETE" }).catch(error => notice(error instanceof Error ? error.message : "Could not remove attachment."));
+  }));
+}
+
+function renderAttachmentChips(attachments: ChatAttachmentSummary[], draft: boolean, remove?: (id: string) => void): HTMLElement {
+  const root = node("div"); root.className = `attachment-chips${draft ? " draft" : ""}`;
+  for (const attachment of attachments) {
+    const item = node("div"); item.className = "attachment-chip";
+    if (attachment.kind === "image") {
+      const preview = node("img"); preview.alt = attachment.name; preview.loading = "lazy"; item.append(preview);
+      void chatAttachmentObjectUrl(attachment.id).then(url => { if (preview.isConnected) preview.src = url; }).catch(() => { if (preview.isConnected) preview.alt = `${attachment.name} preview unavailable`; });
+    }
+    const link = node("a", attachment.name); link.href = "#"; link.target = "_blank"; link.rel = "noreferrer";
+    link.addEventListener("click", event => {
+      event.preventDefault();
+      void chatAttachmentObjectUrl(attachment.id).then(url => {
+        const download = node("a"); download.href = url; download.target = "_blank"; download.rel = "noreferrer";
+        document.body.append(download); download.click(); download.remove();
+      }).catch(() => notice("Attachment could not be opened."));
+    }); item.append(link);
+    if (!draft) {
+      const download = node("button", "↓"); download.type = "button"; download.setAttribute("aria-label", `Download ${attachment.name}`);
+      download.addEventListener("click", () => { void chatAttachmentObjectUrl(attachment.id).then(url => {
+        const anchor = node("a"); anchor.href = url; anchor.download = attachment.name; document.body.append(anchor); anchor.click(); anchor.remove();
+      }).catch(() => notice("Attachment could not be downloaded.")); }); item.append(download);
+    }
+    if (draft && remove) { const button = node("button", "×"); button.type = "button"; button.setAttribute("aria-label", `Remove attachment ${attachment.name}`); button.addEventListener("click", () => { releaseChatAttachmentUrl(attachment.id); remove(attachment.id); }); item.append(button); }
+    root.append(item);
+  }
+  return root;
+}
+
+function chatAttachmentObjectUrl(id: string): Promise<string> {
+  const cached = attachmentObjectUrls.get(id); if (cached) return Promise.resolve(cached);
+  const pending = attachmentObjectUrlRequests.get(id); if (pending) return pending;
+  const request = fetch(`/api/chat-attachments/${encodeURIComponent(id)}`, { headers: { "X-Nemo-Session": session }, credentials: "same-origin" })
+    .then(async response => {
+      if (!response.ok) throw new Error("Attachment could not be opened.");
+      const url = URL.createObjectURL(await response.blob()); attachmentObjectUrls.set(id, url); return url;
+    }).finally(() => { attachmentObjectUrlRequests.delete(id); });
+  attachmentObjectUrlRequests.set(id, request);
+  return request;
+}
+
+function releaseChatAttachmentUrl(id: string): void {
+  const url = attachmentObjectUrls.get(id);
+  if (url) URL.revokeObjectURL(url);
+  attachmentObjectUrls.delete(id);
+}
+
+window.addEventListener("pagehide", () => { for (const id of attachmentObjectUrls.keys()) releaseChatAttachmentUrl(id); });
+
+byId<HTMLButtonElement>("attach-files").addEventListener("click", () => byId<HTMLInputElement>("attachment-input").click());
+byId<HTMLInputElement>("attachment-input").addEventListener("change", async event => {
+  const input = event.currentTarget as HTMLInputElement;
+  const files = Array.from(input.files ?? []); input.value = "";
+  if (selectedAgentId) void stageBrowserFiles(selectedAgentId, files);
+});
+
+async function stageBrowserFiles(agentId: string, files: File[]): Promise<void> {
+  if (!files.length) return;
+  const existing = stagedAttachments.get(agentId) ?? [];
+  if (existing.length + files.length > 10) { notice("You can attach up to 10 files per message. Remove a file and try again."); return; }
+  for (const file of files) {
+    try {
+      const headers = new Headers({ "X-Nemo-Session": session, "X-Nemo-Filename": encodeURIComponent(file.name), "Content-Type": file.type || "application/octet-stream" });
+      const response = await fetch(`/api/agents/${encodeURIComponent(agentId)}/attachments`, { method: "POST", headers, body: await file.arrayBuffer(), credentials: "same-origin" });
+      if (!response.ok) { const data = await response.json() as { error?: string }; throw new Error(data.error ?? `Upload failed (${response.status}).`); }
+      const result = await response.json() as { attachment: ChatAttachmentSummary };
+      stagedAttachments.set(agentId, [...(stagedAttachments.get(agentId) ?? []), result.attachment]);
+      if (selectedAgentId === agentId) renderStagedAttachments(agentId);
+      notice("");
+    } catch (error) { notice(error instanceof Error ? error.message : "Could not attach file."); break; }
+  }
+}
+
+const composerElement = byId<HTMLFormElement>("composer");
+composerElement.addEventListener("dragover", event => { if (event.dataTransfer?.types.includes("Files")) event.preventDefault(); });
+composerElement.addEventListener("drop", event => {
+  if (!event.dataTransfer?.files.length || !selectedAgentId) return;
+  event.preventDefault(); void stageBrowserFiles(selectedAgentId, Array.from(event.dataTransfer.files));
+});
+byId<HTMLTextAreaElement>("message-input").addEventListener("paste", event => {
+  const files = Array.from(event.clipboardData?.files ?? []);
+  if (!files.length || !selectedAgentId) return;
+  const text = event.clipboardData?.getData("text/plain") ?? "";
+  if (text) byId<HTMLTextAreaElement>("message-input").setRangeText(text, byId<HTMLTextAreaElement>("message-input").selectionStart,
+    byId<HTMLTextAreaElement>("message-input").selectionEnd, "end");
+  event.preventDefault();
+  if (text) byId<HTMLTextAreaElement>("message-input").dispatchEvent(new Event("input", { bubbles: true }));
+  void stageBrowserFiles(selectedAgentId, files);
+});
 
 byId<HTMLTextAreaElement>("message-input").addEventListener("input", event => {
   composerDrafts.edit(selectedAgentId, (event.currentTarget as HTMLTextAreaElement).value);

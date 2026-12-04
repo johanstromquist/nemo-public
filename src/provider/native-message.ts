@@ -1,13 +1,20 @@
 import { randomUUID } from "node:crypto";
+import type { ChatAttachmentInput } from "../types.js";
 
 /** Codex queue/add input paired with the client ID used to correlate transcript history. */
 export interface CodexQueueSubmission {
   clientMessageId: string;
-  params: { threadId: string; clientUserMessageId: string; input: Array<{ type: "text"; text: string; text_elements: [] }> };
+  params: { threadId: string; clientUserMessageId: string; input: Array<{ type: "text"; text: string; text_elements: [] } | { type: "localImage"; path: string }> };
 }
 
-export function codexQueueSubmission(threadId: string, text: string, clientMessageId: string = randomUUID()): CodexQueueSubmission {
-  return { clientMessageId, params: { threadId, clientUserMessageId: clientMessageId, input: [{ type: "text", text, text_elements: [] }] } };
+export function codexQueueSubmission(threadId: string, text: string, clientMessageId: string = randomUUID(), attachments: ChatAttachmentInput[] = []): CodexQueueSubmission {
+  const documentText = attachments.filter(item => item.kind === "document" && item.extractedText)
+    .map(item => `\n\nAttached document: ${item.name}\n${item.extractedText}`).join("");
+  const input: CodexQueueSubmission["params"]["input"] = [];
+  const prompt = `${text}${documentText}`;
+  if (prompt) input.push({ type: "text", text: prompt, text_elements: [] });
+  for (const attachment of attachments) if (attachment.kind === "image") input.push({ type: "localImage", path: attachment.storagePath });
+  return { clientMessageId, params: { threadId, clientUserMessageId: clientMessageId, input } };
 }
 
 /** Accepts queue/add only when the provider acknowledges the submitted client message ID. */

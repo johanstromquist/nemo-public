@@ -24,6 +24,7 @@ On first setup, choose the project root, models, and default provider for Nemo C
 ## Next steps
 
 - [First run with Nemo](docs/tutorials/first-run.md) walks through setup and the dashboard.
+- [Attach files to chat](docs/how-to/attach-files-to-chat.md) covers supported formats, limits, and local handling.
 - [Workspace inspector](docs/reference/workspace-inspector.md) covers the right-hand panel and its four tabs.
 - [Configure workspaces and data](docs/how-to/configure-workspaces-and-data.md) covers `NEMO_DATA_DIR`, read-only startup, and workspace safety.
 - [Nemo CLI](docs/reference/cli.md) documents start, long-running resume, and guard uninstall. Stop Nemo before resuming the same installation; a live Codex conversation can keep its writer open.

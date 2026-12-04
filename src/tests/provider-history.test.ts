@@ -481,12 +481,12 @@ test("sparse and malformed records return empty bounded pages with advancing cur
   try {
     const oldest = JSON.stringify({ type: "user", uuid: "oldest", message: { content: [{ type: "text", text: "oldest" }] } });
     const ignored = `${JSON.stringify({ type: "progress", uuid: "ignored" })}\nnot-json\n`.repeat(50_000);
-    await writeFile(file, `${oldest}\n${ignored}`);
+    await writeFile(file, `${oldest}\n${ignored}\n`);
     const decode = (row: unknown) => decodeClaudeRecord(sessionId, row);
     const first = await readJsonlHistoryPage({ file, provider: "claude", sessionId, cursor: null, pageSize: 1, decode });
     assert.equal(first.items.length, 0);
     assert.ok(first.nextCursor);
-    assert.ok(first.bytesRead <= 1024 * 1024);
+    assert.ok(first.bytesRead <= 1024 * 1024 + 64 * 1024, String(first.bytesRead));
     const offsets = [JSON.parse(Buffer.from(first.nextCursor!, "base64url").toString("utf8")).offset as number];
     assert.ok(offsets[0]! > 0 && offsets[0]! < first.fileSize);
     const items = [...first.items];
@@ -494,7 +494,7 @@ test("sparse and malformed records return empty bounded pages with advancing cur
     let pages = 0;
     while (cursor && pages++ < 4) {
       const page = await readJsonlHistoryPage({ file, provider: "claude", sessionId, cursor, pageSize: 1, decode });
-      assert.ok(page.bytesRead <= 1024 * 1024);
+      assert.ok(page.bytesRead <= 1024 * 1024 + 64 * 1024);
       items.push(...page.items);
       if (page.nextCursor) {
         const offset = JSON.parse(Buffer.from(page.nextCursor, "base64url").toString("utf8")).offset as number;
@@ -547,7 +547,37 @@ test("valid records larger than the per-request budget fail explicitly instead o
     const oversized = { type: "user", uuid: "large", message: { content: [{ type: "text", text: "x".repeat(1024 * 1024 + 128) }] } };
     await writeFile(file, JSON.stringify(oversized));
     await assert.rejects(readJsonlHistoryPage({ file, provider: "claude", sessionId, cursor: null, pageSize: 1,
-      decode: row => decodeClaudeRecord(sessionId, row) }), /could not be safely bounded within the 1 MiB per-request read limit; no record was skipped/);
+      decode: row => decodeClaudeRecord(sessionId, row) }), /exceeds the 1 MiB logical page limit; no record was skipped/);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("large attachment records use the stripped logical budget and preserve paged continuation", async () => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "nemo-history-large-attachment-page-"));
+  const file = path.join(root, "session.jsonl");
+  try {
+    const records = [
+      { type: "user", uuid: "before-attachment", message: { content: [{ type: "text", text: "before" }] } },
+      { type: "user", uuid: "large-attachment", message: { content: [
+        { type: "text", text: "attached image" },
+        { type: "image", source: { type: "base64", media_type: "image/png", data: "A".repeat(2 * 1024 * 1024) } },
+      ] } },
+      { type: "user", uuid: "after-attachment", message: { content: [{ type: "text", text: "after" }] } },
+    ];
+    assert.equal(decodeClaudeRecord(sessionId, records[1]).some(item => item.text === "attached image"), true);
+    await writeFile(file, `${records.map(value => JSON.stringify(value)).join("\n")}\n`);
+    const decode = (row: unknown) => decodeClaudeRecord(sessionId, row);
+    const texts: string[] = [];
+    let cursor: string | null = null;
+    do {
+      const page = await readJsonlHistoryPage({ file, provider: "claude", sessionId, cursor, pageSize: 1, decode });
+      assert.equal(page.items.length, 1);
+      texts.push(page.items[0]!.text);
+      if (page.items[0]!.text === "attached image") assert.ok(page.bytesRead > 1024 * 1024);
+      cursor = page.nextCursor;
+    } while (cursor);
+    assert.deepEqual(texts, ["after", "attached image", "before"]);
   } finally {
     await rm(root, { recursive: true, force: true });
   }
