@@ -30,7 +30,7 @@ test("dashboard honors NEMO_PORT and fails clearly when that port is occupied", 
   const previousPort = process.env.NEMO_PORT;
   process.env.NEMO_PORT = String(port);
   const root = await mkdtemp(path.join(os.tmpdir(), "nemo-dashboard-port-"));
-  const runner = new NemoRunner({ dataDirectory: root, runtimes: { claude: fakeRuntime("claude"), codex: fakeRuntime("codex") } });
+  const runner = new NemoRunner({ dataDirectory: root, runtimes: { antigravity: fakeRuntime("antigravity"), claude: fakeRuntime("claude"), codex: fakeRuntime("codex") } });
   const dashboard = new NemoDashboard(runner);
   const occupiedDashboard = new NemoDashboard(runner);
   try {
@@ -50,7 +50,7 @@ test("dashboard honors NEMO_PORT and fails clearly when that port is occupied", 
 
 test("dashboard SSE sends an initial snapshot and event-triggered state patches", async () => {
   const root = await mkdtemp(path.join(os.tmpdir(), "nemo-dashboard-events-"));
-  const runner = new NemoRunner({ dataDirectory: root, runtimes: { claude: fakeRuntime("claude"), codex: fakeRuntime("codex") } });
+  const runner = new NemoRunner({ dataDirectory: root, runtimes: { antigravity: fakeRuntime("antigravity"), claude: fakeRuntime("claude"), codex: fakeRuntime("codex") } });
   const dashboard = new NemoDashboard(runner);
   const controller = new AbortController();
   try {
@@ -103,7 +103,7 @@ test("default talk route honors the provider page-size cap and continues beyond 
     },
     async stop() {}, hasLiveSession() { return false; }, async close() {},
   };
-  const runner = new NemoRunner({ dataDirectory: root, runtimes: { claude: runtime } });
+  const runner = new NemoRunner({ dataDirectory: root, runtimes: { antigravity: fakeRuntime("antigravity"), claude: runtime } });
   const dashboard = new NemoDashboard(runner);
   try {
     await runner.start();
@@ -170,7 +170,7 @@ test("missing Codex rollout persists a visible notice at the replacement session
     hasLiveSession(agentId) { return liveAgents.has(agentId); },
     async close() { liveAgents.clear(); },
   };
-  const runner = new NemoRunner({ dataDirectory: root, runtimes: { codex: runtime } });
+  const runner = new NemoRunner({ dataDirectory: root, runtimes: { antigravity: fakeRuntime("antigravity"), codex: runtime } });
   const dashboard = new NemoDashboard(runner);
   try {
     runner.store.createAgent({ id: "codex-reset", name: "Codex reset", provider: "codex", role: "worker", teamId: null,
@@ -196,7 +196,7 @@ test("missing Codex rollout persists a visible notice at the replacement session
 
     await dashboard.close();
     await runner.close();
-    const reloaded = new NemoRunner({ dataDirectory: root, runtimes: { codex: runtime } });
+    const reloaded = new NemoRunner({ dataDirectory: root, runtimes: { antigravity: fakeRuntime("antigravity"), codex: runtime } });
     try {
       const pages = [];
       let cursor: string | null = null;
@@ -222,7 +222,7 @@ test("catalog reload updates open dashboard streams and fresh state reads", asyn
   const claude = fakeRuntime("claude");
   let catalog = { defaultModel: "claude-v1", models: [{ value: "claude-v1", displayName: "Claude One" }] };
   claude.listModels = async () => catalog;
-  const runner = new NemoRunner({ dataDirectory: root, runtimes: { claude, codex: fakeRuntime("codex") } });
+  const runner = new NemoRunner({ dataDirectory: root, runtimes: { antigravity: fakeRuntime("antigravity"), claude, codex: fakeRuntime("codex") } });
   const dashboard = new NemoDashboard(runner);
   const controllers = [new AbortController(), new AbortController(), new AbortController()];
   let stateProjections = 0;
@@ -316,7 +316,7 @@ test("catalog reload during SSE bootstrap includes the newest metadata in its fi
     if (listCalls === 1) { initialStarted(); return await initialCatalog; }
     return catalog;
   };
-  const runner = new NemoRunner({ dataDirectory: root, runtimes: { claude, codex: fakeRuntime("codex") } });
+  const runner = new NemoRunner({ dataDirectory: root, runtimes: { antigravity: fakeRuntime("antigravity"), claude, codex: fakeRuntime("codex") } });
   const dashboard = new NemoDashboard(runner);
   const controller = new AbortController();
   try {
@@ -362,7 +362,7 @@ test("catalog lookup abandoned after the last SSE disconnect cannot overwrite a 
     if (listCalls === 1) { initialStarted(); return await initialCatalog; }
     return catalog;
   };
-  const runner = new NemoRunner({ dataDirectory: root, runtimes: { claude, codex: fakeRuntime("codex") } });
+  const runner = new NemoRunner({ dataDirectory: root, runtimes: { antigravity: fakeRuntime("antigravity"), claude, codex: fakeRuntime("codex") } });
   const dashboard = new NemoDashboard(runner);
   const controller = new AbortController();
   const reconnected = new AbortController();
@@ -426,7 +426,7 @@ test("catalog lookup stops retrying after its last SSE subscriber disconnects", 
     if (listCalls === 1) { initialStarted(); return await initialCatalog; }
     return catalog;
   };
-  const runner = new NemoRunner({ dataDirectory: root, runtimes: { claude, codex: fakeRuntime("codex") } });
+  const runner = new NemoRunner({ dataDirectory: root, runtimes: { antigravity: fakeRuntime("antigravity"), claude, codex: fakeRuntime("codex") } });
   const dashboard = new NemoDashboard(runner);
   const controller = new AbortController();
   const reconnected = new AbortController();
@@ -475,7 +475,7 @@ test("dashboard separates client input errors from safe provider failure respons
   const root = await mkdtemp(path.join(os.tmpdir(), "nemo-dashboard-errors-"));
   const codex = fakeRuntime("codex");
   codex.listModels = async () => { throw new Error("ECONNRESET /tmp/private/provider token=sk-12345678901234567890"); };
-  const runner = new NemoRunner({ dataDirectory: root, runtimes: { claude: fakeRuntime("claude"), codex } });
+  const runner = new NemoRunner({ dataDirectory: root, runtimes: { antigravity: fakeRuntime("antigravity"), claude: fakeRuntime("claude"), codex } });
   const dashboard = new NemoDashboard(runner);
   try {
     await runner.start();
@@ -516,7 +516,7 @@ test("effort API validates harness choices and persists role inheritance and age
     { value: "codex-effort", displayName: "Codex Effort", supportedEffortLevels: ["low", "high"], defaultEffortLevel: "high" },
     { value: "codex-no-effort", displayName: "Codex No Effort" },
   ] });
-  const runner = new NemoRunner({ dataDirectory: root, runtimes: { claude: fakeRuntime("claude"), codex } });
+  const runner = new NemoRunner({ dataDirectory: root, runtimes: { antigravity: fakeRuntime("antigravity"), claude: fakeRuntime("claude"), codex } });
   const dashboard = new NemoDashboard(runner);
   try {
     await runner.start();
@@ -597,7 +597,7 @@ test("effort API validates harness choices and persists role inheritance and age
 
 test("HTTP and runner message limits preserve raw and trimmed boundary checks", async () => {
   const root = await mkdtemp(path.join(os.tmpdir(), "nemo-message-limit-api-"));
-  const runner = new NemoRunner({ dataDirectory: root, runtimes: { claude: fakeRuntime("claude"), codex: fakeRuntime("codex") } });
+  const runner = new NemoRunner({ dataDirectory: root, runtimes: { antigravity: fakeRuntime("antigravity"), claude: fakeRuntime("claude"), codex: fakeRuntime("codex") } });
   const dashboard = new NemoDashboard(runner);
   try {
     await runner.start();
@@ -654,21 +654,21 @@ test("provider catalogues cache success for the runner lifetime and retry failur
     codexLookups++;
     return { defaultModel: "gpt-6.2-sol", models: [{ value: "gpt-6.2-sol", displayName: "GPT-6.2 Sol" }] };
   };
-  const runner = new NemoRunner({ dataDirectory: root, runtimes: { claude, codex } });
+  const runner = new NemoRunner({ dataDirectory: root, runtimes: { antigravity: fakeRuntime("antigravity"), claude, codex } });
   try {
     await runner.start();
     assert.deepEqual(await runner.providerModelDisplayInfo(), {
-      defaults: { claude: null, codex: "gpt-6.2-sol" },
-      names: { claude: {}, codex: { "gpt-6.2-sol": "GPT-6.2 Sol" } },
+      defaults: { claude: null, codex: "gpt-6.2-sol", antigravity: null },
+      names: { claude: {}, codex: { "gpt-6.2-sol": "GPT-6.2 Sol" }, antigravity: {} },
     });
     assert.deepEqual(await runner.providerModelDisplayInfo(), {
-      defaults: { claude: "claude-sonnet-5-5", codex: "gpt-6.2-sol" },
+      defaults: { claude: "claude-sonnet-5-5", codex: "gpt-6.2-sol", antigravity: null },
       names: { claude: {
         sonnet: "Sonnet 5.5", "claude-sonnet-5-5": "Sonnet 5.5",
         fable: "Fable 5.2", "claude-fable-5-2": "Fable 5.2",
         opus: "Opus 5.5", "claude-opus-5-5": "Opus 5.5",
         haiku: "Haiku 5.5", "claude-haiku-5-5": "Haiku 5.5",
-      }, codex: { "gpt-6.2-sol": "GPT-6.2 Sol" } },
+      }, codex: { "gpt-6.2-sol": "GPT-6.2 Sol" }, antigravity: {} },
     });
     await runner.listProviderModels("claude");
     await runner.listProviderModels("codex");
@@ -681,7 +681,7 @@ test("dashboard serves state and requires same-origin session authorization for 
   const root = await mkdtemp(path.join(os.tmpdir(), "nemo-dashboard-http-"));
   const codexRuns: TurnOptions[] = [];
   const nativeErrors: string[] = [];
-  const runner = new NemoRunner({ dataDirectory: root, runtimes: { claude: fakeRuntime("claude"), codex: fakeRuntime("codex", options => codexRuns.push(options)) },
+  const runner = new NemoRunner({ dataDirectory: root, runtimes: { antigravity: fakeRuntime("antigravity"), claude: fakeRuntime("claude"), codex: fakeRuntime("codex", options => codexRuns.push(options)) },
     onError: (_agent, error) => nativeErrors.push(error.message),
     prepareRuntimeConfig: async () => ({ mcpConfigPath: "mcp", hookConfigPath: "hook", mcpServerPath: "server", guardHookPath: "guard",
       ipcEndpoint: "endpoint", agentToken: "token", privateConfigRoot: "private", guardEvidencePath: "evidence", codexGuardStatePath: "state" }) });
@@ -915,7 +915,7 @@ test("dashboard serves state and requires same-origin session authorization for 
 test("Codex guard setup failure returns the agent to retryable idle and exposes lastError", async () => {
   const root = await mkdtemp(path.join(os.tmpdir(), "nemo-dashboard-guard-failure-"));
   const message = `Codex guard setup refused workspace outside Nemo's workspace: ${path.join(root, "outside")}`;
-  const runner = new NemoRunner({ dataDirectory: root, runtimes: { claude: fakeRuntime("claude"), codex: fakeRuntime("codex", () => { throw new CodexGuardUnavailableError(message); }) } });
+  const runner = new NemoRunner({ dataDirectory: root, runtimes: { antigravity: fakeRuntime("antigravity"), claude: fakeRuntime("claude"), codex: fakeRuntime("codex", () => { throw new CodexGuardUnavailableError(message); }) } });
   const dashboard = new NemoDashboard(runner);
   try {
     await runner.start();
@@ -932,7 +932,7 @@ test("Codex guard setup failure returns the agent to retryable idle and exposes 
 test("missing and unreadable Codex workspaces leave agents idle with path-specific lastError", async () => {
   const root = await mkdtemp(path.join(os.tmpdir(), "nemo-dashboard-workspace-errors-"));
   const unreadable = path.join(root, "unreadable");
-  const runner = new NemoRunner({ dataDirectory: path.join(root, "data"), runtimes: { claude: fakeRuntime("claude"), codex: fakeRuntime("codex") } });
+  const runner = new NemoRunner({ dataDirectory: path.join(root, "data"), runtimes: { antigravity: fakeRuntime("antigravity"), claude: fakeRuntime("claude"), codex: fakeRuntime("codex") } });
   const dashboard = new NemoDashboard(runner);
   try {
     await runner.start();
@@ -957,7 +957,7 @@ test("missing and unreadable Codex workspaces leave agents idle with path-specif
 test("decommission hides a seat from the dashboard and an authorized agent can resurrect it", async () => {
   const root = await mkdtemp(path.join(os.tmpdir(), "nemo-resurrect-"));
   const turns: TurnOptions[] = [];
-  const runner = new NemoRunner({ dataDirectory: root, runtimes: { claude: fakeRuntime("claude", turn => turns.push(turn)) } });
+  const runner = new NemoRunner({ dataDirectory: root, runtimes: { antigravity: fakeRuntime("antigravity"), claude: fakeRuntime("claude", turn => turns.push(turn)) } });
   const dashboard = new NemoDashboard(runner, 0);
   try {
     await runner.start();

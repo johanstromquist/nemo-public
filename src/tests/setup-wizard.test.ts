@@ -98,9 +98,9 @@ test("suggestions use catalogue order and put the harness-reported default first
     { value: "gpt-6-luna", displayName: "GPT Luna" },
   ] };
   assert.deepEqual(preselectedModels({ claude, codex }), {
-    "nemo-control": { claude: "claude-sonnet-5-5", codex: "gpt-6.2-sol" },
-    "team-lead": { claude: "claude-fable-5-2", codex: "gpt-6.1-terra" },
-    "default-worker": { claude: "claude-haiku-5-5", codex: "gpt-6-luna" },
+    "nemo-control": { claude: "claude-sonnet-5-5", codex: "gpt-6.2-sol", antigravity: "" },
+    "team-lead": { claude: "claude-fable-5-2", codex: "gpt-6.1-terra", antigravity: "" },
+    "default-worker": { claude: "claude-haiku-5-5", codex: "gpt-6-luna", antigravity: "" },
   });
 });
 

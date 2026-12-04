@@ -1,6 +1,7 @@
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { z } from "zod";
+import { readFile } from "node:fs/promises";
 import { callLocalService } from "./ipc.js";
 
 const args = process.argv.slice(2);
@@ -12,7 +13,8 @@ function value(name: string): string {
 }
 const endpoint = value("--endpoint");
 const agentId = value("--agent");
-const token = process.env.NEMO_AGENT_TOKEN;
+const token = process.env.NEMO_AGENT_TOKEN ?? (process.env.NEMO_AGENT_TOKEN_FILE
+  ? await readFile(process.env.NEMO_AGENT_TOKEN_FILE, "utf8") : undefined);
 if (!token) throw new Error("Nemo local agent token was not provided to the MCP child.");
 
 const server = new McpServer({ name: "nemo", version: "0.1.0" });
@@ -37,7 +39,7 @@ server.tool("set_agent_team", "Move an agent into a team or out of all teams (ma
 server.tool("create_team", "Create a team channel (master only)", { name: z.string() }, { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false }, async ({ name }) => {
   return serviceResponse(() => callLocalService(endpoint, token, agentId, "create_team", { name }));
 });
-server.tool("spawn_agent", "Create a lead or worker using its tier default. Omit provider unless the user explicitly authorized a harness override. Workspace defaults to the saved Nemo Control project root; pass workspace only for an explicit override.", { name: z.string(), provider: z.enum(["claude", "codex"]).optional().describe("Explicit harness override authorized by the user"), role: z.enum(["lead", "worker"]), teamId: z.string().nullable(), workspace: z.string().optional().describe("Explicit workspace override; defaults to the saved Nemo Control project root") }, { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false }, async (params) => {
+server.tool("spawn_agent", "Create a lead or worker using its tier default. Omit provider unless the user explicitly authorized a harness override. Workspace defaults to the saved Nemo Control project root; pass workspace only for an explicit override.", { name: z.string(), provider: z.enum(["claude", "codex", "antigravity"]).optional().describe("Explicit harness override authorized by the user"), role: z.enum(["lead", "worker"]), teamId: z.string().nullable(), workspace: z.string().optional().describe("Explicit workspace override; defaults to the saved Nemo Control project root") }, { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false }, async (params) => {
   return serviceResponse(() => callLocalService(endpoint, token, agentId, "spawn_agent", params));
 });
 server.tool("send_message", "Send a direct message to a permitted agent through its harness. Set expectsResult for a team lead assigning work to a worker that must report back.",

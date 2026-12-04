@@ -66,8 +66,9 @@ test("dashboard state combines registry data with ephemeral usage and plan statu
     const plan: ProviderPlanStatus = { available: true, reason: null, status: "warning", utilizationPercent: 70,
       updatedAt: "2026-11-25T10:00:00.000Z", windows: [{ label: "7d", usedPercent: 70, resetsAt: null, updatedAt: "2026-11-25T10:00:00.000Z", cap: null }] };
     const state = readDashboardState(store, undefined, undefined, { codex: "Codex guard setup failed. Start another turn to retry." },
-      { claude: { input: 4, output: 2, cacheRead: 1, cacheWrite: 0 }, codex: null }, { claude: plan,
-        codex: { available: false, reason: "not reported", status: null, utilizationPercent: null, updatedAt: null, windows: [] } });
+      { claude: { input: 4, output: 2, cacheRead: 1, cacheWrite: 0 }, codex: null, antigravity: null }, { claude: plan,
+        codex: { available: false, reason: "not reported", status: null, utilizationPercent: null, updatedAt: null, windows: [] },
+        antigravity: { available: false, reason: "not reported", status: null, utilizationPercent: null, updatedAt: null, windows: [] } });
     assert.deepEqual(state.counts, { total: 3, working: 1, finished: 0, idle: 2 });
     assert.equal(state.teams[0]?.leadId, "lead");
     assert.deepEqual(state.usage.claude, { input: 4, output: 2, cacheRead: 1, cacheWrite: 0 });
@@ -82,7 +83,7 @@ test("dashboard state combines registry data with ephemeral usage and plan statu
     legacy.prepare("INSERT INTO provider_plans (provider, plan_json) VALUES (?, ?)").run("claude", JSON.stringify(plan));
     legacy.close();
     const cleanStart = readDashboardState(store);
-    assert.deepEqual(cleanStart.usage, { claude: null, codex: null });
+    assert.deepEqual(cleanStart.usage, { claude: null, codex: null, antigravity: null });
     assert.equal(cleanStart.plans.claude.available, false);
   } finally { store.close(); await rm(root, { recursive: true, force: true }); }
 });

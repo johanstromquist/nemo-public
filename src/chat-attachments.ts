@@ -26,6 +26,7 @@ export async function validateChatAttachment(name: string, bytes: Uint8Array, pr
   const extension = name.toLowerCase().split(".").pop() ?? "";
   if (!bytes.byteLength) throw new Error("The file is empty.");
   if (extension === "png" || extension === "jpg" || extension === "jpeg") {
+    if (!providerMetadata(provider)?.image) throw new Error(`${providerMetadata(provider)?.displayName ?? provider} does not currently support image attachments.`);
     if (bytes.byteLength > MAX_IMAGE_BYTES) throw new Error("Images can be up to 20 MB each.");
     const dimensions = imageDimensions(bytes, extension);
     if (dimensions.width * dimensions.height > 100_000_000) throw new Error("Image dimensions exceed the supported local processing limit.");
@@ -56,7 +57,7 @@ export async function validateChatAttachment(name: string, bytes: Uint8Array, pr
         page.cleanup();
       }
       const extractedText = normalizeText(text.join(""));
-      if (!extractedText) throw new Error("Can’t extract text from this PDF for Codex. Attach the relevant pages as PNG or JPEG.");
+      if (!extractedText) throw new Error(`Can’t extract text from this PDF for ${providerMetadata(provider)?.displayName ?? provider}. Attach the relevant pages as PNG or JPEG.`);
       return { kind: "document", mediaType: "application/pdf", extractedText, pageCount: document.numPages };
     } finally { await document.destroy(); }
   }

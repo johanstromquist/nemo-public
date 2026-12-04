@@ -101,7 +101,7 @@ Call with `{"agentId":"<agent-id>","teamId":"<team-id>"}`.
 - `name` (string): nonblank seat name, unique across the installation, including stopped seats. Leading and trailing whitespace is removed. Names are case-sensitive.
 - `role` (`lead` or `worker`): the role to create.
 - `teamId` (string or null): required team for the new lead or worker.
-- `provider` (optional `claude` or `codex`): explicit harness override. Omit unless the user authorized the override.
+- `provider` (optional `claude`, `codex`, or `antigravity`): explicit harness override. Omit unless the user authorized the override.
 - `workspace` (optional string): explicit workspace override; by default Nemo uses the saved Nemo Control project root.
 
 ### Result

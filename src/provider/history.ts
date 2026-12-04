@@ -1,5 +1,5 @@
 import { open, realpath } from "node:fs/promises";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { homedir } from "node:os";
 import path from "node:path";
 import { performance } from "node:perf_hooks";
@@ -9,12 +9,13 @@ import { sanitizeToolCallData } from "../tool-call-data.js";
 import { parseNemoInboundMessage, type NemoMessageMarker } from "../message-marker.js";
 import type { ChatAttachmentSummary, NativeHistoryItem, NativeHistoryPage, Provider, ToolCallRecord, ToolCallUpdate } from "../types.js";
 import { claudeDocumentInputBlock, codexDocumentInputSuffix } from "./native-message.js";
+import { providerMetadata } from "./metadata.js";
 
 export type { NativeHistoryItem, NativeHistoryPage } from "../types.js";
 
 export function visibleAttachmentMessageText(item: NativeHistoryItem, attachments: Array<ChatAttachmentSummary & { extractedText: string | null }>, provider: Provider): string {
   const documents = attachments.filter(attachment => attachment.kind === "document"
-    && (provider === "codex" || attachment.mediaType !== "application/pdf"));
+    && (!providerMetadata(provider)?.documents?.nativePdf || attachment.mediaType !== "application/pdf"));
   if (!documents.length) return item.text;
   let text = item.text;
   if (provider === "claude" && item.providerDocumentBlocks?.length) {
@@ -28,7 +29,7 @@ export function visibleAttachmentMessageText(item: NativeHistoryItem, attachment
     }
     return text;
   }
-  if (provider === "codex") {
+  if (providerMetadata(provider)?.attachmentPolicy === "codex" || providerMetadata(provider)?.attachmentPolicy === "antigravity") {
     const remainingAttachments = documents.filter(attachment => attachment.extractedText);
     while (remainingAttachments.length) {
       const attachmentIndex = remainingAttachments.findIndex(attachment => text.endsWith(redactSecretShaped(codexDocumentInputSuffix(attachment))));
@@ -473,6 +474,48 @@ export async function readClaudeHistoryPage(sessionId: string, workspace: string
   return readJsonlHistoryPage({ file, provider: "claude", sessionId, cursor, pageSize,
     decoderKey: "claude-native-history-v1",
     decode: row => decodeClaudeRecord(sessionId, row) });
+}
+
+export async function antigravityTranscriptPath(conversationId: string, home = homedir()): Promise<string> {
+  if (!safeSessionId(conversationId)) throw new Error("Antigravity history conversation id is invalid.");
+  return path.join(home, ".gemini", "antigravity-cli", "brain", conversationId, ".system_generated", "logs", "transcript.jsonl");
+}
+
+export async function readAntigravityHistoryPage(conversationId: string, _workspace: string, cursor: string | null, pageSize: number): Promise<JsonlHistoryRead> {
+  const file = await antigravityTranscriptPath(conversationId);
+  return readJsonlHistoryPage({ file, provider: "antigravity", sessionId: conversationId, cursor, pageSize,
+    decoderKey: "antigravity-native-history-v1", decode: row => decodeAntigravityRecord(conversationId, row) });
+}
+
+export function decodeAntigravityRecord(conversationId: string, raw: unknown): NativeHistoryItem[] {
+  const row = asRecord(raw);
+  const type = typeof row.type === "string" ? row.type : typeof row.event === "string" ? row.event : "";
+  const payload = asRecord(row[type]);
+  const createdAtMs = timestamp(row.timestamp ?? row.created_at ?? payload.timestamp ?? payload.created_at);
+  if (type === "init") return [];
+  if (type === "step_update") {
+    if (payload.step_type !== "tool" || !payload.tool_info) return [];
+    const info = asRecord(payload.tool_info);
+    const index = payload.step_index;
+    const callId = `agy:${conversationId}:${String(index ?? "unknown")}`;
+    const error = asRecord(info.error);
+    const failed = Object.keys(error).length > 0;
+    const update: ToolCallUpdate = { callId, name: typeof info.name === "string" ? info.name : "Antigravity tool",
+      arguments: info.parameters ?? {}, result: failed ? error : info.output ?? null,
+      status: failed ? "failed" : payload.state === "ACTIVE" ? "running" : "done" };
+    const rendered = renderToolCallUpdate({ ...update, provider: "antigravity", eventType: "step_update" });
+    const toolCall = sanitizeToolCallData(rendered);
+    return [{ id: `antigravity:step:${conversationId}:${String(index ?? "unknown")}`, sessionId: conversationId,
+      role: "assistant", kind: "tool_call", text: toolCall.name, createdAtMs, toolCall }];
+  }
+  if (type === "result") {
+    const text = typeof row.response === "string" ? row.response : typeof payload.response === "string" ? payload.response : "";
+    if (!text) return [];
+    const turn = String(row.num_turns ?? payload.num_turns ?? row.turn_id ?? payload.turn_id ?? createHash("sha256").update(JSON.stringify(payload)).digest("hex"));
+    return [{ id: `antigravity:result:${turn}`, sessionId: conversationId,
+      role: "assistant", kind: "message", text: redactSecretShaped(text), createdAtMs, toolCall: null }];
+  }
+  return [];
 }
 
 export function decodeClaudeRecord(sessionId: string, raw: unknown): NativeHistoryItem[] {

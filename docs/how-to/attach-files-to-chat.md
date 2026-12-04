@@ -9,10 +9,10 @@ Attachments stay with the selected agent's draft while you switch agents. Send t
 | Type | Per-file limit | Handling |
 | --- | ---: | --- |
 | PNG, JPEG | 20 MB | Stored locally; resized and JPEG-encoded for the selected provider before send. |
-| PDF | 32 MB, at most 100 pages | Claude receives a native PDF block. Codex receives extracted text and refuses a PDF with no extractable text. |
+| PDF | 32 MB, at most 100 pages | Claude receives a native PDF block. Codex and Antigravity receive extracted text and refuse a PDF with no extractable text. |
 | DOCX, TXT, Markdown | 10 MB | Text is extracted or decoded locally and sent as a named document block. |
 
-At most 10 files may be sent together. Text extracted from documents in one message is limited to 32 KiB. Nemo checks file signatures and structure, rejects malformed or empty files, and does not run document macros or external conversion tools. A scanned PDF can be sent to Claude. For Codex, attach the relevant pages as PNG or JPEG.
+At most 10 files may be sent together. Text extracted from documents in one message is limited to 32 KiB. Nemo checks file signatures and structure, rejects malformed or empty files, and does not run document macros or external conversion tools. A scanned PDF can be sent to Claude. For Codex or Antigravity, attach the relevant pages as PNG or JPEG; Antigravity image input is not currently supported.
 
 These are import limits. A provider can impose a smaller request limit after encoding. Claude's combined message limit includes base64 overhead, so one PDF near the 32 MB import limit can be rejected before submission. Reduce the file or send fewer attachments when this happens.
 

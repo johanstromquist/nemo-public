@@ -1,7 +1,7 @@
 import type { NemoMessageMarker } from "./message-marker.js";
 
-export type Provider = "claude" | "codex";
-export type ProviderId = Provider | "antigravity";
+export type Provider = "claude" | "codex" | "antigravity";
+export type ProviderId = Provider;
 export type PermissionProfile = "command" | "read-only";
 /** `finished` means the seat cannot accept new work and must be resurrected before reuse. */
 export type AgentStatus = "idle" | "working" | "finished";

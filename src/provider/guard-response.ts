@@ -9,6 +9,8 @@ export function providerGuardResponse(providerId: unknown, reason: string): Reco
       return { hookSpecificOutput: { hookEventName: "PreToolUse", permissionDecision: "deny", permissionDecisionReason: reason } };
     case "codex":
       return { decision: "block", reason };
+    case "antigravity":
+      return { decision: "deny", reason };
     default:
       return null;
   }

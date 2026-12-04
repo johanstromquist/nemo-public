@@ -50,3 +50,24 @@ export function parseCodexModelCatalog(value: unknown): ProviderModelCatalog {
   }
   return { models, defaultModel };
 }
+
+export function parseAntigravityModelCatalog(value: unknown): ProviderModelCatalog {
+  if (typeof value !== "string") return { models: [], defaultModel: null };
+  const rows: Array<{ value: string; displayName: string; family: string; effort?: string }> = [];
+  const familyEfforts = new Map<string, Set<string>>();
+  for (const line of value.split(/\r?\n/)) {
+    const match = /^([^\t\s]+)\t(.+)$/.exec(line.trim());
+    if (!match) continue;
+    const [, id, displayName] = match;
+    const effortMatch = /^(.*)-(low|medium|high|xhigh|max)$/.exec(id!);
+    const family = effortMatch?.[1] ?? id!;
+    const effort = effortMatch?.[2];
+    rows.push({ value: id!, displayName: displayName!, family, ...(effort ? { effort } : {}) });
+    if (effort) {
+      const efforts = familyEfforts.get(family) ?? new Set<string>();
+      efforts.add(effort); familyEfforts.set(family, efforts);
+    }
+  }
+  return { models: rows.map(row => ({ value: row.value, displayName: row.displayName,
+    ...(familyEfforts.has(row.family) ? { supportedEffortLevels: [...familyEfforts.get(row.family)!] } : {}) })), defaultModel: null };
+}

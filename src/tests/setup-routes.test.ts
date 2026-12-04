@@ -20,7 +20,7 @@ test("setup routes report status, start native Codex login, save through role ro
     startAccountLogin: async () => { loginStarts++; return { authUrl: "https://auth.openai.com/start", status: "pending" as const }; },
     getAccountLoginState: () => ({ status: "pending", authUrl: "https://auth.openai.com/start" }),
   });
-  const runner = new NemoRunner({ dataDirectory: root, runtimes: { claude, codex } });
+  const runner = new NemoRunner({ dataDirectory: root, runtimes: { antigravity: fakeRuntime("antigravity"), claude, codex } });
   const dashboard = new NemoDashboard(runner, 0, { workspace: root, permissionProfile: "command", prompt: "" }, async url => {
     if (browserFails) throw new Error("browser launch failed");
     openedUrls.push(url);
@@ -42,6 +42,7 @@ test("setup routes report status, start native Codex login, save through role ro
     const providers = await fetch(new URL("api/setup?providers=1", dashboard.url));
     assert.deepEqual((await providers.json() as { providers: unknown }).providers, {
       claude: { installed: true, signedIn: true }, codex: { installed: true, signedIn: false },
+      antigravity: { installed: false, signedIn: null },
     });
     assert.ok(claudeChecks >= 2); assert.ok(codexChecks >= 2);
 
@@ -115,7 +116,7 @@ test("an existing configured install keeps its master workspace without reopenin
   const projectRoot = path.join(root, "existing-project"); await mkdir(projectRoot);
   const claude = fakeRuntime("claude");
   Object.assign(claude, { accountStatus: async () => ({ installed: true, signedIn: true }) });
-  const runner = new NemoRunner({ dataDirectory: path.join(root, "data"), runtimes: { claude, codex: fakeRuntime("codex") } });
+  const runner = new NemoRunner({ dataDirectory: path.join(root, "data"), runtimes: { antigravity: fakeRuntime("antigravity"), claude, codex: fakeRuntime("codex") } });
   const dashboard = new NemoDashboard(runner, 0);
   try {
     for (const [key, model] of [["nemo-control", "claude-master"], ["team-lead", "claude-lead"], ["default-worker", "claude-worker"]] as const) {

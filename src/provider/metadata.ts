@@ -22,8 +22,8 @@ export type ProviderMetadata = {
     homebrewFallbacks: readonly string[];
     windowsNpmShim: boolean;
   } | null;
-  guardProtocol: "claude" | "codex" | null;
-  attachmentPolicy: "claude" | "codex" | null;
+  guardProtocol: "claude" | "codex" | "antigravity" | null;
+  attachmentPolicy: "claude" | "codex" | "antigravity" | null;
   archiveStrategy: "claude-prefix" | "codex-checkpoint" | null;
   archiveThresholdBytes: number | null;
   image: { maxDimension: number; maxEncodedBytes: number | null } | null;
@@ -54,14 +54,18 @@ export const PROVIDER_METADATA: Readonly<Record<RegisteredProviderId, ProviderMe
     authRetryLabel: "Retry Codex check", authLinkLabel: "Open Codex sign-in", usageUnavailableMessage: "Codex usage and plan status have not been reported in this run.",
   },
   antigravity: {
-    id: "antigravity", displayName: "Antigravity", modelLabel: "Antigravity model", chipLabel: "AGY",
-    capabilities: { auth: false, guard: false, attachments: false, history: false, archive: false, switch: false },
-    executable: null, guardProtocol: null, attachmentPolicy: null, archiveStrategy: null, archiveThresholdBytes: null, image: null, documents: null, nativeQueuedInput: false, authMode: null, usageUnavailableMessage: "Provider usage and plan status have not been reported in this run.",
+    id: "antigravity", displayName: "Antigravity", modelLabel: "Antigravity model", chipLabel: "AG",
+    capabilities: { auth: true, guard: true, attachments: true, history: true, archive: false, switch: false },
+    executable: { command: "agy", overrideEnvironmentVariable: "NEMO_ANTIGRAVITY_PATH",
+      userInstallDirectories: [".local/bin"], homebrewFallbacks: [], windowsNpmShim: false },
+    guardProtocol: "antigravity", attachmentPolicy: "antigravity", archiveStrategy: null, archiveThresholdBytes: null,
+    image: null, documents: { nativePdf: false, maxPdfPages: null }, nativeQueuedInput: false, authMode: null,
+    usageUnavailableMessage: "Antigravity usage and plan status have not been reported in this run.",
   },
 };
 
 // Metadata registration does not enable a runtime; only providers with a complete adapter enter this list.
-export const RUNTIME_PROVIDER_IDS = ["claude", "codex"] as const satisfies readonly Provider[];
+export const RUNTIME_PROVIDER_IDS = ["claude", "codex", "antigravity"] as const satisfies readonly Provider[];
 
 export function providerMetadata(provider: unknown): ProviderMetadata | undefined {
   return typeof provider === "string" && Object.hasOwn(PROVIDER_METADATA, provider)

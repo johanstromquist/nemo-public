@@ -14,6 +14,13 @@ export function parseClaudeInitModel(event: unknown): string | null {
   return modelName(record.model);
 }
 
+export function parseAntigravityInitModel(event: unknown): string | null {
+  const record = asRecord(event);
+  if (record.type !== "init" && record.event !== "init") return null;
+  const init = asRecord(record.init);
+  return modelName(record.model) ?? modelName(init.model) ?? modelName(record.model_name) ?? modelName(init.model_name);
+}
+
 export function parseCodexThreadModel(response: unknown): string | null {
   const record = asRecord(response);
   const thread = asRecord(record.thread);

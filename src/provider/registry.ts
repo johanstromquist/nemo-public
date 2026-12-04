@@ -1,7 +1,8 @@
 import { ClaudeRuntime } from "./claude.js";
 import { CodexRuntime } from "./codex.js";
-import { parseClaudeModelCatalog, parseCodexModelCatalog } from "./model-catalog.js";
-import { parseClaudeInitModel, parseCodexModelEvent, parseCodexThreadModel } from "./reported-model.js";
+import { AntigravityRuntime } from "./antigravity.js";
+import { parseAntigravityModelCatalog, parseClaudeModelCatalog, parseCodexModelCatalog } from "./model-catalog.js";
+import { parseAntigravityInitModel, parseClaudeInitModel, parseCodexModelEvent, parseCodexThreadModel } from "./reported-model.js";
 import { findProviderExecutable } from "../paths.js";
 import type { Provider, ProviderModelCatalog, RuntimeAdapter } from "../types.js";
 import { PROVIDER_METADATA, type ProviderMetadata } from "./metadata.js";
@@ -31,6 +32,13 @@ const runtimeProviders: Record<Provider, RuntimeProviderDefinition> = {
       ? parseCodexModelEvent(method, params)
       : parseCodexThreadModel(method),
     findExecutable: env => findProviderExecutable("codex", env),
+  },
+  antigravity: {
+    metadata: PROVIDER_METADATA.antigravity,
+    createRuntime: () => new AntigravityRuntime(),
+    parseModelCatalog: parseAntigravityModelCatalog,
+    parseReportedModel: event => parseAntigravityInitModel(event),
+    findExecutable: env => findProviderExecutable("antigravity", env),
   },
 };
 

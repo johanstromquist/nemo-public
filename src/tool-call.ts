@@ -20,8 +20,9 @@ export function renderToolCallUpdate(input: ToolCallRenderInput): ToolCallUpdate
 
   const canonicalTool = canonicalToolName(rawName);
   const codexCommand = provider === "codex" && eventType === "commandExecution";
+  const antigravityCommand = provider === "antigravity" && canonicalTool === "run_command";
   const claudeCommand = provider === "claude" && canonicalTool === "bash";
-  if (codexCommand || claudeCommand) {
+  if (codexCommand || antigravityCommand || claudeCommand) {
     const values = asRecord(update.arguments);
     const command = reportedCommand ?? (typeof update.arguments === "string" ? update.arguments
       : typeof values.command === "string" ? values.command : rawName);

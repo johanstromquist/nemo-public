@@ -286,10 +286,11 @@ export class NemoDashboard {
         this.json(response, 200, { ...this.runner.codexLoginState(), browserOpened: this.codexBrowserOpened,
           ...(this.codexBrowserError ? { browserError: this.codexBrowserError } : {}) }); return;
       }
-      // GET /api/models/{claude|codex} returns the cached catalog, populated on first read and refreshed explicitly after Codex login.
-      const models = /^\/api\/models\/(claude|codex)$/.exec(url.pathname);
+      // GET /api/models/:provider returns that runtime's cached catalog.
+      const models = /^\/api\/models\/([a-z]+)$/.exec(url.pathname);
       if (request.method === "GET" && models) {
-        this.json(response, 200, await this.runner.listProviderModels(models[1] as "claude" | "codex")); return;
+        if (!isRuntimeProvider(models[1])) { this.fail(response, 404, "Provider model catalog was not found."); return; }
+        this.json(response, 200, await this.runner.listProviderModels(models[1])); return;
       }
       // GET /api/agents/:id/talk returns one native-history page. Cursor continuation may return an empty page.
       const conversation = /^\/api\/agents\/([^/]+)\/talk$/.exec(url.pathname);
@@ -441,7 +442,8 @@ export class NemoDashboard {
           const saved = current.kind === "custom-worker"
             ? this.runner.store.saveCustomRole({ ...values, key: current.key, name: values.name || current.name }, effortResets)
             : this.runner.store.updateBuiltinRole({ key: current.key, claudeModel: values.claudeModel, codexModel: values.codexModel,
-              claudeEffort: values.claudeEffort, codexEffort: values.codexEffort, instructions: values.instructions,
+              claudeEffort: values.claudeEffort, codexEffort: values.codexEffort, providerModels: savedValues.providerModels,
+              providerEfforts: savedValues.providerEfforts, instructions: values.instructions,
               ...(values.defaultProvider ? { defaultProvider: values.defaultProvider } : {}) }, effortResets);
           this.json(response, 200, saved); return;
         }
@@ -744,7 +746,7 @@ async function readBinaryBody(request: IncomingMessage, maximum: number): Promis
   return Buffer.concat(chunks, size);
 }
 
-function roleInput(body: Record<string, unknown>): { key: string; name: string; claudeModel: string; codexModel: string; claudeEffort: string; codexEffort: string; providerModels: Record<string, string>; providerEfforts: Record<string, string>; instructions: string; defaultProvider?: "claude" | "codex" } {
+function roleInput(body: Record<string, unknown>): { key: string; name: string; claudeModel: string; codexModel: string; claudeEffort: string; codexEffort: string; providerModels: Record<string, string>; providerEfforts: Record<string, string>; instructions: string; defaultProvider?: Provider } {
   const key = typeof body.key === "string" ? body.key.trim() : "";
   const name = typeof body.name === "string" ? body.name.trim() : "";
   const claudeModel = typeof body.claudeModel === "string" ? body.claudeModel.trim() : "";
@@ -762,10 +764,10 @@ function roleInput(body: Record<string, unknown>): { key: string; name: string; 
     throw new DashboardClientError(400, "Role fields must be strings.");
   }
   const defaultProvider = body.defaultProvider;
-  if (defaultProvider !== undefined && defaultProvider !== "claude" && defaultProvider !== "codex") {
-    throw new DashboardClientError(400, "Default provider must be Claude or Codex.");
+  if (defaultProvider !== undefined && !isRuntimeProvider(defaultProvider)) {
+    throw new DashboardClientError(400, "Default provider must be a supported harness.");
   }
-  if ((defaultProvider === "claude" && !claudeModel) || (defaultProvider === "codex" && !codexModel)) {
+  if (defaultProvider !== undefined && !(providerModels[defaultProvider] ?? "").trim()) {
     throw new DashboardClientError(400, "Choose a model for the default provider.");
   }
   return { key, name, claudeModel: providerModels.claude ?? claudeModel, codexModel: providerModels.codex ?? codexModel,
