@@ -229,8 +229,9 @@ function renderProviderStep(root: HTMLElement): void {
     if (authMode === "browser" && status.installed && status.signedIn !== true) {
       const login = node("button", `Sign in with ${providerMetadata(provider)?.displayName ?? provider}`); login.className = "button"; login.type = "button"; login.disabled = setupBusy;
       login.addEventListener("click", () => { void beginCodexLogin(); }); card.append(login);
-      const info = setupStatus as SetupStatus & { codexLogin?: { status: string; authUrl?: string; error?: string } };
-      if (info.codexLogin?.authUrl) { const link = node("a", providerMetadata(provider)?.authLinkLabel ?? `${providerMetadata(provider)?.displayName ?? provider} sign-in`); link.href = info.codexLogin.authUrl; link.target = "_blank"; link.rel = "noopener noreferrer"; card.append(link); }
+      const info = setupStatus as SetupStatus & { codexLogin?: { status: string; authUrl?: string; error?: string; browserOpened?: boolean; browserError?: string } };
+      if (info.codexLogin?.browserError) card.append(node("p", info.codexLogin.browserError));
+      if (info.codexLogin?.browserOpened === false && info.codexLogin.authUrl) { const link = node("a", providerMetadata(provider)?.authLinkLabel ?? `${providerMetadata(provider)?.displayName ?? provider} sign-in`); link.href = info.codexLogin.authUrl; link.target = "_blank"; link.rel = "noopener noreferrer"; card.append(link); }
       if (info.codexLogin?.error) card.append(node("p", info.codexLogin.error));
       if (info.codexLogin?.status === "pending") card.append(node("p", "Complete sign-in in your browser. Nemo will confirm it here."));
     }
@@ -330,8 +331,8 @@ async function retryCodexCheck(): Promise<void> {
 async function beginCodexLogin(): Promise<void> {
   setupBusy = true; renderSetupWizard();
   try {
-    const result = await request<{ authUrl: string; status: "pending" | "signed-in" }>("/api/setup/codex-login", { method: "POST", body: "{}" });
-    const login = await request<{ status: string; authUrl?: string; error?: string }>("/api/setup/codex-login");
+    const result = await request<{ authUrl: string; status: "pending" | "signed-in"; browserOpened: boolean; browserError?: string }>("/api/setup/codex-login", { method: "POST", body: "{}" });
+    const login = await request<{ status: string; authUrl?: string; error?: string; browserOpened?: boolean; browserError?: string }>("/api/setup/codex-login");
     setupStatus = await request<SetupStatus>("/api/setup");
     (setupStatus as SetupStatus & { codexLogin?: typeof login }).codexLogin = { ...login, ...(result.authUrl || login.authUrl ? { authUrl: result.authUrl || login.authUrl } : {}) };
     setupBusy = false; renderSetupWizard();
@@ -343,7 +344,7 @@ function pollCodexLogin(): void {
   if (setupTimer !== undefined) window.clearTimeout(setupTimer);
   setupTimer = window.setTimeout(async () => {
     try {
-      const login = await request<{ status: string; authUrl?: string; error?: string }>("/api/setup/codex-login");
+      const login = await request<{ status: string; authUrl?: string; error?: string; browserOpened?: boolean; browserError?: string }>("/api/setup/codex-login");
       if (setupStatus) (setupStatus as SetupStatus & { codexLogin?: typeof login }).codexLogin = login;
       if (login.status === "pending") { renderSetupWizard(); pollCodexLogin(); return; }
       if (login.status === "signed-in") await refreshCodexModelsAfterLogin(); else renderSetupWizard();
