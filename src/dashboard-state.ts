@@ -26,6 +26,7 @@ export interface DashboardAgent {
   lastError: string | null;
 }
 
+
 /** Full dashboard snapshot with model catalogs and diagnostics alongside persisted store data. */
 export interface DashboardState {
   counts: AgentCounts;
