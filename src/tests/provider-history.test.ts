@@ -4,7 +4,7 @@ import { createHash } from "node:crypto";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
-import { decodeClaudeRecord, decodeCodexRecord, mergeOrderedHistoryItems, readJsonlHistoryPage, type NativeHistoryItem } from "../provider/history.js";
+import { decodeClaudeRecord, decodeCodexRecord, mergeOrderedHistoryItems, readJsonlHistoryPage, visibleAttachmentMessageText, type NativeHistoryItem } from "../provider/history.js";
 import { markNemoMessage, parseNemoInboundMessage } from "../message-marker.js";
 import { recoverTranscriptArchiveRotation, rotateTranscriptArchive, transcriptArchiveIndexPath } from "../provider/transcript-archive.js";
 
@@ -492,6 +492,27 @@ test("attachment-only native messages retain their client identity and Claude do
   ] } })[0]!;
   assert.equal(claudeDocument.text, "Review thisAttached document: brief.md\nExtracted body");
   assert.deepEqual(claudeDocument.providerDocumentBlocks, [{ name: "brief.md", text: "Attached document: brief.md\nExtracted body" }]);
+});
+
+test("Claude attachment text is removed in transcript order when SQLite attachment order differs", () => {
+  const prompt = "Review these files";
+  const docx = "DOCX body";
+  const markdown = "Markdown body";
+  const text = "Text body";
+  const item = decodeClaudeRecord(sessionId, { type: "user", uuid: "claude-multi-document-client", message: { content: [
+    { type: "text", text: prompt },
+    { type: "text", text: `Attached document: brief.docx\n${docx}` },
+    { type: "text", text: `Attached document: notes.md\n${markdown}` },
+    { type: "text", text: `Attached document: notes.txt\n${text}` },
+  ] } })[0]!;
+  const attachments = [
+    { id: "md", name: "notes.md", mediaType: "text/plain", kind: "document" as const, sizeBytes: 1 },
+    { id: "txt", name: "notes.txt", mediaType: "text/plain", kind: "document" as const, sizeBytes: 1 },
+    { id: "docx", name: "brief.docx", mediaType: "application/vnd.openxmlformats-officedocument.wordprocessingml.document", kind: "document" as const, sizeBytes: 1 },
+  ];
+
+  assert.equal(visibleAttachmentMessageText(item, attachments, "claude"), prompt);
+  assert.equal(visibleAttachmentMessageText(item, attachments.slice(0, 2), "claude"), item.text);
 });
 
 test("tail reads remain bounded as JSONL history grows and cursors stay session-scoped", async () => {

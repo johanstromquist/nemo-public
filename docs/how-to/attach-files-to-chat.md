@@ -2,7 +2,7 @@
 
 Use the dashboard composer to attach PNG or JPEG images, PDF, DOCX, UTF-8 TXT, and Markdown files. Choose **Attach files**, drop files onto the composer, or paste clipboard files with Cmd+V on macOS and Ctrl+V on Windows when the browser exposes them. Plain-text paste remains available. Remove a staged item with its **Remove attachment** button before sending.
 
-Attachments stay with the selected agent's draft while you switch agents. Send them with text or on their own. A rejected send leaves the draft staged so it can be corrected or sent again. Sent files appear beside the user message after reload and restart. Select a chip to preview the file or use its download control.
+Attachments stay with the selected agent's draft while you switch agents. Send them with text or on their own. A rejected send leaves the draft staged so it can be corrected or sent again. Sent files appear beside the user message after reload and restart. The user bubble keeps the typed prompt; document text added for the provider is represented by the attachment chips. Select a chip to preview the file or use its download control.
 
 ## Supported files
 

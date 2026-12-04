@@ -23,6 +23,7 @@ import { sanitizeToolCallData } from "./tool-call-data.js";
 import { recoverAllTranscriptArchiveRotations, rotateTranscriptArchive, transcriptArchiveIndexPath } from "./provider/transcript-archive.js";
 import { enforceAttachmentBatch, validateChatAttachment } from "./chat-attachments.js";
 import { NativeMessageSubmissionRejectedError } from "./provider/native-message.js";
+import { visibleAttachmentMessageText } from "./provider/history.js";
 
 const seatIdentity = {
   master: "You are Nemo Control. Coordinate work across teams, assign it through team leads, and report progress and decisions to the user.",
@@ -1307,33 +1308,6 @@ function nativeTimelineItem(item: NativeHistoryItem, agentId: string): Conversat
   return { kind: "entry", entry: { id: stableNumericId(item.id), nativeId: item.id,
     ...(item.clientMessageId ? { nativeClientMessageId: item.clientMessageId } : {}), agentId, role: item.role === "user" ? "user" : "assistant",
     text: item.text, status, createdAt, kind: item.kind, toolCall: item.toolCall, ...(item.attachments ? { attachments: item.attachments } : {}) } };
-}
-
-function visibleAttachmentMessageText(item: NativeHistoryItem, attachments: ChatAttachmentSummary[], provider: Provider): string {
-  const documents = attachments.filter(attachment => attachment.kind === "document"
-    && (provider === "codex" || attachment.mediaType !== "application/pdf"));
-  if (!documents.length) return item.text;
-  let text = item.text;
-  if (provider === "claude" && item.providerDocumentBlocks?.length) {
-    const remainingBlocks = [...item.providerDocumentBlocks];
-    for (const attachment of [...documents].reverse()) {
-      const blockIndex = remainingBlocks.map(block => block.name).lastIndexOf(attachment.name);
-      if (blockIndex < 0) continue;
-      const [block] = remainingBlocks.splice(blockIndex, 1);
-      const suffix = block!.text;
-      if (!text.endsWith(suffix)) return item.text;
-      text = text.slice(0, -suffix.length);
-    }
-    return text;
-  }
-  if (provider === "codex") {
-    for (const attachment of [...documents].reverse()) {
-      const marker = `\n\nAttached document: ${attachment.name}\n`;
-      const index = text.lastIndexOf(marker);
-      if (index >= 0) text = text.slice(0, index);
-    }
-  }
-  return text;
 }
 
 function stableNumericId(value: string): number {
