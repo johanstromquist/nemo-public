@@ -527,9 +527,9 @@ export class NemoDashboard {
   private async serveChatAttachment(id: string, response: ServerResponse): Promise<void> {
     const attachment = this.runner.store.getChatAttachment(id);
     if (!attachment) { this.fail(response, 404, "Chat attachment was not found."); return; }
-    const root = this.runner.chatAttachmentDirectory;
+    const root = await realpath(this.runner.chatAttachmentDirectory).catch(() => null);
     const actual = await realpath(attachment.storagePath).catch(() => null);
-    if (!actual || !isWithinPath(actual, root)) { this.fail(response, 404, "Chat attachment was not found."); return; }
+    if (!root || !actual || !isWithinPath(actual, root)) { this.fail(response, 404, "Chat attachment was not found."); return; }
     const info = await stat(actual).catch(() => null);
     if (!info?.isFile()) { this.fail(response, 404, "Chat attachment was not found."); return; }
     response.setHeader("Content-Type", attachment.mediaType);
