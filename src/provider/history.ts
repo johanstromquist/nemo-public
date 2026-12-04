@@ -1,4 +1,5 @@
 import { open, realpath } from "node:fs/promises";
+import { randomUUID } from "node:crypto";
 import { homedir } from "node:os";
 import path from "node:path";
 import { performance } from "node:perf_hooks";
@@ -25,6 +26,21 @@ interface HistoryCursor {
   partial?: { lineEnd: number; itemCount: number };
 }
 
+interface HistoryProgressState {
+  provider: Provider;
+  sessionId: string;
+  file: string;
+  fileSize: number;
+  phase: "locate" | "parse";
+  rowEnd: number;
+  scanOffset: number;
+  rowStart: number | null;
+  parseOffset: number;
+  parser: StreamingJsonLineParser | null;
+  partialItemCount?: number;
+  continuationOffset: number;
+}
+
 type RecordDecoder = (row: unknown) => NativeHistoryItem[];
 interface JsonlReaderOptions {
   file: string;
@@ -36,8 +52,11 @@ interface JsonlReaderOptions {
 }
 
 const HISTORY_READ_BUDGET_BYTES = 1024 * 1024;
-const HISTORY_PHYSICAL_SCAN_BUDGET_BYTES = 1024 * 1024 * 1024;
+const HISTORY_PHYSICAL_SCAN_BUDGET_BYTES = 1024 * 1024;
 const HISTORY_CHUNK_BYTES = 8_192;
+const HISTORY_PROGRESS_MAX_STATES = 16;
+const HISTORY_PROGRESS_TTL_MS = 5 * 60_000;
+const historyProgress = new Map<string, { state: HistoryProgressState; touchedAt: number }>();
 
 class OversizedHistoryRecordError extends Error {
   constructor() {
@@ -47,10 +66,10 @@ class OversizedHistoryRecordError extends Error {
 }
 
 class PhysicalHistoryScanLimitError extends Error {
-  constructor() { super("Native history exceeded the 1 GiB physical scan limit."); }
+  constructor() { super("Native history page exceeded its 1 MiB physical scan limit."); }
 }
 
-/** Reads backward under a 1 MiB logical page budget and 1 GiB physical scan cap without skipping a row. */
+/** Reads backward under separate logical and physical page budgets without skipping a row. */
 export async function readJsonlHistoryPage(options: JsonlReaderOptions): Promise<JsonlHistoryRead> {
   const { file, provider, sessionId, cursor, pageSize, decode } = options;
   validatePageSize(pageSize);
@@ -59,6 +78,7 @@ export async function readJsonlHistoryPage(options: JsonlReaderOptions): Promise
   let bytesRead = 0;
   let logicalBytesRead = 0;
   let ignoredTrailingBytes = 0;
+  let activeProgress: { id: string; state: HistoryProgressState } | null = null;
   const readAt = async (position: number, length: number): Promise<Buffer> => {
     if (length < 0) throw new Error("Native history read length is invalid.");
     if (bytesRead + length > HISTORY_PHYSICAL_SCAN_BUDGET_BYTES) throw new PhysicalHistoryScanLimitError();
@@ -70,105 +90,119 @@ export async function readJsonlHistoryPage(options: JsonlReaderOptions): Promise
     return bytes;
   };
   try {
-    const fileSize = (await handle.stat()).size;
+    const info = await handle.stat();
+    const fileSize = info.size;
+    const absoluteFile = path.resolve(file);
+    const descending: NativeHistoryItem[] = [];
     let boundary = fileSize;
+    let scanCacheBuffer: Buffer | null = null;
+    let scanCacheOffset = 0;
+    let nextCursor: string | null = null;
     let partial: HistoryCursor["partial"];
-    if (cursor) {
+    if (cursor?.startsWith("hp:")) {
+      activeProgress = getProgress(cursor, provider, sessionId, absoluteFile, fileSize);
+      boundary = activeProgress.state.continuationOffset;
+    } else if (cursor) {
       const state = decodeCursor(cursor, provider, sessionId, fileSize);
       boundary = state.offset;
       partial = state.partial;
-    }
-
-    const descending: NativeHistoryItem[] = [];
-    let nextCursor: string | null = null;
-    let finished = false;
-    if (partial) {
-      const parsed = await parseLineFromRange(readAt, boundary, partial.lineEnd, HISTORY_READ_BUDGET_BYTES);
-      if (logicalBytesRead + parsed.logicalBytes > HISTORY_READ_BUDGET_BYTES) throw new OversizedHistoryRecordError();
-      logicalBytesRead += parsed.logicalBytes;
-      const items = parsed.value === null ? [] : decode(parsed.value);
-      if (partial.itemCount > items.length) throw new Error("Native history cursor no longer matches the transcript.");
-      const remainder = appendDecodedItems(descending, items, partial.itemCount - 1, 0, pageSize);
-      if (remainder !== null) {
-        nextCursor = cursorBeforeRecord(provider, sessionId, boundary, partial.lineEnd, remainder);
-        finished = true;
+      if (partial) {
+        activeProgress = createProgress(absoluteFile, fileSize, {
+          provider, sessionId, file: absoluteFile, fileSize, phase: "parse", rowEnd: partial.lineEnd,
+          scanOffset: partial.lineEnd, rowStart: boundary, parseOffset: boundary, parser: new StreamingJsonLineParser(HISTORY_READ_BUDGET_BYTES),
+          partialItemCount: partial.itemCount, continuationOffset: boundary,
+        });
       }
     }
 
-    let scanBuffer: Buffer | null = null;
-    let scanStart = 0;
-    let scanEnd = 0;
-    while (!finished && boundary > 0) {
-      const byteBefore = boundary > scanStart && boundary <= scanEnd
-        ? scanBuffer?.[boundary - scanStart - 1]
-        : (await readAt(boundary - 1, 1))[0];
-      if (byteBefore === 10) boundary--;
-      if (boundary === 0) break;
-
-      let rowStart = -1;
-      let rowBuffer: Buffer | null = null;
-      let rowBufferOffset = 0;
-      let scanPosition = boundary;
-      while (scanPosition > 0 && rowStart < 0) {
-        if (scanBuffer && scanPosition > scanStart && scanPosition <= scanEnd) {
-          const localEnd = scanPosition - scanStart;
-          const newline = scanBuffer.lastIndexOf(10, localEnd - 1);
-          if (newline >= 0) {
-            rowStart = scanStart + newline + 1;
-            rowBuffer = scanBuffer;
-            rowBufferOffset = scanStart;
-            break;
-          }
-          scanPosition = scanStart;
-          continue;
-        }
-        const remainingPhysical = HISTORY_PHYSICAL_SCAN_BUDGET_BYTES - bytesRead;
-        if (remainingPhysical === 0) throw new PhysicalHistoryScanLimitError();
-        const length = Math.min(HISTORY_CHUNK_BYTES, scanPosition, remainingPhysical);
-        scanStart = scanPosition - length;
-        scanEnd = scanPosition;
-        scanBuffer = await readAt(scanStart, length);
-        const newline = scanBuffer.lastIndexOf(10);
-        if (newline >= 0) {
-          rowStart = scanStart + newline + 1;
-          rowBuffer = scanBuffer;
-          rowBufferOffset = scanStart;
+    while (true) {
+      if (activeProgress) {
+        const completed = await advanceProgress(activeProgress.state, readAt, () => HISTORY_PHYSICAL_SCAN_BUDGET_BYTES - bytesRead,
+          scanCacheBuffer ? { buffer: scanCacheBuffer, offset: scanCacheOffset } : undefined);
+        if (!completed) {
+          nextCursor = touchProgress(activeProgress.id, activeProgress.state);
           break;
         }
-        scanPosition = scanStart;
+        const { parsed, rowStart, rowEnd, partialItemCount, scanCache } = completed;
+        if (logicalBytesRead + parsed.logicalBytes > HISTORY_READ_BUDGET_BYTES) {
+          deleteProgress(activeProgress.id);
+          if (logicalBytesRead === 0) throw new OversizedHistoryRecordError();
+          nextCursor = encodeCursor({ version: 1, provider, sessionId, offset: activeProgress.state.continuationOffset });
+          break;
+        }
+        logicalBytesRead += parsed.logicalBytes;
+        deleteProgress(activeProgress.id);
+        if (scanCache) { scanCacheBuffer = scanCache.buffer; scanCacheOffset = scanCache.offset; }
+        if (parsed.value === null) ignoredTrailingBytes += rowEnd - rowStart;
+        else {
+          const recordItems = decode(parsed.value);
+          if (partialItemCount !== undefined) {
+            if (partialItemCount > recordItems.length) throw new Error("Native history cursor no longer matches the transcript.");
+            const remainder = appendDecodedItems(descending, recordItems, partialItemCount - 1, 0, pageSize);
+            if (remainder !== null) { nextCursor = cursorBeforeRecord(provider, sessionId, rowStart, rowEnd, remainder); break; }
+          } else {
+            const remainder = appendDecodedItems(descending, recordItems, recordItems.length - 1, 0, pageSize);
+            if (remainder !== null) { nextCursor = cursorBeforeRecord(provider, sessionId, rowStart, rowEnd, remainder); break; }
+          }
+        }
+        boundary = rowStart;
+        activeProgress = null;
+        if (descending.length >= pageSize) {
+          nextCursor = boundary > 0 ? encodeCursor({ version: 1, provider, sessionId, offset: boundary }) : null;
+          break;
+        }
+        continue;
       }
-      if (rowStart < 0) rowStart = 0;
-      const rowEnd = boundary;
-      if (rowEnd <= rowStart) { boundary = rowStart; continue; }
-      const parsed = rowBuffer && rowStart >= rowBufferOffset && rowEnd <= rowBufferOffset + rowBuffer.length
-        ? parseLineData(rowBuffer.subarray(rowStart - rowBufferOffset, rowEnd - rowBufferOffset))
-        : await parseLineFromRange(readAt, rowStart, rowEnd, HISTORY_READ_BUDGET_BYTES);
+
+      if (boundary <= 0) break;
+      if (bytesRead >= HISTORY_PHYSICAL_SCAN_BUDGET_BYTES) {
+        nextCursor = boundary > 0 ? encodeCursor({ version: 1, provider, sessionId, offset: boundary }) : null;
+        break;
+      }
+      let rowEnd = boundary;
+      const cachedByte = scanCacheBuffer && boundary > scanCacheOffset && boundary <= scanCacheOffset + scanCacheBuffer.length
+        ? scanCacheBuffer[boundary - scanCacheOffset - 1] : undefined;
+      if ((cachedByte ?? (await readAt(boundary - 1, 1))[0]) === 10) rowEnd--;
+      if (rowEnd === 0) { boundary = 0; break; }
+      activeProgress = createProgress(absoluteFile, fileSize, {
+        provider, sessionId, file: absoluteFile, fileSize, phase: "locate", rowEnd, scanOffset: rowEnd,
+        rowStart: null, parseOffset: 0, parser: null, continuationOffset: boundary,
+      });
+      const completed = await advanceProgress(activeProgress.state, readAt, () => HISTORY_PHYSICAL_SCAN_BUDGET_BYTES - bytesRead,
+        scanCacheBuffer ? { buffer: scanCacheBuffer, offset: scanCacheOffset } : undefined);
+      if (!completed) {
+        nextCursor = touchProgress(activeProgress.id, activeProgress.state);
+        break;
+      }
+      const { parsed, rowStart, rowEnd: completedEnd, scanCache } = completed;
       if (logicalBytesRead + parsed.logicalBytes > HISTORY_READ_BUDGET_BYTES) {
+        deleteProgress(activeProgress.id);
         if (logicalBytesRead === 0) throw new OversizedHistoryRecordError();
-        nextCursor = encodeCursor({ version: 1, provider, sessionId, offset: rowEnd });
-        finished = true;
+        nextCursor = encodeCursor({ version: 1, provider, sessionId, offset: activeProgress.state.continuationOffset });
         break;
       }
       logicalBytesRead += parsed.logicalBytes;
-      if (parsed.value === null) ignoredTrailingBytes += rowEnd - rowStart;
+      deleteProgress(activeProgress.id);
+      if (scanCache) { scanCacheBuffer = scanCache.buffer; scanCacheOffset = scanCache.offset; }
+      if (parsed.value === null) ignoredTrailingBytes += completedEnd - rowStart;
       else {
-        const items = decode(parsed.value);
-        const remainder = appendDecodedItems(descending, items, items.length - 1, 0, pageSize);
-        if (remainder !== null) {
-          nextCursor = cursorBeforeRecord(provider, sessionId, rowStart, rowEnd, remainder);
-          finished = true;
-          break;
-        }
+        const recordItems = decode(parsed.value);
+        const remainder = appendDecodedItems(descending, recordItems, recordItems.length - 1, 0, pageSize);
+        if (remainder !== null) { nextCursor = cursorBeforeRecord(provider, sessionId, rowStart, completedEnd, remainder); break; }
       }
       boundary = rowStart;
+      activeProgress = null;
       if (descending.length >= pageSize) {
         nextCursor = boundary > 0 ? encodeCursor({ version: 1, provider, sessionId, offset: boundary }) : null;
-        finished = true;
+        break;
       }
     }
 
-    const items = mergeOrderedHistoryItems(descending.reverse());
-    return { items, nextCursor, bytesRead, elapsedMs: Number((performance.now() - started).toFixed(3)), ignoredTrailingBytes, fileSize };
+    return { items: mergeOrderedHistoryItems(descending.reverse()), nextCursor, bytesRead,
+      elapsedMs: Number((performance.now() - started).toFixed(3)), ignoredTrailingBytes, fileSize };
+  } catch (error) {
+    if (activeProgress) deleteProgress(activeProgress.id);
+    throw error;
   } finally {
     await handle.close();
   }
@@ -193,6 +227,100 @@ function appendDecodedItems(descending: NativeHistoryItem[], items: NativeHistor
 function cursorBeforeRecord(provider: Provider, sessionId: string, offset: number, lineEnd: number, olderItemCount: number): string | null {
   if (olderItemCount > 0) return encodeCursor({ version: 1, provider, sessionId, offset, partial: { lineEnd, itemCount: olderItemCount } });
   return offset > 0 ? encodeCursor({ version: 1, provider, sessionId, offset }) : null;
+}
+
+function createProgress(file: string, fileSize: number, state: HistoryProgressState): { id: string; state: HistoryProgressState } {
+  pruneProgress();
+  if (historyProgress.size >= HISTORY_PROGRESS_MAX_STATES) throw new Error("Too many native history pages are waiting for large-record continuation.");
+  const id = randomUUID();
+  historyProgress.set(id, { state, touchedAt: Date.now() });
+  return { id, state: { ...state, file, fileSize } };
+}
+
+function getProgress(cursor: string, provider: Provider, sessionId: string, file: string, fileSize: number): { id: string; state: HistoryProgressState } {
+  pruneProgress();
+  const match = /^hp:([0-9a-f-]{36})$/.exec(cursor);
+  const id = match?.[1];
+  const stored = id ? historyProgress.get(id) : undefined;
+  if (!id || !stored || stored.state.provider !== provider || stored.state.sessionId !== sessionId || stored.state.file !== file
+    || stored.state.fileSize > fileSize || stored.state.rowEnd > stored.state.fileSize) throw new Error("Native history continuation cursor is invalid or expired.");
+  stored.touchedAt = Date.now();
+  return { id, state: stored.state };
+}
+
+function touchProgress(id: string, state: HistoryProgressState): string {
+  historyProgress.delete(id);
+  const nextId = randomUUID();
+  historyProgress.set(nextId, { state, touchedAt: Date.now() });
+  return `hp:${nextId}`;
+}
+
+function deleteProgress(id: string): void { historyProgress.delete(id); }
+
+function pruneProgress(): void {
+  const cutoff = Date.now() - HISTORY_PROGRESS_TTL_MS;
+  for (const [id, value] of historyProgress) if (value.touchedAt < cutoff) historyProgress.delete(id);
+}
+
+async function advanceProgress(state: HistoryProgressState, readAt: (position: number, length: number) => Promise<Buffer>,
+  remaining: () => number,
+  scanCache?: { buffer: Buffer; offset: number }): Promise<{ parsed: { value: unknown | null; logicalBytes: number }; rowStart: number; rowEnd: number;
+    partialItemCount?: number; scanCache?: { buffer: Buffer; offset: number } } | null> {
+  if (state.phase === "locate") {
+    while (state.scanOffset > 0) {
+      if (scanCache && state.scanOffset > scanCache.offset && state.scanOffset <= scanCache.offset + scanCache.buffer.length) {
+        const localEnd = state.scanOffset - scanCache.offset;
+        const newline = scanCache.buffer.lastIndexOf(10, localEnd - 1);
+        if (newline >= 0) {
+          state.rowStart = scanCache.offset + newline + 1;
+          if (state.rowEnd <= scanCache.offset + scanCache.buffer.length) {
+            const rowStart = state.rowStart;
+            const line = scanCache.buffer.subarray(rowStart - scanCache.offset, state.rowEnd - scanCache.offset);
+            return { parsed: parseLineData(line), rowStart, rowEnd: state.rowEnd, scanCache,
+              ...(state.partialItemCount !== undefined ? { partialItemCount: state.partialItemCount } : {}) };
+          }
+          break;
+        }
+        state.scanOffset = scanCache.offset;
+        scanCache = undefined;
+        continue;
+      }
+      const budget = remaining();
+      if (budget <= 0) return null;
+      const length = Math.min(HISTORY_CHUNK_BYTES, state.scanOffset, budget);
+      const start = state.scanOffset - length;
+      const chunk = await readAt(start, length);
+      scanCache = { buffer: chunk, offset: start };
+      const newline = chunk.lastIndexOf(10);
+      if (newline >= 0) state.rowStart = start + newline + 1;
+      else state.scanOffset = start;
+      if (newline >= 0) {
+        if (state.rowEnd <= start + chunk.length) {
+          const rowStart = state.rowStart!;
+          const line = chunk.subarray(rowStart - start, state.rowEnd - start);
+          return { parsed: parseLineData(line), rowStart, rowEnd: state.rowEnd,
+            scanCache,
+            ...(state.partialItemCount !== undefined ? { partialItemCount: state.partialItemCount } : {}) };
+        }
+        break;
+      }
+    }
+    if (state.rowStart === null) state.rowStart = 0;
+    state.phase = "parse";
+    state.parseOffset = state.rowStart;
+    state.parser = new StreamingJsonLineParser(HISTORY_READ_BUDGET_BYTES);
+  }
+  const rowStart = state.rowStart ?? 0;
+  while (state.parseOffset < state.rowEnd) {
+    const budget = remaining();
+    if (budget <= 0) return null;
+    const length = Math.min(HISTORY_CHUNK_BYTES, state.rowEnd - state.parseOffset, budget);
+    const chunk = await readAt(state.parseOffset, length);
+    state.parser!.push(chunk);
+    state.parseOffset += length;
+  }
+  return { parsed: state.parser!.finish(), rowStart, rowEnd: state.rowEnd,
+    ...(state.partialItemCount !== undefined ? { partialItemCount: state.partialItemCount } : {}) };
 }
 
 export async function claudeTranscriptPath(sessionId: string, workspace: string,
@@ -341,26 +469,100 @@ function parseLineData(line: Buffer): { value: unknown | null; logicalBytes: num
   catch { return { value: null, logicalBytes: sanitized.length }; }
 }
 
-async function parseLineFromRange(readAt: (position: number, length: number) => Promise<Buffer>, start: number, end: number,
-  logicalLimit: number): Promise<{ value: unknown | null; logicalBytes: number }> {
-  const output: Buffer[] = [];
-  let outputLength = 0;
-  const append = (chunk: Buffer, from: number, to: number) => {
+class StreamingJsonLineParser {
+  private readonly output: Buffer[] = [];
+  private outputLength = 0;
+  private readonly frames: Array<{ kind: "object" | "array"; key: string; attachment: boolean }> = [];
+  private mode: "normal" | "string" | "skip-data" = "normal";
+  private escaped = false;
+  private tokenFrame: { kind: "object" | "array"; key: string; attachment: boolean } | null = null;
+  private token: number[] = [];
+  private tokenValid = true;
+  private pending: { frame: { kind: "object" | "array"; key: string; attachment: boolean } | null; value: string | null } | null = null;
+
+  constructor(private readonly logicalLimit: number) {}
+
+  push(chunk: Buffer): void {
+    let copyStart = 0;
+    for (let index = 0; index < chunk.length;) {
+      const byte = chunk[index]!;
+      if (this.mode === "skip-data") {
+        if (this.escaped) this.escaped = false;
+        else if (byte === 0x5c) this.escaped = true;
+        else if (byte === 0x22) {
+          this.append(chunk, index, index + 1);
+          copyStart = index + 1;
+          this.mode = "normal";
+          const frame = this.frames.at(-1);
+          if (frame?.kind === "object") frame.key = "";
+        }
+        index++;
+        continue;
+      }
+      if (this.mode === "string") {
+        if (this.escaped) { this.tokenValid = false; this.escaped = false; }
+        else if (byte === 0x5c) { this.tokenValid = false; this.escaped = true; }
+        else if (byte === 0x22) {
+          this.mode = "normal";
+          this.pending = { frame: this.tokenFrame, value: this.tokenValid ? Buffer.from(this.token).toString("ascii") : null };
+          this.tokenFrame = null;
+          this.token = [];
+        } else if (this.token.length <= 32) this.token.push(byte);
+        else this.tokenValid = false;
+        index++;
+        continue;
+      }
+
+      if (this.pending && !isJsonSpace(byte)) this.flushPending(byte);
+      if (byte === 0x22) {
+        const parent = this.frames.at(-1);
+        if (parent?.kind === "object" && parent.key === "data" && this.frames.some(frame => frame.attachment)) {
+          this.append(chunk, copyStart, index + 1);
+          copyStart = index + 1;
+          this.mode = "skip-data";
+          this.escaped = false;
+        } else {
+          this.mode = "string";
+          this.tokenFrame = parent?.kind === "object" ? parent : null;
+          this.token = [];
+          this.tokenValid = true;
+          this.escaped = false;
+        }
+      } else if (byte === 0x7b || byte === 0x5b) {
+        const parent = this.frames.at(-1);
+        if (parent?.kind === "object") parent.key = "";
+        this.frames.push({ kind: byte === 0x7b ? "object" : "array", key: "", attachment: false });
+      } else if (byte === 0x7d || byte === 0x5d) this.frames.pop();
+      else if (byte === 0x2c) {
+        const frame = this.frames.at(-1);
+        if (frame?.kind === "object") frame.key = "";
+      } else if (!isJsonSpace(byte) && byte !== 0x3a) {
+        const frame = this.frames.at(-1);
+        if (frame?.kind === "object") frame.key = "";
+      }
+      index++;
+    }
+    if (this.mode !== "skip-data") this.append(chunk, copyStart, chunk.length);
+  }
+
+  finish(): { value: unknown | null; logicalBytes: number } {
+    const sanitized = Buffer.concat(this.output, this.outputLength);
+    const text = sanitized[0] === 0xef && sanitized[1] === 0xbb && sanitized[2] === 0xbf
+      ? sanitized.subarray(3).toString("utf8") : sanitized.toString("utf8");
+    try { return { value: JSON.parse(text), logicalBytes: sanitized.length }; }
+    catch { return { value: null, logicalBytes: sanitized.length }; }
+  }
+
+  private append(chunk: Buffer, from: number, to: number): void {
     if (to <= from) return;
     const length = to - from;
-    if (outputLength + length > logicalLimit) throw new OversizedHistoryRecordError();
-    output.push(Buffer.from(chunk.subarray(from, to)));
-    outputLength += length;
-  };
-  type Frame = { kind: "object" | "array"; key: string; attachment: boolean };
-  let frames: Frame[] = [];
-  let mode: "normal" | "string" | "skip-data" = "normal";
-  let escaped = false;
-  let tokenFrame: Frame | null = null;
-  let token: number[] = [];
-  let tokenValid = true;
-  let pending: { frame: Frame | null; value: string | null } | null = null;
-  const flushPending = (next: number) => {
+    if (this.outputLength + length > this.logicalLimit) throw new OversizedHistoryRecordError();
+    this.output.push(Buffer.from(chunk.subarray(from, to)));
+    this.outputLength += length;
+  }
+
+  private flushPending(next: number): void {
+    const pending = this.pending;
     if (!pending) return;
     const frame = pending.frame;
     if (next === 0x3a && frame?.kind === "object") frame.key = pending.value ?? "";
@@ -369,81 +571,7 @@ async function parseLineFromRange(readAt: (position: number, length: number) => 
         && (pending.value === "image" || pending.value === "document" || pending.value === "input_image")) frame.attachment = true;
       if (frame?.kind === "object") frame.key = "";
     }
-    pending = null;
-  };
-
-  for (let position = start; position < end;) {
-    const chunk = await readAt(position, Math.min(HISTORY_CHUNK_BYTES, end - position));
-    let copyStart = 0;
-    for (let index = 0; index < chunk.length;) {
-      const byte = chunk[index]!;
-      if (mode === "skip-data") {
-        if (escaped) escaped = false;
-        else if (byte === 0x5c) escaped = true;
-        else if (byte === 0x22) {
-          append(chunk, index, index + 1);
-          copyStart = index + 1;
-          mode = "normal";
-          const frame = frames.at(-1);
-          if (frame?.kind === "object") frame.key = "";
-        }
-        index++;
-        continue;
-      }
-      if (mode === "string") {
-        if (escaped) { tokenValid = false; escaped = false; }
-        else if (byte === 0x5c) { tokenValid = false; escaped = true; }
-        else if (byte === 0x22) {
-          mode = "normal";
-          pending = { frame: tokenFrame, value: tokenValid ? Buffer.from(token).toString("ascii") : null };
-          tokenFrame = null;
-          token = [];
-        } else if (token.length <= 32) token.push(byte);
-        else tokenValid = false;
-        index++;
-        continue;
-      }
-
-      if (pending && !isJsonSpace(byte)) flushPending(byte);
-      if (byte === 0x22) {
-        const parent = frames.at(-1);
-        if (parent?.kind === "object" && parent.key === "data" && frames.some(frame => frame.attachment)) {
-          append(chunk, copyStart, index + 1);
-          copyStart = index + 1;
-          mode = "skip-data";
-          escaped = false;
-        } else {
-          mode = "string";
-          tokenFrame = parent?.kind === "object" ? parent : null;
-          token = [];
-          tokenValid = true;
-          escaped = false;
-        }
-      } else if (byte === 0x7b || byte === 0x5b) {
-        const parent = frames.at(-1);
-        if (parent?.kind === "object") parent.key = "";
-        frames.push({ kind: byte === 0x7b ? "object" : "array", key: "", attachment: false });
-      } else if (byte === 0x7d || byte === 0x5d) frames.pop();
-      else if (byte === 0x2c) {
-        const frame = frames.at(-1);
-        if (frame?.kind === "object") frame.key = "";
-      } else if (!isJsonSpace(byte) && byte !== 0x3a) {
-        const frame = frames.at(-1);
-        if (frame?.kind === "object") frame.key = "";
-      }
-      index++;
-    }
-    if (mode !== "skip-data") append(chunk, copyStart, chunk.length);
-    position += chunk.length;
-  }
-  const sanitized = Buffer.concat(output, outputLength);
-  const text = sanitized[0] === 0xef && sanitized[1] === 0xbb && sanitized[2] === 0xbf
-    ? sanitized.subarray(3).toString("utf8") : sanitized.toString("utf8");
-  try {
-    const value: unknown = JSON.parse(text);
-    return { value, logicalBytes: sanitized.length };
-  } catch {
-    return { value: null, logicalBytes: sanitized.length };
+    this.pending = null;
   }
 }
 

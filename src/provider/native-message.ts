@@ -1,6 +1,13 @@
 import { randomUUID } from "node:crypto";
 import type { ChatAttachmentInput } from "../types.js";
 
+export class NativeMessageSubmissionRejectedError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "NativeMessageSubmissionRejectedError";
+  }
+}
+
 /** Codex queue/add input paired with the client ID used to correlate transcript history. */
 export interface CodexQueueSubmission {
   clientMessageId: string;

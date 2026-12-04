@@ -14,6 +14,8 @@ Attachments stay with the selected agent's draft while you switch agents. Send t
 
 At most 10 files may be sent together. Text extracted from documents in one message is limited to 32 KiB. Nemo checks file signatures and structure, rejects malformed or empty files, and does not run document macros or external conversion tools. A scanned PDF can be sent to Claude. For Codex, attach the relevant pages as PNG or JPEG.
 
+These are import limits. A provider can impose a smaller request limit after encoding. Claude's combined message limit includes base64 overhead, so one PDF near the 32 MB import limit can be rejected before submission. Reduce the file or send fewer attachments when this happens.
+
 Originals are stored under the active `NEMO_DATA_DIR` with generated file names. The database associates their display names and IDs with the accepted native message ID. Dashboard history returns only attachment IDs and display metadata, never file bytes or storage paths. Previews and downloads require the same per-run dashboard token as other local mutations. Unsent staged files are removed when Nemo closes or starts and through the draft's remove control.
 
 Provider transcripts may also persist the submitted image or PDF content. Nemo strips those native payload bytes before decoding history and joins visible attachment chips from its scoped SQLite records.

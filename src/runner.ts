@@ -22,6 +22,7 @@ import type { AgentRecord, ChatAttachmentInput, ConversationEntry, ConversationT
 import { sanitizeToolCallData } from "./tool-call-data.js";
 import { recoverAllTranscriptArchiveRotations, rotateTranscriptArchive, transcriptArchiveIndexPath } from "./provider/transcript-archive.js";
 import { enforceAttachmentBatch, validateChatAttachment } from "./chat-attachments.js";
+import { NativeMessageSubmissionRejectedError } from "./provider/native-message.js";
 
 const seatIdentity = {
   master: "You are Nemo Control. Coordinate work across teams, assign it through team leads, and report progress and decisions to the user.",
@@ -171,28 +172,33 @@ export class NemoRunner {
   private async prepareProviderAttachments(provider: Provider, attachments: ChatAttachmentInput[]): Promise<{ items: ChatAttachmentInput[]; cleanupPaths: string[] }> {
     const cleanupPaths: string[] = [];
     const items: ChatAttachmentInput[] = [];
-    for (const attachment of attachments) {
-      if (attachment.kind !== "image") { items.push(attachment); continue; }
-      const target = path.join(this.data, "chat-attachments", `.provider-${randomUUID()}.jpg`);
-      await mkdir(path.dirname(target), { recursive: true });
-      const image = sharp(attachment.storagePath, { limitInputPixels: 100_000_000, sequentialRead: true });
-      const maxDimension = provider === "codex" ? 2048 : 8000;
-      let quality = 88;
-      let scale = 1;
-      let output: Buffer;
-      for (;;) {
-        output = await image.clone().resize({ width: Math.floor(maxDimension * scale), height: Math.floor(maxDimension * scale), fit: "inside", withoutEnlargement: true })
-          .jpeg({ quality, mozjpeg: true }).toBuffer();
-        if (provider === "codex" || output.byteLength <= 4_800_000) break;
-        if (quality > 55) quality -= 10;
-        else if (scale > 0.25) scale *= 0.75;
-        else throw new Error(`Could not prepare ${attachment.name} within the Claude image size limit.`);
+    try {
+      for (const attachment of attachments) {
+        if (attachment.kind !== "image") { items.push(attachment); continue; }
+        const target = path.join(this.data, "chat-attachments", `.provider-${randomUUID()}.jpg`);
+        await mkdir(path.dirname(target), { recursive: true });
+        const image = sharp(attachment.storagePath, { limitInputPixels: 100_000_000, sequentialRead: true });
+        const maxDimension = provider === "codex" ? 2048 : 8000;
+        let quality = 88;
+        let scale = 1;
+        let output: Buffer;
+        for (;;) {
+          output = await image.clone().resize({ width: Math.floor(maxDimension * scale), height: Math.floor(maxDimension * scale), fit: "inside", withoutEnlargement: true })
+            .jpeg({ quality, mozjpeg: true }).toBuffer();
+          if (provider === "codex" || output.byteLength <= 4_800_000) break;
+          if (quality > 55) quality -= 10;
+          else if (scale > 0.25) scale *= 0.75;
+          else throw new Error(`Could not prepare ${attachment.name} within the Claude image size limit.`);
+        }
+        await writeFile(target, output, { mode: 0o600, flag: "wx" });
+        cleanupPaths.push(target);
+        items.push({ ...attachment, storagePath: target, mediaType: "image/jpeg" });
       }
-      await writeFile(target, output, { mode: 0o600, flag: "wx" });
-      cleanupPaths.push(target);
-      items.push({ ...attachment, storagePath: target, mediaType: "image/jpeg" });
+      return { items, cleanupPaths };
+    } catch (error) {
+      await Promise.all(cleanupPaths.map(file => rm(file, { force: true })));
+      throw error;
     }
-    return { items, cleanupPaths };
   }
 
   private async assertProviderAttachmentBudget(provider: Provider, prompt: string, attachments: ChatAttachmentInput[]): Promise<void> {
@@ -233,7 +239,7 @@ export class NemoRunner {
     if (text.length > MAX_MESSAGE_LENGTH) throw new Error("Message exceeds the local service size limit.");
     this.lastErrors.delete(agentId);
     const attachments = this.store.chatAttachmentsForAgent(agentId, attachmentIds);
-    if (attachments.length !== attachmentIds.length) throw new Error("One or more attachments are unavailable for this agent.");
+    if (attachments.length !== attachmentIds.length) throw new Error("One or more attachments are already being sent or are unavailable for this agent.");
     enforceAttachmentBatch(attachments, agent.provider);
     if (agent.provider === "codex" && attachments.some(item => item.mediaType === "application/pdf" && !item.extractedText?.trim())) {
       throw new Error("Can’t extract text from this PDF for Codex. Attach the relevant pages as PNG or JPEG.");
@@ -261,6 +267,7 @@ export class NemoRunner {
 
   async removeStagedChatAttachment(agentId: string, id: string): Promise<void> {
     const file = this.store.deleteUnsentChatAttachment(agentId, id);
+    if (!file) throw new Error("This attachment is being sent or is no longer available.");
     if (file) {
       const root = path.resolve(this.data, "chat-attachments"); const resolved = path.resolve(file);
       if (resolved.startsWith(`${root}${path.sep}`)) await rm(resolved, { force: true });
@@ -728,18 +735,26 @@ export class NemoRunner {
       }
       if (!runtime.hasLiveSession(current.id)) throw new Error(`${current.provider} did not open a native session for this agent.`);
       const clientMessageId = options.delivery?.id ?? randomUUID();
+      const attachmentIds = (options.attachments ?? []).map(item => item.id);
       const liveEntryIds = new Set<string>();
-      const prepared = await this.prepareProviderAttachments(current.provider, options.attachments ?? []);
+      if (attachmentIds.length) this.store.reserveChatAttachments(current.id, attachmentIds, clientMessageId);
+      let prepared: { items: ChatAttachmentInput[]; cleanupPaths: string[] } = { items: [], cleanupPaths: [] };
+      let submitAttempted = false;
       let submission: NativeMessageSubmission;
       try {
+        prepared = await this.prepareProviderAttachments(current.provider, options.attachments ?? []);
         enforceAttachmentBatch(prepared.items, current.provider);
         await this.assertProviderAttachmentBudget(current.provider, nativePrompt, prepared.items);
+        submitAttempted = true;
         submission = await runtime.submitMessage(current.id, nativePrompt, tool => {
           const liveId = this.recordLiveToolCall(current.id, clientMessageId, tool);
           liveEntryIds.add(liveId);
         }, clientMessageId, prepared.items);
       } catch (error) {
         await Promise.all(prepared.cleanupPaths.map(file => rm(file, { force: true })));
+        if (!submitAttempted || error instanceof NativeMessageSubmissionRejectedError) {
+          this.store.releaseChatAttachmentReservation(current.id, attachmentIds, clientMessageId);
+        }
         throw error;
       }
       if (submission.nativeSessionId && submission.nativeSessionId !== current.providerConversationId) {

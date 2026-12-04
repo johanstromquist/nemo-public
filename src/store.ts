@@ -458,17 +458,39 @@ export class AgentStore {
     if (!ids.length) return [];
     const placeholders = ids.map(() => "?").join(",");
     const rows = this.db.prepare(`SELECT id, agent_id, name, media_type, kind, size_bytes, storage_path, extracted_text, page_count
-      FROM chat_attachments WHERE agent_id = ? AND client_message_id IS NULL AND id IN (${placeholders})`).all(agentId, ...ids) as ChatAttachmentRow[];
+      FROM chat_attachments WHERE agent_id = ? AND client_message_id IS NULL AND reservation_id IS NULL AND id IN (${placeholders})`).all(agentId, ...ids) as ChatAttachmentRow[];
     const byId = new Map(rows.map(row => [row.id, chatAttachmentFromRow(row)]));
     return ids.map(id => byId.get(id)).filter((value): value is ChatAttachmentInput => Boolean(value));
   }
 
+  reserveChatAttachments(agentId: string, ids: string[], reservationId: string): ChatAttachmentInput[] {
+    if (!ids.length) return [];
+    return this.db.transaction(() => {
+      const available = this.chatAttachmentsForAgent(agentId, ids);
+      if (available.length !== ids.length) throw new Error("One or more attachments are already being sent or are unavailable.");
+      const update = this.db.prepare(`UPDATE chat_attachments SET reservation_id = ?
+        WHERE id = ? AND agent_id = ? AND client_message_id IS NULL AND reservation_id IS NULL`);
+      for (const id of ids) {
+        if (update.run(reservationId, id, agentId).changes !== 1) throw new Error("An attachment is already being sent or is unavailable.");
+      }
+      return available;
+    })();
+  }
+
+  releaseChatAttachmentReservation(agentId: string, ids: string[], reservationId: string): void {
+    if (!ids.length) return;
+    const update = this.db.prepare(`UPDATE chat_attachments SET reservation_id = NULL
+      WHERE id = ? AND agent_id = ? AND client_message_id IS NULL AND reservation_id = ?`);
+    this.db.transaction(() => { for (const id of ids) update.run(id, agentId, reservationId); })();
+  }
+
   associateChatAttachments(agentId: string, ids: string[], clientMessageId: string): void {
     if (!ids.length) return;
-    const update = this.db.prepare("UPDATE chat_attachments SET client_message_id = ? WHERE id = ? AND agent_id = ? AND client_message_id IS NULL");
+    const update = this.db.prepare(`UPDATE chat_attachments SET client_message_id = ?, reservation_id = NULL
+      WHERE id = ? AND agent_id = ? AND client_message_id IS NULL AND reservation_id = ?`);
     this.db.transaction(() => {
       for (const id of ids) {
-        if (update.run(clientMessageId, id, agentId).changes !== 1) throw new Error("A chat attachment is no longer available for this agent.");
+        if (update.run(clientMessageId, id, agentId, clientMessageId).changes !== 1) throw new Error("A chat attachment is no longer reserved for this message.");
       }
     })();
     this.publish(agentId);
@@ -487,7 +509,7 @@ export class AgentStore {
   }
 
   deleteUnsentChatAttachment(agentId: string, id: string): string | null {
-    const row = this.db.prepare("SELECT storage_path FROM chat_attachments WHERE id = ? AND agent_id = ? AND client_message_id IS NULL").get(id, agentId) as { storage_path: string } | undefined;
+    const row = this.db.prepare("SELECT storage_path FROM chat_attachments WHERE id = ? AND agent_id = ? AND client_message_id IS NULL AND reservation_id IS NULL").get(id, agentId) as { storage_path: string } | undefined;
     if (!row) return null;
     this.db.prepare("DELETE FROM chat_attachments WHERE id = ? AND agent_id = ? AND client_message_id IS NULL").run(id, agentId);
     this.publish(agentId);
@@ -495,8 +517,8 @@ export class AgentStore {
   }
 
   discardUnsentChatAttachments(): string[] {
-    const rows = this.db.prepare("SELECT storage_path FROM chat_attachments WHERE client_message_id IS NULL").all() as Array<{ storage_path: string }>;
-    this.db.prepare("DELETE FROM chat_attachments WHERE client_message_id IS NULL").run();
+    const rows = this.db.prepare("SELECT storage_path FROM chat_attachments WHERE client_message_id IS NULL AND reservation_id IS NULL").all() as Array<{ storage_path: string }>;
+    this.db.prepare("DELETE FROM chat_attachments WHERE client_message_id IS NULL AND reservation_id IS NULL").run();
     return rows.map(row => row.storage_path);
   }
 

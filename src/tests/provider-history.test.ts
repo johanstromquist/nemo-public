@@ -483,29 +483,28 @@ test("sparse and malformed records return empty bounded pages with advancing cur
     const ignored = `${JSON.stringify({ type: "progress", uuid: "ignored" })}\nnot-json\n`.repeat(50_000);
     await writeFile(file, `${oldest}\n${ignored}\n`);
     const decode = (row: unknown) => decodeClaudeRecord(sessionId, row);
-    const first = await readJsonlHistoryPage({ file, provider: "claude", sessionId, cursor: null, pageSize: 1, decode });
-    assert.equal(first.items.length, 0);
-    assert.ok(first.nextCursor);
-    assert.ok(first.bytesRead <= 1024 * 1024 + 64 * 1024, String(first.bytesRead));
-    const offsets = [JSON.parse(Buffer.from(first.nextCursor!, "base64url").toString("utf8")).offset as number];
-    assert.ok(offsets[0]! > 0 && offsets[0]! < first.fileSize);
-    const items = [...first.items];
-    let cursor: string | null = first.nextCursor;
+    const items: NativeHistoryItem[] = [];
+    const progressTokens = new Set<string>();
+    let cursor: string | null = null;
     let pages = 0;
-    while (cursor && pages++ < 4) {
+    do {
       const page = await readJsonlHistoryPage({ file, provider: "claude", sessionId, cursor, pageSize: 1, decode });
-      assert.ok(page.bytesRead <= 1024 * 1024 + 64 * 1024);
+      pages++;
+      assert.ok(page.bytesRead <= 1024 * 1024);
       items.push(...page.items);
-      if (page.nextCursor) {
-        const offset = JSON.parse(Buffer.from(page.nextCursor, "base64url").toString("utf8")).offset as number;
-        assert.ok(offset < offsets.at(-1)!);
-        offsets.push(offset);
+      if (!page.items.length) {
+        assert.ok(page.nextCursor);
+        assert.equal(page.nextCursor?.includes("oldest"), false);
+        assert.equal(page.nextCursor?.includes("not-json"), false);
+        assert.equal(progressTokens.has(page.nextCursor!), false);
+        progressTokens.add(page.nextCursor!);
       }
       cursor = page.nextCursor;
-    }
+      assert.ok(pages < 20, "history continuation made bounded progress");
+    } while (cursor);
     assert.equal(cursor, null);
     assert.deepEqual(items.map(item => item.text), ["oldest"]);
-    assert.ok(pages >= 2);
+    assert.ok(progressTokens.size >= 2);
   } finally {
     await rm(root, { recursive: true, force: true });
   }
@@ -546,8 +545,21 @@ test("valid records larger than the per-request budget fail explicitly instead o
   try {
     const oversized = { type: "user", uuid: "large", message: { content: [{ type: "text", text: "x".repeat(1024 * 1024 + 128) }] } };
     await writeFile(file, JSON.stringify(oversized));
-    await assert.rejects(readJsonlHistoryPage({ file, provider: "claude", sessionId, cursor: null, pageSize: 1,
-      decode: row => decodeClaudeRecord(sessionId, row) }), /exceeds the 1 MiB logical page limit; no record was skipped/);
+    let cursor: string | null = null;
+    let rejected = false;
+    for (let pageNumber = 0; pageNumber < 4 && !rejected; pageNumber++) {
+      try {
+        const page = await readJsonlHistoryPage({ file, provider: "claude", sessionId, cursor, pageSize: 1,
+          decode: row => decodeClaudeRecord(sessionId, row) });
+        assert.ok(page.bytesRead <= 1024 * 1024);
+        assert.ok(page.nextCursor);
+        cursor = page.nextCursor;
+      } catch (error) {
+        assert.match(String(error), /exceeds the 1 MiB logical page limit; no record was skipped/);
+        rejected = true;
+      }
+    }
+    assert.equal(rejected, true);
   } finally {
     await rm(root, { recursive: true, force: true });
   }
@@ -570,14 +582,25 @@ test("large attachment records use the stripped logical budget and preserve page
     const decode = (row: unknown) => decodeClaudeRecord(sessionId, row);
     const texts: string[] = [];
     let cursor: string | null = null;
+    let progressPages = 0;
+    let totalPages = 0;
     do {
       const page = await readJsonlHistoryPage({ file, provider: "claude", sessionId, cursor, pageSize: 1, decode });
-      assert.equal(page.items.length, 1);
-      texts.push(page.items[0]!.text);
-      if (page.items[0]!.text === "attached image") assert.ok(page.bytesRead > 1024 * 1024);
+      totalPages++;
+      assert.ok(page.bytesRead <= 1024 * 1024);
+      assert.ok(page.items.length <= 1);
+      if (!page.items.length) {
+        progressPages++;
+        assert.ok(page.nextCursor?.startsWith("hp:"));
+        assert.equal(page.nextCursor?.includes("attached image"), false);
+        assert.equal(page.nextCursor?.includes("AAAA"), false);
+      }
+      texts.push(...page.items.map(item => item.text));
       cursor = page.nextCursor;
     } while (cursor);
     assert.deepEqual(texts, ["after", "attached image", "before"]);
+    assert.ok(progressPages >= 2);
+    assert.ok(totalPages >= 5);
   } finally {
     await rm(root, { recursive: true, force: true });
   }

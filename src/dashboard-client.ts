@@ -1211,9 +1211,11 @@ function renderStagedAttachments(agentId: string | null): void {
   root.hidden = attachments.length === 0;
   root.append(renderAttachmentChips(attachments, true, id => {
     if (!agentId) return;
-    stagedAttachments.set(agentId, (stagedAttachments.get(agentId) ?? []).filter(item => item.id !== id));
-    renderStagedAttachments(agentId);
-    void request(`/api/agents/${encodeURIComponent(agentId)}/attachments/${encodeURIComponent(id)}`, { method: "DELETE" }).catch(error => notice(error instanceof Error ? error.message : "Could not remove attachment."));
+    void request(`/api/agents/${encodeURIComponent(agentId)}/attachments/${encodeURIComponent(id)}`, { method: "DELETE" }).then(() => {
+      releaseChatAttachmentUrl(id);
+      stagedAttachments.set(agentId, (stagedAttachments.get(agentId) ?? []).filter(item => item.id !== id));
+      renderStagedAttachments(agentId);
+    }).catch(error => notice(error instanceof Error ? error.message : "Could not remove attachment."));
   }));
 }
 
@@ -1239,7 +1241,7 @@ function renderAttachmentChips(attachments: ChatAttachmentSummary[], draft: bool
         const anchor = node("a"); anchor.href = url; anchor.download = attachment.name; document.body.append(anchor); anchor.click(); anchor.remove();
       }).catch(() => notice("Attachment could not be downloaded.")); }); item.append(download);
     }
-    if (draft && remove) { const button = node("button", "×"); button.type = "button"; button.setAttribute("aria-label", `Remove attachment ${attachment.name}`); button.addEventListener("click", () => { releaseChatAttachmentUrl(attachment.id); remove(attachment.id); }); item.append(button); }
+    if (draft && remove) { const button = node("button", "×"); button.type = "button"; button.setAttribute("aria-label", `Remove attachment ${attachment.name}`); button.addEventListener("click", () => remove(attachment.id)); item.append(button); }
     root.append(item);
   }
   return root;

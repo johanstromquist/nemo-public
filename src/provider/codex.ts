@@ -16,7 +16,7 @@ import { parseCodexModelCatalog } from "./model-catalog.js";
 import type { ProviderModelCatalog } from "../types.js";
 import { renderToolCallUpdate } from "../tool-call.js";
 import { codexAccountSignedIn, isCodexLoginCompletion, parseCodexLoginStart, codexLoginSucceeded, asRecord as loginRecord } from "./codex-login.js";
-import { codexQueueSubmission, confirmedCodexQueueSubmission } from "./native-message.js";
+import { codexQueueSubmission, confirmedCodexQueueSubmission, NativeMessageSubmissionRejectedError } from "./native-message.js";
 import { decodeCodexRecord, readJsonlHistoryPage, type NativeHistoryPage } from "./history.js";
 
 interface PendingRequest { resolve(value: unknown): void; reject(error: Error): void; timer?: NodeJS.Timeout; }
@@ -470,7 +470,7 @@ export class CodexRuntime implements RuntimeAdapter {
           if (!waiter) continue;
           pending.delete(message.id);
           if (waiter.timer) clearTimeout(waiter.timer);
-          if (message.error) waiter.reject(new Error(message.error.message ?? `Codex app-server error ${message.error.code ?? ""}`));
+          if (message.error) waiter.reject(new NativeMessageSubmissionRejectedError(message.error.message ?? `Codex app-server error ${message.error.code ?? ""}`));
           else waiter.resolve(message.result);
         } else if (message.method) {
           const reportedModel = parseCodexModelEvent(message.method, message.params);
