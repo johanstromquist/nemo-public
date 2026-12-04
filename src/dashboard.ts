@@ -20,6 +20,7 @@ import { providerMetadata, isRuntimeProvider, RUNTIME_PROVIDER_IDS } from "./pro
 import { effortForRole } from "./roles.js";
 import { openExternalUrl } from "./open-browser.js";
 import { pickFolder } from "./pick-folder.js";
+import { CodexGuardUnavailableError } from "./provider/codex-project-guard.js";
 
 const MAX_REQUEST_BYTES = 256 * 1024;
 const here = path.dirname(fileURLToPath(import.meta.url));
@@ -380,6 +381,7 @@ export class NemoDashboard {
           }
           catch (error) {
             if (error instanceof AgentWorkspaceChangeConflictError) { this.fail(response, 409, error.message); return; }
+            if (error instanceof CodexGuardUnavailableError) { this.fail(response, 400, error.message); return; }
             throw error;
           }
           return;

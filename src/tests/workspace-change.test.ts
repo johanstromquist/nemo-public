@@ -95,6 +95,44 @@ test("workspace change rejects missing paths and non-directories", async () => {
   } finally { await dashboard.close(); await runner.close(); await rm(root, { recursive: true, force: true }); }
 });
 
+test("Codex workspace change outside the master root returns 400 without stopping or clearing the session", async () => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "nemo-codex-workspace-boundary-"));
+  const trustedWorkspace = path.join(root, "trusted");
+  const outsideWorkspace = path.join(root, "outside");
+  await Promise.all([mkdir(trustedWorkspace), mkdir(outsideWorkspace)]);
+  const runtime = workspaceRuntime("codex");
+  const runner = new NemoRunner({ dataDirectory: path.join(root, "data"), runtimes: { claude: workspaceRuntime().adapter, codex: runtime.adapter } });
+  const dashboard = new NemoDashboard(runner, 0, undefined, undefined, async () => outsideWorkspace);
+  try {
+    await runner.start();
+    runner.store.createAgent({ id: "master", name: "Nemo Control", provider: "claude", role: "master", teamId: null,
+      workspace: trustedWorkspace, providerConversationId: null, permissionProfile: "command" });
+    runner.store.createAgent({ id: "worker", name: "Codex worker", provider: "codex", role: "worker", teamId: null,
+      workspace: trustedWorkspace, providerConversationId: "codex-existing-session", permissionProfile: "command" });
+    await dashboard.start();
+    const token = await dashboardToken(dashboard);
+    await runner.talkToAgent("worker", "Initial turn");
+    await waitUntil(() => runner.store.getAgent("worker")?.status === "idle");
+    assert.equal(runtime.adapter.hasLiveSession("worker"), true);
+
+    const picker = await fetch(new URL("api/pick-folder", dashboard.url), { method: "POST",
+      headers: dashboardHeaders(dashboard, token), body: "{}" });
+    assert.equal(picker.status, 200);
+    const selected = await picker.json() as { workspace: string };
+    const changed = await fetch(new URL("api/agents/worker/workspace", dashboard.url), { method: "POST",
+      headers: dashboardHeaders(dashboard, token), body: JSON.stringify({ workspace: selected.workspace }) });
+    assert.equal(changed.status, 400);
+    assert.match((await changed.json() as { error: string }).error, /outside Nemo's workspace/);
+    assert.equal(runtime.stopCount(), 0);
+    assert.equal(runtime.adapter.hasLiveSession("worker"), true);
+    assert.equal(runner.store.getAgent("worker")?.workspace, trustedWorkspace);
+    assert.equal(runner.store.getAgent("worker")?.providerConversationId, "codex-existing-session");
+    assert.deepEqual(runner.store.nativeSessionsFor("worker").map(session => [session.sessionId, session.workspace]), [
+      ["codex-existing-session", trustedWorkspace],
+    ]);
+  } finally { await dashboard.close(); await runner.close(); await rm(root, { recursive: true, force: true }); }
+});
+
 test("Overview assets serve permissions, spaced actions and workspace Browse markup", async () => {
   const root = await mkdtemp(path.join(os.tmpdir(), "nemo-overview-workspace-markup-"));
   const runner = new NemoRunner({ dataDirectory: root, runtimes: { claude: workspaceRuntime().adapter } });
@@ -116,14 +154,14 @@ test("Overview assets serve permissions, spaced actions and workspace Browse mar
   } finally { await dashboard.close(); await runner.close(); await rm(root, { recursive: true, force: true }); }
 });
 
-function workspaceRuntime(): { adapter: RuntimeAdapter; openedOptions: TurnOptions[]; stopCount(): number } {
+function workspaceRuntime(provider: "claude" | "codex" = "claude"): { adapter: RuntimeAdapter; openedOptions: TurnOptions[]; stopCount(): number } {
   const sessions = new Map<string, TurnOptions>();
   const openedOptions: TurnOptions[] = [];
   let stops = 0;
   let sessionSequence = 0;
   let turnSequence = 0;
   const adapter: RuntimeAdapter = {
-    provider: "claude",
+    provider,
     async runTurn(options): Promise<TurnResult> {
       const conversationId = options.conversationId ?? `session-${++sessionSequence}`;
       return { turnId: `turn-${++turnSequence}`, conversationId, text: "offline turn", usage: null,

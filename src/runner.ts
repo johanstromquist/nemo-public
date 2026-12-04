@@ -305,6 +305,8 @@ export class NemoRunner {
         throw new AgentWorkspaceChangeConflictError();
       }
       if (current.status !== "idle") throw new AgentWorkspaceChangeConflictError("Only an idle agent can change workspace.");
+      const trustedRoot = current.role === "master" ? workspace : this.store.getMaster()?.workspace ?? workspace;
+      const nextWorkspace = current.provider === "codex" ? await resolveTrustedCodexWorkspace(workspace, trustedRoot) : workspace;
       this.lifecycleOperations.add(agentId);
       try {
         this.cancelArchiveCheck(agentId);
@@ -313,7 +315,7 @@ export class NemoRunner {
           await runtime.stop(agentId);
           if (runtime.hasLiveSession(agentId)) throw new Error("The provider session did not stop.");
         }
-        const updated = this.store.updateAgentWorkspace(agentId, workspace);
+        const updated = this.store.updateAgentWorkspace(agentId, nextWorkspace);
         this.lastErrors.delete(agentId);
         return updated;
       } finally { this.lifecycleOperations.delete(agentId); }
