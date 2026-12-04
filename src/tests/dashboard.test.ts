@@ -509,6 +509,55 @@ test("dashboard separates client input errors from safe provider failure respons
   }
 });
 
+test("effort API validates harness choices and persists role inheritance and agent overrides", async () => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "nemo-dashboard-effort-"));
+  const codex = fakeRuntime("codex");
+  codex.listModels = async () => ({ defaultModel: "codex-effort", models: [
+    { value: "codex-effort", displayName: "Codex Effort", supportedEffortLevels: ["low", "high"], defaultEffortLevel: "high" },
+    { value: "codex-no-effort", displayName: "Codex No Effort" },
+  ] });
+  const runner = new NemoRunner({ dataDirectory: root, runtimes: { claude: fakeRuntime("claude"), codex } });
+  const dashboard = new NemoDashboard(runner);
+  try {
+    await runner.start();
+    const worker = runner.store.createAgent({ id: "effort-api-worker", name: "Effort API worker", provider: "codex", role: "worker", teamId: null,
+      assignedRole: "default-worker", workspace: root, providerConversationId: null, permissionProfile: "command" });
+    await dashboard.start();
+    const page = await (await fetch(dashboard.url)).text();
+    const token = /<meta name="nemo-session" content="([A-Za-z0-9_-]+)">/.exec(page)?.[1];
+    assert.ok(token);
+    const headers = { "Content-Type": "application/json", Origin: new URL(dashboard.url).origin, "X-Nemo-Session": token };
+    const updateRole = (codexModel: string, codexEffort: string) => fetch(new URL("api/roles/default-worker", dashboard.url), {
+      method: "POST", headers, body: JSON.stringify({ codexModel, codexEffort, claudeModel: "", claudeEffort: "", instructions: "" }),
+    });
+    const roleSaved = await updateRole("codex-effort", "high");
+    assert.equal(roleSaved.status, 200, await roleSaved.clone().text());
+    assert.equal((await roleSaved.json() as { codexEffort: string }).codexEffort, "high");
+    assert.deepEqual([runner.store.getAgent(worker.id)?.effort, runner.store.getAgent(worker.id)?.effortOverride], ["high", false]);
+
+    const preferenceUrl = new URL(`api/agents/${worker.id}/preferences`, dashboard.url);
+    const updatePreferences = (effort: string | null) => fetch(preferenceUrl, { method: "POST", headers, body: JSON.stringify({ effort }) });
+    const invalid = await updatePreferences("medium");
+    assert.equal(invalid.status, 400);
+    assert.deepEqual([runner.store.getAgent(worker.id)?.effort, runner.store.getAgent(worker.id)?.effortOverride], ["high", false]);
+    const explicit = await updatePreferences("low");
+    assert.equal(explicit.status, 200, await explicit.clone().text());
+    assert.deepEqual([runner.store.getAgent(worker.id)?.effort, runner.store.getAgent(worker.id)?.effortOverride], ["low", true]);
+    await updateRole("codex-effort", "high");
+    assert.deepEqual([runner.store.getAgent(worker.id)?.effort, runner.store.getAgent(worker.id)?.effortOverride], ["low", true]);
+    const inherited = await updatePreferences(null);
+    assert.equal(inherited.status, 200);
+    assert.deepEqual([runner.store.getAgent(worker.id)?.effort, runner.store.getAgent(worker.id)?.effortOverride], ["high", false]);
+    const changedModel = await fetch(preferenceUrl, { method: "POST", headers, body: JSON.stringify({ model: "codex-no-effort", effort: null }) });
+    assert.equal(changedModel.status, 200, await changedModel.clone().text());
+    assert.deepEqual([runner.store.getAgent(worker.id)?.effort, runner.store.getAgent(worker.id)?.effortOverride], [null, true]);
+  } finally {
+    await dashboard.close();
+    await runner.close();
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
 test("HTTP and runner message limits preserve raw and trimmed boundary checks", async () => {
   const root = await mkdtemp(path.join(os.tmpdir(), "nemo-message-limit-api-"));
   const runner = new NemoRunner({ dataDirectory: root, runtimes: { claude: fakeRuntime("claude"), codex: fakeRuntime("codex") } });

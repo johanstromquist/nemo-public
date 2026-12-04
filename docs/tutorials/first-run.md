@@ -35,7 +35,7 @@ You need Node.js 22.23.5 (npm 10.9.9), a browser, and at least one installed pro
 
 4. Open that URL. On an installation without a saved Nemo Control, the **Nemo setup** wizard asks you to choose a project root, models for Nemo Control, Team lead, and Default Worker, and a default provider for each role. Choose each required model and default harness, then review and save. Nemo creates Nemo Control using the selected root and role settings.
 
-5. Use the dashboard to create a team and its lead, then add workers to that team. You can message an agent from its conversation view and inspect usage, artefacts, and settings in the inspector.
+5. Use the dashboard to create a team and its lead, then add workers to that team. In the Overview inspector, select an agent's model and, when its harness catalog supports them, its effort level. In **Settings → Roles**, you can set provider-specific model and effort defaults for built-in and custom roles. A blank effort uses the selected model's harness default, and agents without an effort override inherit their role setting.
 
 ## What you should see
 

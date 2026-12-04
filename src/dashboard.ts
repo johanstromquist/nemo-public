@@ -13,7 +13,7 @@ import { dashboardPage } from "./dashboard-page.js";
 import { diffDashboardState, readDashboardState, type DashboardState } from "./dashboard-state.js";
 import { redactSecretShaped } from "./provider/diagnostics.js";
 import { MAX_MESSAGE_LENGTH } from "./message-limits.js";
-import { setupConfirmationsMatch, setupRolesReady } from "./setup-wizard.js";
+import { fullModelId, setupConfirmationsMatch, setupRolesReady } from "./setup-wizard.js";
 import { MAX_PDF_BYTES } from "./chat-attachments.js";
 
 const MAX_REQUEST_BYTES = 256 * 1024;
@@ -371,6 +371,7 @@ export class NemoDashboard {
         if (url.pathname === "/api/roles") {
           const role = roleInput(body);
           if (!role.key || !role.name) { this.fail(response, 400, "Custom role name is required."); return; }
+          await validateRoleEfforts(this.runner, role, role.key);
           const saved = this.runner.store.saveCustomRole(role);
           this.json(response, 201, saved); return;
         }
@@ -380,9 +381,11 @@ export class NemoDashboard {
           const current = this.runner.store.getRoleDefinition(roleMatch[1]!);
           if (!current) { this.fail(response, 404, "Role was not found."); return; }
           const values = roleInput(body);
+          await validateRoleEfforts(this.runner, values, current.key);
           const saved = current.kind === "custom-worker"
             ? this.runner.store.saveCustomRole({ ...values, key: current.key, name: values.name || current.name })
-            : this.runner.store.updateBuiltinRole({ key: current.key, claudeModel: values.claudeModel, codexModel: values.codexModel, instructions: values.instructions, ...(values.defaultProvider ? { defaultProvider: values.defaultProvider } : {}) });
+            : this.runner.store.updateBuiltinRole({ key: current.key, claudeModel: values.claudeModel, codexModel: values.codexModel,
+              claudeEffort: values.claudeEffort, codexEffort: values.codexEffort, instructions: values.instructions, ...(values.defaultProvider ? { defaultProvider: values.defaultProvider } : {}) });
           this.json(response, 200, saved); return;
         }
         // POST /api/agents creates a lead or worker and submits its required initial task.
@@ -423,8 +426,9 @@ export class NemoDashboard {
         if (preferences) {
           if ((body.assignedRole !== undefined && typeof body.assignedRole !== "string")
             || (body.model !== undefined && body.model !== null && (typeof body.model !== "string" || !body.model.trim() || body.model.length > 200))
-            || (body.assignedRole === undefined && body.model === undefined)) {
-            this.fail(response, 400, "Choose a role or model preference."); return;
+            || (body.effort !== undefined && body.effort !== null && (typeof body.effort !== "string" || body.effort.length > 40))
+            || (body.assignedRole === undefined && body.model === undefined && body.effort === undefined)) {
+            this.fail(response, 400, "Choose a role, model or effort preference."); return;
           }
           const agentId = decodeURIComponent(preferences[1]!);
           const current = this.runner.store.getAgent(agentId);
@@ -432,9 +436,21 @@ export class NemoDashboard {
           if (typeof body.assignedRole === "string" && !canAssignRoleToAgent(current.role, this.runner.store.getRoleDefinition(body.assignedRole))) {
             this.fail(response, 400, "The selected role is not available for this agent position."); return;
           }
+          const targetRole = this.runner.store.getRoleDefinition(typeof body.assignedRole === "string" ? body.assignedRole : current.assignedRole)!;
+          const effectiveModel = body.model === null ? modelForRole(current.provider, targetRole)
+            : typeof body.model === "string" ? body.model
+              : body.assignedRole !== undefined && !current.modelOverride ? modelForRole(current.provider, targetRole) : current.model;
+          let selectedEffort: string | null | undefined = body.effort === null ? null
+            : typeof body.effort === "string" ? body.effort.trim() : undefined;
+          if (selectedEffort) await validateEffort(this.runner, current.provider, effectiveModel, selectedEffort);
+          else if (selectedEffort !== "" && (body.model !== undefined || body.effort === null || (!current.effortOverride && body.assignedRole !== undefined))) {
+            const inherited = targetRole[current.provider === "claude" ? "claudeEffort" : "codexEffort"]?.trim() ?? "";
+            if (inherited && !await supportsEffort(this.runner, current.provider, effectiveModel, inherited)) selectedEffort = "";
+          }
           const agent = await this.runner.updateAgentPreferences(agentId, {
             ...(typeof body.assignedRole === "string" ? { assignedRole: body.assignedRole } : {}),
             ...(body.model === null || typeof body.model === "string" ? { model: body.model } : {}),
+            ...(selectedEffort !== undefined ? { effort: selectedEffort } : {}),
           });
           this.json(response, 200, agent); return;
         }
@@ -657,16 +673,19 @@ async function readBinaryBody(request: IncomingMessage, maximum: number): Promis
   return Buffer.concat(chunks, size);
 }
 
-function roleInput(body: Record<string, unknown>): { key: string; name: string; claudeModel: string; codexModel: string; instructions: string; defaultProvider?: "claude" | "codex" } {
+function roleInput(body: Record<string, unknown>): { key: string; name: string; claudeModel: string; codexModel: string; claudeEffort: string; codexEffort: string; instructions: string; defaultProvider?: "claude" | "codex" } {
   const key = typeof body.key === "string" ? body.key.trim() : "";
   const name = typeof body.name === "string" ? body.name.trim() : "";
   const claudeModel = typeof body.claudeModel === "string" ? body.claudeModel.trim() : "";
   const codexModel = typeof body.codexModel === "string" ? body.codexModel.trim() : "";
+  const claudeEffort = typeof body.claudeEffort === "string" ? body.claudeEffort.trim() : "";
+  const codexEffort = typeof body.codexEffort === "string" ? body.codexEffort.trim() : "";
   const instructions = typeof body.instructions === "string" ? body.instructions : "";
-  if ((key && !/^[a-z0-9][a-z0-9-]{1,63}$/.test(key)) || name.length > 80 || claudeModel.length > 200 || codexModel.length > 200 || instructions.length > 20_000) {
+  if ((key && !/^[a-z0-9][a-z0-9-]{1,63}$/.test(key)) || name.length > 80 || claudeModel.length > 200 || codexModel.length > 200
+    || claudeEffort.length > 40 || codexEffort.length > 40 || instructions.length > 20_000) {
     throw new DashboardClientError(400, "Role key, name, model or instructions exceed the supported format.");
   }
-  if ([body.key, body.name, body.claudeModel, body.codexModel, body.instructions].some(value => value !== undefined && typeof value !== "string")) {
+  if ([body.key, body.name, body.claudeModel, body.codexModel, body.claudeEffort, body.codexEffort, body.instructions].some(value => value !== undefined && typeof value !== "string")) {
     throw new DashboardClientError(400, "Role fields must be strings.");
   }
   const defaultProvider = body.defaultProvider;
@@ -676,7 +695,31 @@ function roleInput(body: Record<string, unknown>): { key: string; name: string; 
   if ((defaultProvider === "claude" && !claudeModel) || (defaultProvider === "codex" && !codexModel)) {
     throw new DashboardClientError(400, "Choose a model for the default provider.");
   }
-  return { key, name, claudeModel, codexModel, instructions, ...(defaultProvider ? { defaultProvider } : {}) };
+  return { key, name, claudeModel, codexModel, claudeEffort, codexEffort, instructions, ...(defaultProvider ? { defaultProvider } : {}) };
+}
+
+async function validateEffort(runner: NemoRunner, provider: "claude" | "codex", modelValue: string | null, effort: string): Promise<void> {
+  if (!await supportsEffort(runner, provider, modelValue, effort)) throw new DashboardClientError(400, "The selected effort level is not supported by this model.");
+}
+
+async function supportsEffort(runner: NemoRunner, provider: "claude" | "codex", modelValue: string | null, effort: string): Promise<boolean> {
+  if (!modelValue) return false;
+  const catalog = await runner.listProviderModels(provider);
+  const model = catalog.models.find(item => item.value === modelValue || item.resolvedModel === modelValue || fullModelId(provider, item) === modelValue);
+  return Boolean(model?.supportedEffortLevels?.includes(effort));
+}
+
+async function validateRoleEfforts(runner: NemoRunner, role: ReturnType<typeof roleInput>, roleKey: string): Promise<void> {
+  for (const [provider, model, effort] of [["claude", role.claudeModel, role.claudeEffort], ["codex", role.codexModel, role.codexEffort]] as const) {
+    if (!effort) continue;
+    await validateEffort(runner, provider, model || null, effort);
+    for (const agent of runner.store.listAgents().filter(item => item.assignedRole === roleKey && item.provider === provider && !item.effortOverride)) {
+      const effectiveModel = agent.modelOverride ? agent.model : model || null;
+      if (!await supportsEffort(runner, provider, effectiveModel, effort)) {
+        throw new DashboardClientError(400, "Role effort is not supported by every assigned agent's effective model.");
+      }
+    }
+  }
 }
 
 function safeDashboardFailure(error: unknown): string {

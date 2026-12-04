@@ -6,6 +6,17 @@ export interface ModelSelectChoice {
   label: string;
 }
 
+export function modelEffortChoices(provider: Provider, catalog: ProviderModelCatalog, modelValue: string,
+  selectedEffort: string, inheritedLabel: string): { visible: boolean; choices: ModelSelectChoice[]; selectedValue: string } {
+  const model = catalog.models.find(item => item.value === modelValue || item.resolvedModel === modelValue
+    || fullModelId(provider, item) === modelValue);
+  const levels = model?.supportedEffortLevels ?? [];
+  if (!levels.length) return { visible: false, choices: [], selectedValue: "" };
+  const choices = [{ value: "", label: inheritedLabel }, ...levels.map(level => ({ value: level, label: level }))];
+  const selectedValue = choices.some(choice => choice.value === selectedEffort) ? selectedEffort : "";
+  return { visible: true, choices, selectedValue };
+}
+
 export function modelCatalogChoices(
   provider: Provider,
   catalog: ProviderModelCatalog,

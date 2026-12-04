@@ -36,6 +36,7 @@ interface ClaudePendingTurn {
 interface ClaudeSession {
   child: ChildProcess;
   options: TurnOptions;
+  launchedEffort: string | null | undefined;
   stderr: StderrTail;
   buffer: string;
   conversationId: string;
@@ -120,8 +121,8 @@ export class ClaudeRuntime implements RuntimeAdapter {
     return submission.completion;
   }
 
-  async submitMessage(agentId: string, text: string, onToolCall?: (tool: ToolCallUpdate) => void, clientMessageId?: string, attachments: ChatAttachmentInput[] = []): Promise<NativeMessageSubmission> {
-    let session = this.active.get(agentId);
+  async submitMessage(agentId: string, text: string, onToolCall?: (tool: ToolCallUpdate) => void, clientMessageId?: string, attachments: ChatAttachmentInput[] = [], options?: TurnOptions): Promise<NativeMessageSubmission> {
+    let session = options ? await this.getSession(options) : this.active.get(agentId);
     if (!session) session = await this.starting.get(agentId);
     if (!session) throw new Error("Claude has no live session for this agent; start or resume the agent before messaging it.");
     return this.submit(session, text, undefined, onToolCall, undefined, clientMessageId, attachments);
@@ -148,7 +149,15 @@ export class ClaudeRuntime implements RuntimeAdapter {
   private async getSession(options: TurnOptions): Promise<ClaudeSession> {
     if (this.closing) throw new Error("Claude runtime is closing.");
     const current = this.active.get(options.agentId);
-    if (current) return current;
+    if (current) {
+      if (current.status === "idle" && current.launchedEffort !== options.effort) {
+        const conversationId = current.conversationId || current.options.conversationId;
+        await this.stop(options.agentId);
+        return this.getSession({ ...options, conversationId });
+      }
+      current.options = options;
+      return current;
+    }
     let start = this.starting.get(options.agentId);
     if (!start) {
       start = this.createSession(options);
@@ -164,11 +173,12 @@ export class ClaudeRuntime implements RuntimeAdapter {
       "--strict-mcp-config", "--mcp-config", options.mcpConfigPath, "--settings", options.hookConfigPath,
       "--disallowedTools", "Agent,Task,SendMessage,TeamCreate,TeamDelete"];
     if (options.model) args.push("--model", options.model);
+    if (options.effort) args.push("--effort", options.effort);
     if (options.roleInstruction?.trim()) args.push("--append-system-prompt", options.roleInstruction.trim());
     args.push(...(options.permissionProfile === "command" ? ["--dangerously-skip-permissions"] : ["--permission-mode", "dontAsk"]));
     if (options.conversationId) args.push("--resume", options.conversationId);
     const child = this.dependencies.spawn({ executable, args, cwd: options.workspace });
-    const session: ClaudeSession = { child, options, stderr: new StderrTail(), buffer: "", conversationId: options.conversationId ?? "",
+    const session: ClaudeSession = { child, options, launchedEffort: options.effort, stderr: new StderrTail(), buffer: "", conversationId: options.conversationId ?? "",
       reportedModel: null, plan: unavailablePlan, pending: new Map(), toolUseOwners: new Map(), status: null };
     this.active.set(options.agentId, session);
     child.stdout?.setEncoding("utf8"); child.stderr?.setEncoding("utf8");

@@ -11,7 +11,7 @@ import { CodexRuntime } from "./provider/codex.js";
 import { prepareRuntimeConfig, type RuntimeConfigPaths } from "./provider/config.js";
 import { AgentStore } from "./store.js";
 import { formatModelDisplayName, providerModelNames } from "./model-display.js";
-import { configuredModelForAgent, modelForRole, resolveSpawnRole, type SpawnRoleSelection } from "./roles.js";
+import { configuredEffortForAgent, configuredModelForAgent, modelForRole, resolveSpawnRole, type SpawnRoleSelection } from "./roles.js";
 import { CodexGuardUnavailableError } from "./provider/codex-project-guard.js";
 import { safeDiagnostic } from "./provider/safe-diagnostic.js";
 import { resolveTrustedCodexWorkspace } from "./provider/codex-workspace.js";
@@ -282,7 +282,7 @@ export class NemoRunner {
     return this.store.createTeam(randomUUID(), name);
   }
 
-  async updateAgentPreferences(id: string, update: { assignedRole?: string; model?: string | null }): Promise<AgentRecord> {
+  async updateAgentPreferences(id: string, update: { assignedRole?: string; model?: string | null; effort?: string | null }): Promise<AgentRecord> {
     this.ensureStarted();
     if (this.runtimeSwitching.has(id) || this.runtimeSwitchLocks.has(id) || this.lifecycleOperations.has(id) || this.archivingAgents.has(id)) throw new Error("This Nemo agent is changing runtime state.");
     this.lifecycleOperations.add(id);
@@ -781,7 +781,7 @@ export class NemoRunner {
         submission = await runtime.submitMessage(current.id, nativePrompt, tool => {
           const liveId = this.recordLiveToolCall(current.id, clientMessageId, tool);
           liveEntryIds.add(liveId);
-        }, clientMessageId, prepared.items);
+        }, clientMessageId, prepared.items, turnOptions);
       } catch (error) {
         await Promise.all(prepared.cleanupPaths.map(file => rm(file, { force: true })));
         if (!submitAttempted || error instanceof NativeMessageSubmissionRejectedError) {
@@ -1145,6 +1145,7 @@ export class NemoRunner {
     const runtime = this.runtimes[currentAgent.provider];
     const roleDefinition = this.store.getRoleDefinition(currentAgent.assignedRole);
     const configuredModel = configuredModelForAgent(currentAgent, roleDefinition);
+    const configuredEffort = configuredEffortForAgent(currentAgent, roleDefinition);
     if (!currentAgent.modelOverride && runtime.hasLiveSession(currentAgent.id)
       && currentAgent.reportedModel && currentAgent.reportedModel !== configuredModel) {
       await runtime.stop(currentAgent.id);
@@ -1177,6 +1178,7 @@ export class NemoRunner {
     return { agentId: currentAgent.id, workspace: currentAgent.workspace, prompt,
       conversationId: currentAgent.providerConversationId, permissionProfile: currentAgent.permissionProfile,
       model: effectiveModel,
+      effort: configuredEffort,
       roleInstruction: [seatIdentity[currentAgent.role], `Your seat name is ${JSON.stringify(currentAgent.name)}.`,
         currentAgent.role === "worker"
           ? "Use read_agent_history to review your own recent transcript."

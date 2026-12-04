@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { modelCatalogChoices } from "../dashboard-model-options.js";
+import { modelCatalogChoices, modelEffortChoices } from "../dashboard-model-options.js";
 
 const claudeCatalog = {
   defaultModel: "claude-sonnet-5-5",
@@ -40,4 +40,19 @@ test("model catalog choices keep special selections and optional saved-option pl
 
   const wizard = modelCatalogChoices("claude", claudeCatalog, "claude-legacy-model", [{ value: "", label: "Leave model unset" }], true);
   assert.equal(wizard.choices[1]?.label, "claude-legacy-model (saved)");
+});
+
+test("effort choices follow the selected model, expose inherited choice and hide unsupported models", () => {
+  const catalog = { defaultModel: "claude-sonnet-5-5", models: [
+    { value: "sonnet", displayName: "Sonnet", resolvedModel: "claude-sonnet-5-5", supportedEffortLevels: ["low", "high"] },
+    { value: "claude-haiku-5-5", displayName: "Haiku" },
+  ] };
+  assert.deepEqual(modelEffortChoices("claude", catalog, "sonnet", "high", "Use role’s effort"), {
+    visible: true,
+    choices: [{ value: "", label: "Use role’s effort" }, { value: "low", label: "low" }, { value: "high", label: "high" }],
+    selectedValue: "high",
+  });
+  assert.deepEqual(modelEffortChoices("claude", catalog, "claude-haiku-5-5", "high", "Use role’s effort"), {
+    visible: false, choices: [], selectedValue: "",
+  });
 });
