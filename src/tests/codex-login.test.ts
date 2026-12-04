@@ -55,7 +55,60 @@ test("Codex login uses app-server, confirms account/read and reloads the model l
   } finally { await runtime.close(); }
 });
 
-function fakeAppServer(handle: (request: { method: string; params: unknown }) => { result?: unknown; notification?: unknown }): ChildProcess {
+test("Codex reports probe errors and still attempts explicit sign-in after account/read fails", async () => {
+  const absent = new CodexRuntime({
+    findExecutable: async () => { throw new Error("npm platform binary missing"); },
+    spawn: () => { throw new Error("No process should be started"); },
+  });
+  assert.deepEqual(await absent.accountStatus(), {
+    installed: false, signedIn: null, diagnostic: "Codex executable discovery failed: npm platform binary missing",
+  });
+
+  const runtime = new CodexRuntime({
+    findExecutable: async () => "/fake/codex",
+    spawn: () => fakeAppServer(request => {
+      if (request.method === "initialize") return { result: {} };
+      if (request.method === "account/read") return { error: { message: "Probe failed: token=synthetic-test-secret" } };
+      if (request.method === "account/login/start") return {
+        result: { type: "chatgpt", authUrl: "https://auth.openai.com/start", loginId: "fake-login" },
+      };
+      throw new Error(`Unexpected request ${request.method}`);
+    }),
+  });
+  try {
+    assert.deepEqual(await runtime.accountStatus(), {
+      installed: true, signedIn: null, diagnostic: "Codex account status could not be read: Probe failed: token=[redacted]",
+    });
+    assert.deepEqual(await runtime.startAccountLogin(), { authUrl: "https://auth.openai.com/start", status: "pending" });
+  } finally { await runtime.close(); }
+});
+
+test("Codex allows two minutes for app-server initialization", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  let initializeSent!: () => void;
+  const initializing = new Promise<void>(resolve => { initializeSent = resolve; });
+  const runtime = new CodexRuntime({
+    findExecutable: async () => "/fake/codex",
+    spawn: () => fakeAppServer(request => {
+      assert.equal(request.method, "initialize");
+      initializeSent();
+      return undefined;
+    }),
+  });
+  let completed = false;
+  const status = runtime.accountStatus().finally(() => { completed = true; });
+  await initializing;
+  t.mock.timers.tick(119_999);
+  await new Promise<void>(resolve => setImmediate(resolve));
+  assert.equal(completed, false);
+  t.mock.timers.tick(1);
+  assert.deepEqual(await status, {
+    installed: true, signedIn: null,
+    diagnostic: "Codex app-server could not start: Codex app-server request timed out: initialize",
+  });
+});
+
+function fakeAppServer(handle: (request: { method: string; params: unknown }) => { result?: unknown; error?: { message: string }; notification?: unknown } | undefined): ChildProcess {
   const child = new EventEmitter() as ChildProcess;
   const stdout = new PassThrough(); const stderr = new PassThrough();
   Object.assign(child, { pid: undefined, exitCode: null, signalCode: null, stdout, stderr });
@@ -65,8 +118,9 @@ function fakeAppServer(handle: (request: { method: string; params: unknown }) =>
         const request = JSON.parse(String(chunk)) as { id?: number; method: string; params?: unknown };
         if (request.method === "initialized") { callback(); return; }
         const response = handle({ method: request.method, params: request.params });
+        if (!response) { callback(); return; }
         setImmediate(() => {
-          if (typeof request.id === "number") stdout.write(`${JSON.stringify({ id: request.id, result: response.result })}\n`);
+          if (typeof request.id === "number") stdout.write(`${JSON.stringify({ id: request.id, result: response.result, error: response.error })}\n`);
           if (response.notification) stdout.write(`${JSON.stringify(response.notification)}\n`);
         });
         callback();

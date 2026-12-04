@@ -41,6 +41,8 @@ You need Node.js 22.23.5 (npm 10.9.9), a browser, and at least one installed and
 
 The dashboard opens on localhost. The agent list includes Nemo Control; its status becomes visible as the provider starts. Setup saves the project root and role choices for this Nemo data directory.
 
+A cold Codex launch can take up to two minutes, especially on Windows. If the Codex setup card cannot confirm sign-in, read the diagnostic and select **Retry Codex check** after correcting the reported issue. If Codex is installed, **Sign in with Codex** is available while sign-in is unconfirmed or signed out. On Windows, Nemo can start Codex from a supported npm installation. If the diagnostic names a missing native executable, check the Codex npm install or set `NEMO_CODEX_PATH` to the full path of a working `codex.exe`, then restart Nemo.
+
 ## Next steps
 
 - Read [Configure workspaces and data](../how-to/configure-workspaces-and-data.md) before using a separate root, read-only profile, or data directory.

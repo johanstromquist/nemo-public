@@ -2,11 +2,12 @@ import { randomUUID } from "node:crypto";
 import { spawnOwned, stopProcessTree } from "../process.js";
 import { abortError as abortReason, throwIfAborted as throwForAbort, waitWithAbort as waitForAbort } from "./abort.js";
 import { findProviderExecutable } from "../paths.js";
-import type { NativeMessageSubmission, ProviderPlanStatus, ProviderSessionStatus, RuntimeAdapter, TokenUsage, TurnOptions, TurnResult, ToolCallUpdate } from "../types.js";
+import type { NativeMessageSubmission, ProviderAccountStatus, ProviderPlanStatus, ProviderSessionStatus, RuntimeAdapter, TokenUsage, TurnOptions, TurnResult, ToolCallUpdate } from "../types.js";
 import type { ChildProcess } from "node:child_process";
 import { readGuardEvidence } from "./guard-evidence.js";
 import { isAbsolute, join } from "node:path";
 import { providerFailure, StderrTail } from "./diagnostics.js";
+import { safeDiagnostic } from "./safe-diagnostic.js";
 import { clearCodexGuardLaunchArtifacts, clearCodexGuardLaunchCapture, codexGuardLaunchPaths, consumeCodexGuardLaunchCaptures, rootNemoHookStatus, type CodexGuardLaunchPaths, type CodexGuardLaunchTurnDiagnostics } from "./codex-guard-launch-diagnostics.js";
 import { canonicalWorkspacePath, CodexGuardUnavailableError, createCodexGuardCommand, ensureCodexProjectGuard, uninstallCodexProjectGuard, verifyCodexGuardShim } from "./codex-project-guard.js";
 import { cancelPendingStart, type PendingStart } from "./codex-start-lifecycle.js";
@@ -71,14 +72,14 @@ export class CodexRuntime implements RuntimeAdapter {
 
   constructor(private readonly dependencies: CodexRuntimeDependencies = { findExecutable: () => findProviderExecutable("codex"), spawn: spawnOwned }) {}
 
-  async accountStatus(): Promise<{ installed: boolean; signedIn: boolean | null }> {
+  async accountStatus(): Promise<ProviderAccountStatus> {
     try { await this.dependencies.findExecutable(); }
-    catch { return { installed: false, signedIn: null }; }
+    catch (error) { return unavailableCodexAccount(false, "Codex executable discovery failed", error); }
     let session: CodexSession;
     try { session = await this.startAppServer(process.cwd()); }
-    catch { return { installed: true, signedIn: null }; }
+    catch (error) { return unavailableCodexAccount(true, "Codex app-server could not start", error); }
     try { return { installed: true, signedIn: codexAccountSignedIn(await request(session, "account/read", {}, 15_000)) }; }
-    catch { return { installed: true, signedIn: null }; }
+    catch (error) { return unavailableCodexAccount(true, "Codex account status could not be read", error); }
     finally { await session.stop(); }
   }
 
@@ -88,7 +89,9 @@ export class CodexRuntime implements RuntimeAdapter {
     if (this.loginState.status === "pending" && this.loginState.authUrl) return { authUrl: this.loginState.authUrl, status: "pending" };
     const session = await this.startAppServer(process.cwd());
     try {
-      if (codexAccountSignedIn(await request(session, "account/read", {}, 15_000))) {
+      // An explicit sign-in can still succeed when the status probe fails.
+      const account = await request(session, "account/read", {}, 15_000).catch(() => null);
+      if (codexAccountSignedIn(account)) {
         await session.stop();
         this.loginState = { status: "signed-in" };
         return { authUrl: "", status: "signed-in" };
@@ -492,7 +495,8 @@ export class CodexRuntime implements RuntimeAdapter {
     signal?.addEventListener("abort", stopOnAbort, { once: true });
 
     try {
-      await waitWithAbort(request(session, "initialize", { clientInfo: { name: "nemo", title: "Nemo", version: "0.1.0" }, capabilities: { experimentalApi: true } }, 10_000), signal);
+      // Cold Codex launches on Windows can spend tens of seconds in endpoint scanning.
+      await waitWithAbort(request(session, "initialize", { clientInfo: { name: "nemo", title: "Nemo", version: "0.1.0" }, capabilities: { experimentalApi: true } }, 120_000), signal);
       throwIfAborted(signal);
       child.stdin?.write(`${JSON.stringify({ method: "initialized", params: {} })}\n`);
       return session;
@@ -638,6 +642,11 @@ export class CodexRuntime implements RuntimeAdapter {
 function throwIfAborted(signal?: AbortSignal): void { throwForAbort(signal, "Codex session startup was cancelled."); }
 function waitWithAbort<T>(promise: Promise<T>, signal?: AbortSignal): Promise<T> {
   return waitForAbort(promise, signal, "Codex session startup was cancelled.");
+}
+
+function unavailableCodexAccount(installed: boolean, stage: string, error: unknown): ProviderAccountStatus {
+  const detail = safeDiagnostic(error instanceof Error ? error.message : String(error));
+  return { installed, signedIn: null, diagnostic: `${stage}: ${detail}` };
 }
 
 function request(session: CodexSession, method: string, params: unknown, timeoutMs?: number): Promise<unknown> {

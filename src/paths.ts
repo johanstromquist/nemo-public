@@ -64,9 +64,12 @@ export async function findProviderExecutable(
       ...(windows ? [] : ["/opt/homebrew/bin/claude", "/usr/local/bin/claude"])]
     : [home ? pathApi.join(home, ".local", "bin", windows ? "codex.exe" : "codex") : "",
       home ? pathApi.join(home, ".cargo", "bin", windows ? "codex.exe" : "codex") : "",
+      ...(windows && env.APPDATA ? [path.win32.join(env.APPDATA, "npm", "codex.cmd")] : []),
       ...(windows ? [] : ["/opt/homebrew/bin/codex", "/usr/local/bin/codex"])];
   for (const candidate of candidates.filter(Boolean)) {
-    try { return await resolve(await locate(candidate, env)); } catch { /* try the next location */ }
+    let executable: string;
+    try { executable = await locate(candidate, env); } catch { continue; }
+    return resolve(executable);
   }
   throw new Error(`Provider executable not found for ${provider}; install its local CLI or add it to PATH.`);
 }
@@ -85,17 +88,22 @@ export async function resolveWindowsCodexNpmShim(
   if (!nativePackage) {
     throw new Error(`Codex command shim found at ${shimPath}, but no native Codex package mapping exists for Windows architecture ${architecture}.`);
   }
-  const nativePath = path.win32.join(
-    path.win32.dirname(shimPath),
-    "node_modules", "@openai", "codex", "node_modules", "@openai", nativePackage[0],
-    "vendor", nativePackage[1], "bin", "codex.exe",
-  );
-  try {
-    await fileSystem.access(nativePath, constants.F_OK);
-    return await fileSystem.realpath(nativePath);
-  } catch {
-    throw new Error(`Codex command shim found at ${shimPath}, but its native executable was not found at ${nativePath}. Install the platform binary or point NEMO_CODEX_PATH to codex.exe.`);
+  const shimDirectory = path.win32.dirname(shimPath);
+  // Local npm shims live in node_modules/.bin. Global npm shims sit beside node_modules.
+  const modules = path.win32.basename(shimDirectory).toLowerCase() === ".bin"
+    ? path.win32.dirname(shimDirectory) : path.win32.join(shimDirectory, "node_modules");
+  const launcherRoot = path.win32.join(modules, "@openai", "codex");
+  const roots = [
+    path.win32.join(launcherRoot, "node_modules", "@openai", nativePackage[0]),
+    path.win32.join(modules, "@openai", nativePackage[0]),
+    launcherRoot,
+  ];
+  const candidates = roots.map(root => path.win32.join(root, "vendor", nativePackage[1], "bin", "codex.exe"));
+  for (const candidate of candidates) {
+    try { await fileSystem.access(candidate, constants.F_OK); return await fileSystem.realpath(candidate); }
+    catch { /* try the next supported npm layout */ }
   }
+  throw new Error(`Codex npm launcher at ${shimPath} was found, but no native ${nativePackage[0]} executable was found. Checked: ${candidates.join(", ")}. Set NEMO_CODEX_PATH to codex.exe if installed elsewhere.`);
 }
 
 async function resolveProviderPath(
@@ -105,7 +113,7 @@ async function resolveProviderPath(
   architecture: NodeJS.Architecture,
   fileSystem: ExecutableFileSystem,
 ): Promise<string> {
-  if (provider === "codex" && platform === "win32" && path.win32.extname(executable).toLowerCase() === ".cmd") {
+  if (provider === "codex" && platform === "win32" && [".cmd", ".bat"].includes(path.win32.extname(executable).toLowerCase())) {
     return resolveWindowsCodexNpmShim(executable, architecture, fileSystem);
   }
   return executable;

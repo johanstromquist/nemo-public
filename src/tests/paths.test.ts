@@ -42,3 +42,28 @@ test("Windows default Codex discovery resolves the npm shim to its native packag
     error => error instanceof Error && error.message.includes(shimPath) && error.message.includes(nativePath),
   );
 });
+
+test("Windows Codex discovery handles a flattened npm .bin layout and an APPDATA fallback", async () => {
+  const localShim = String.raw`C:\0. Miguel\6. VSCode\node_modules\.bin\codex.cmd`;
+  const localExe = String.raw`C:\0. Miguel\6. VSCode\node_modules\@openai\codex-win32-x64\vendor\x86_64-pc-windows-msvc\bin\codex.exe`;
+  const appData = String.raw`C:\Users\Miguel\AppData\Roaming`;
+  const globalShim = String.raw`C:\Users\Miguel\AppData\Roaming\npm\codex.cmd`;
+  const globalExe = String.raw`C:\Users\Miguel\AppData\Roaming\npm\node_modules\@openai\codex\node_modules\@openai\codex-win32-arm64\vendor\aarch64-pc-windows-msvc\bin\codex.exe`;
+  const fileSystem = {
+    access: async (candidate: string) => {
+      if (![localExe, globalExe].includes(candidate)) throw new Error("ENOENT");
+    },
+    realpath: async (candidate: string) => candidate,
+  };
+  assert.equal(await findProviderExecutable("codex", {}, {
+    platform: "win32", architecture: "x64", fileSystem,
+    findExecutable: async () => localShim,
+  }), localExe);
+  assert.equal(await findProviderExecutable("codex", { APPDATA: appData }, {
+    platform: "win32", architecture: "arm64", fileSystem,
+    findExecutable: async (name) => {
+      if (name === globalShim) return name;
+      throw new Error("ENOENT");
+    },
+  }), globalExe);
+});

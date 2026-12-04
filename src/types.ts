@@ -252,6 +252,13 @@ export interface NativeMessageSubmission {
 /** Provider-observed session state. Null means the adapter could not determine it. */
 export type ProviderSessionStatus = "idle" | "working" | null;
 
+/** Reports provider discovery and sign-in state, including safe diagnostic detail when a check fails. */
+export interface ProviderAccountStatus {
+  installed: boolean;
+  signedIn: boolean | null;
+  diagnostic?: string;
+}
+
 /** Contract implemented by each provider runtime for turns, native sessions, history, and cleanup. */
 export interface RuntimeAdapter {
   readonly provider: Provider;
@@ -268,7 +275,7 @@ export interface RuntimeAdapter {
   /** Lists models from the harness when it exposes a catalog. */
   listModels?(): Promise<ProviderModelCatalog>;
   /** Reports provider installation and sign-in state without returning credential material. */
-  accountStatus?(): Promise<{ installed: boolean; signedIn: boolean | null }>;
+  accountStatus?(): Promise<ProviderAccountStatus>;
   /** Reads a bounded page from one saved provider session. */
   readHistoryPage?(sessionId: string, workspace: string, cursor?: string | null, pageSize?: number): Promise<NativeHistoryPage>;
   /** Resolves the native transcript path for an owned session when the provider exposes it. */

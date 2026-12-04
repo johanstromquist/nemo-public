@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, realpath, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { CodexRuntime, parseCodexThreadStatus } from "../provider/codex.js";
@@ -82,7 +82,7 @@ test("Codex failed turns release only the matching turn usage and ignore another
   assert.match(failure[0]?.message ?? "", /Codex turn failed: synthetic failure/);
 });
 
-test("direct and queued Codex paths share tool field decoding but retain their event filters", async () => {
+test("direct and queued Codex paths share tool field decoding but retain their event filters", async t => {
   const workspace = await mkdtemp(path.join(os.tmpdir(), "nemo-codex-tool-events-"));
   const runtime = new CodexRuntime();
   const sessions = new Map<string, ReturnType<typeof fakeSession>>();
@@ -93,7 +93,8 @@ test("direct and queued Codex paths share tool field decoding but retain their e
   };
   const updates: import("../types.js").ToolCallUpdate[] = [];
   try {
-    await assert.rejects(runtime.runTurn(turnOptions(workspace, "direct-agent", path.join(workspace, "guard"), path.join(workspace, "state")), undefined,
+    const guard = await mockTrustedGuard(t, workspace);
+    await assert.rejects(runtime.runTurn(turnOptions(workspace, "direct-agent", guard.hookPath, guard.statePath), undefined,
       update => updates.push(update)), /Codex turn failed: synthetic failure/);
 
     const queuedUpdates: import("../types.js").ToolCallUpdate[] = [];
@@ -141,17 +142,8 @@ test("direct and queued Codex paths share tool field decoding but retain their e
   }
 });
 
-test("Codex failures include only the current agent turn's bounded stderr", async () => {
+test("Codex failures include only the current agent turn's bounded stderr", async t => {
   const workspace = await mkdtemp(path.join(os.tmpdir(), "nemo-codex-diagnostics-"));
-  const guardHookPath = path.join(workspace, "guard-hook.js");
-  const statePath = path.join(workspace, "codex-guard-state.json");
-  const shimSha256 = "a".repeat(64);
-  const shimPath = path.join(workspace, "nemo-guard.cmd");
-  const originalDescribe = windowsCodexGuardShim.describe;
-  const originalVerify = windowsCodexGuardShim.verify;
-  windowsCodexGuardShim.describe = async scriptPath => ({ command: shimPath, path: shimPath, directory: workspace,
-    content: "synthetic shim", sha256: shimSha256, nodePath: "synthetic node", scriptPath, scriptSha256: "b".repeat(64) });
-  windowsCodexGuardShim.verify = async () => true;
   const runtime = new CodexRuntime();
   const runtimeInternals = runtime as unknown as {
     turnUsage: Map<string, unknown>;
@@ -167,8 +159,7 @@ test("Codex failures include only the current agent turn's bounded stderr", asyn
     return session;
   };
   try {
-    await writeFile(guardHookPath, "// synthetic test hook\n");
-    await writeFile(statePath, JSON.stringify({ workspaces: { [workspace]: { shimPath, shimSha256, shimTrusted: true } } }));
+    const { hookPath: guardHookPath, statePath } = await mockTrustedGuard(t, workspace);
     await assert.rejects(runtime.runTurn(turnOptions(workspace, "agent-a", guardHookPath, statePath)), error => {
       assert.match((error as Error).message, /Codex turn failed: synthetic failure/);
       assert.match((error as Error).message, /Provider stderr: codex child failure api_key=\[redacted\]/);
@@ -188,11 +179,27 @@ test("Codex failures include only the current agent turn's bounded stderr", asyn
     assert.equal(runtimeInternals.turnUsage.size, 0, "usage from each failed direct turn is discarded");
   } finally {
     await Promise.all([...sessions.values()].map(session => session.stop()));
-    windowsCodexGuardShim.describe = originalDescribe;
-    windowsCodexGuardShim.verify = originalVerify;
     await rm(workspace, { recursive: true, force: true });
   }
 });
+
+async function mockTrustedGuard(t: import("node:test").TestContext, workspace: string) {
+  const hookPath = path.join(workspace, "guard-hook.js");
+  const statePath = path.join(workspace, "codex-guard-state.json");
+  const shimPath = path.join(workspace, "nemo-guard.cmd");
+  const shimSha256 = "a".repeat(64);
+  // Satisfy the runtime receipt check without installing a shared Windows shim.
+  t.mock.method(windowsCodexGuardShim, "describe", async (scriptPath: string) => ({
+    command: shimPath, path: shimPath, directory: workspace, content: "synthetic shim",
+    sha256: shimSha256, nodePath: "synthetic node", scriptPath, scriptSha256: "b".repeat(64),
+  }));
+  t.mock.method(windowsCodexGuardShim, "verify", async () => true);
+  await writeFile(hookPath, "// synthetic test hook\n");
+  await writeFile(statePath, JSON.stringify({
+    workspaces: { [await realpath(workspace)]: { shimPath, shimSha256, shimTrusted: true } },
+  }));
+  return { hookPath, statePath };
+}
 
 function fakeSession(includeDiagnostic: boolean, emitToolEvents = false,
   onNativeEvent?: (session: unknown, event: { method: string; params: unknown }) => void) {

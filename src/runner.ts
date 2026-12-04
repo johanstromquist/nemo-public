@@ -17,7 +17,7 @@ import { resolveTrustedCodexWorkspace } from "./provider/codex-workspace.js";
 import { hasUnsetBuiltinRoleModels } from "./setup-wizard.js";
 import { markNemoMessage } from "./message-marker.js";
 import { MAX_MESSAGE_LENGTH } from "./message-limits.js";
-import type { AgentRecord, ConversationEntry, ConversationTimelineItem, ConversationTimelinePage, MessageRecord, NativeHistoryItem, NativeMessageLocator, NativeMessageSubmission, Provider, ProviderModelCatalog, ProviderPlanStatus, ProviderSessionStatus, RuntimeAdapter, TokenUsage, ToolCallUpdate, TurnOptions, TurnResult } from "./types.js";
+import type { AgentRecord, ConversationEntry, ConversationTimelineItem, ConversationTimelinePage, MessageRecord, NativeHistoryItem, NativeMessageLocator, NativeMessageSubmission, Provider, ProviderAccountStatus, ProviderModelCatalog, ProviderPlanStatus, ProviderSessionStatus, RuntimeAdapter, TokenUsage, ToolCallUpdate, TurnOptions, TurnResult } from "./types.js";
 import { sanitizeToolCallData } from "./tool-call-data.js";
 import { recoverAllTranscriptArchiveRotations, rotateTranscriptArchive, transcriptArchiveIndexPath } from "./provider/transcript-archive.js";
 
@@ -488,7 +488,7 @@ export class NemoRunner {
     };
   }
 
-  async setupStatus(): Promise<{ providers: Record<Provider, { installed: boolean; signedIn: boolean | null }>; roles: ReturnType<AgentStore["listRoleDefinitions"]>; modelsUnset: boolean }> {
+  async setupStatus(): Promise<{ providers: Record<Provider, ProviderAccountStatus>; roles: ReturnType<AgentStore["listRoleDefinitions"]>; modelsUnset: boolean }> {
     this.ensureStarted();
     const roles = this.store.listRoleDefinitions();
     const status = await Promise.all([
