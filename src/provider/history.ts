@@ -31,6 +31,8 @@ interface HistoryProgressState {
   sessionId: string;
   file: string;
   fileSize: number;
+  pageSize: number;
+  decoderKey: string;
   phase: "locate" | "parse";
   rowEnd: number;
   scanOffset: number;
@@ -49,6 +51,7 @@ interface JsonlReaderOptions {
   cursor: string | null;
   pageSize: number;
   decode: RecordDecoder;
+  decoderKey?: string;
 }
 
 const HISTORY_READ_BUDGET_BYTES = 1024 * 1024;
@@ -57,7 +60,16 @@ const HISTORY_CHUNK_BYTES = 8_192;
 const HISTORY_PROGRESS_MAX_STATES = 16;
 const HISTORY_PROGRESS_TTL_MS = 5 * 60_000;
 const historyProgress = new Map<string, { state: HistoryProgressState; touchedAt: number }>();
-const historyProgressRequests = new Map<string, Promise<JsonlHistoryRead>>();
+const historyDecoderKeys = new WeakMap<RecordDecoder, number>();
+let nextHistoryDecoderKey = 1;
+const historyProgressRequests = new Map<string, {
+  provider: Provider;
+  sessionId: string;
+  file: string;
+  pageSize: number;
+  decoderKey: string;
+  promise: Promise<JsonlHistoryRead>;
+}>();
 
 class OversizedHistoryRecordError extends Error {
   constructor() {
@@ -71,17 +83,28 @@ class PhysicalHistoryScanLimitError extends Error {
 }
 
 /** Reads backward under separate logical and physical page budgets without skipping a row. */
-export function readJsonlHistoryPage(options: JsonlReaderOptions): Promise<JsonlHistoryRead> {
-  const cursor = options.cursor;
-  if (!cursor?.startsWith("hp:")) return readJsonlHistoryPageInternal(options);
+export async function readJsonlHistoryPage(options: JsonlReaderOptions): Promise<JsonlHistoryRead> {
+  validatePageSize(options.pageSize);
+  const canonicalOptions = { ...options, file: await realpath(options.file), decoderKey: options.decoderKey ?? historyDecoderKey(options.decode) };
+  const cursor = canonicalOptions.cursor;
+  if (!cursor?.startsWith("hp:")) return readJsonlHistoryPageInternal(canonicalOptions);
+  assertProgressContext(cursor, canonicalOptions.provider, canonicalOptions.sessionId, canonicalOptions.file,
+    canonicalOptions.pageSize, canonicalOptions.decoderKey);
   const existing = historyProgressRequests.get(cursor);
-  if (existing) return existing;
-  if (historyProgressRequests.size >= HISTORY_PROGRESS_MAX_STATES) {
-    return Promise.reject(new Error("Too many native history continuations are being read at once."));
+  if (existing) {
+    if (existing.provider !== canonicalOptions.provider || existing.sessionId !== canonicalOptions.sessionId
+      || existing.file !== canonicalOptions.file || existing.pageSize !== canonicalOptions.pageSize
+      || existing.decoderKey !== canonicalOptions.decoderKey) throw new Error("Native history continuation cursor does not belong to this request.");
+    return existing.promise;
   }
-  const request = readJsonlHistoryPageInternal(options);
-  historyProgressRequests.set(cursor, request);
-  const clear = () => { if (historyProgressRequests.get(cursor) === request) historyProgressRequests.delete(cursor); };
+  if (historyProgressRequests.size >= HISTORY_PROGRESS_MAX_STATES) {
+    throw new Error("Too many native history continuations are being read at once.");
+  }
+  const request = readJsonlHistoryPageInternal(canonicalOptions);
+  const context = { provider: canonicalOptions.provider, sessionId: canonicalOptions.sessionId, file: canonicalOptions.file,
+    pageSize: canonicalOptions.pageSize, decoderKey: canonicalOptions.decoderKey, promise: request };
+  historyProgressRequests.set(cursor, context);
+  const clear = () => { if (historyProgressRequests.get(cursor) === context) historyProgressRequests.delete(cursor); };
   void request.then(clear, clear);
   return request;
 }
@@ -116,7 +139,7 @@ async function readJsonlHistoryPageInternal(options: JsonlReaderOptions): Promis
     let nextCursor: string | null = null;
     let partial: HistoryCursor["partial"];
     if (cursor?.startsWith("hp:")) {
-      activeProgress = getProgress(cursor, provider, sessionId, absoluteFile, fileSize);
+      activeProgress = getProgress(cursor, provider, sessionId, absoluteFile, fileSize, pageSize, options.decoderKey!);
       boundary = activeProgress.state.continuationOffset;
     } else if (cursor) {
       const state = decodeCursor(cursor, provider, sessionId, fileSize);
@@ -124,7 +147,7 @@ async function readJsonlHistoryPageInternal(options: JsonlReaderOptions): Promis
       partial = state.partial;
       if (partial) {
         activeProgress = createProgress(absoluteFile, fileSize, {
-          provider, sessionId, file: absoluteFile, fileSize, phase: "parse", rowEnd: partial.lineEnd,
+          provider, sessionId, file: absoluteFile, fileSize, pageSize, decoderKey: options.decoderKey!, phase: "parse", rowEnd: partial.lineEnd,
           scanOffset: partial.lineEnd, rowStart: boundary, parseOffset: boundary, parser: new StreamingJsonLineParser(HISTORY_READ_BUDGET_BYTES),
           partialItemCount: partial.itemCount, continuationOffset: boundary,
         });
@@ -181,7 +204,7 @@ async function readJsonlHistoryPageInternal(options: JsonlReaderOptions): Promis
       if ((cachedByte ?? (await readAt(boundary - 1, 1))[0]) === 10) rowEnd--;
       if (rowEnd === 0) { boundary = 0; break; }
       activeProgress = createProgress(absoluteFile, fileSize, {
-        provider, sessionId, file: absoluteFile, fileSize, phase: "locate", rowEnd, scanOffset: rowEnd,
+        provider, sessionId, file: absoluteFile, fileSize, pageSize, decoderKey: options.decoderKey!, phase: "locate", rowEnd, scanOffset: rowEnd,
         rowStart: null, parseOffset: 0, parser: null, continuationOffset: boundary,
       });
       const completed = await advanceProgress(activeProgress.state, readAt, () => HISTORY_PHYSICAL_SCAN_BUDGET_BYTES - bytesRead,
@@ -253,15 +276,32 @@ function createProgress(file: string, fileSize: number, state: HistoryProgressSt
   return { id, state: { ...state, file, fileSize } };
 }
 
-function getProgress(cursor: string, provider: Provider, sessionId: string, file: string, fileSize: number): { id: string; state: HistoryProgressState } {
+function getProgress(cursor: string, provider: Provider, sessionId: string, file: string, fileSize: number, pageSize: number,
+  decoderKey: string): { id: string; state: HistoryProgressState } {
   pruneProgress();
   const match = /^hp:([0-9a-f-]{36})$/.exec(cursor);
   const id = match?.[1];
   const stored = id ? historyProgress.get(id) : undefined;
   if (!id || !stored || stored.state.provider !== provider || stored.state.sessionId !== sessionId || stored.state.file !== file
-    || stored.state.fileSize > fileSize || stored.state.rowEnd > stored.state.fileSize) throw new Error("Native history continuation cursor is invalid or expired.");
+    || stored.state.fileSize > fileSize || stored.state.rowEnd > stored.state.fileSize || stored.state.pageSize !== pageSize
+    || stored.state.decoderKey !== decoderKey) throw new Error("Native history continuation cursor is invalid or expired.");
   stored.touchedAt = Date.now();
   return { id, state: stored.state };
+}
+
+function assertProgressContext(cursor: string, provider: Provider, sessionId: string, file: string, pageSize: number, decoderKey: string): void {
+  const match = /^hp:([0-9a-f-]{36})$/.exec(cursor);
+  const stored = match ? historyProgress.get(match[1]!) : undefined;
+  if (!stored || stored.state.provider !== provider || stored.state.sessionId !== sessionId || stored.state.file !== file
+    || stored.state.pageSize !== pageSize || stored.state.decoderKey !== decoderKey) {
+    throw new Error("Native history continuation cursor does not belong to this request.");
+  }
+}
+
+function historyDecoderKey(decode: RecordDecoder): string {
+  let key = historyDecoderKeys.get(decode);
+  if (key === undefined) { key = nextHistoryDecoderKey++; historyDecoderKeys.set(decode, key); }
+  return `decoder-${key}`;
 }
 
 function touchProgress(id: string, state: HistoryProgressState): string {
@@ -352,6 +392,7 @@ export async function claudeTranscriptPath(sessionId: string, workspace: string,
 export async function readClaudeHistoryPage(sessionId: string, workspace: string, cursor: string | null, pageSize: number): Promise<JsonlHistoryRead> {
   const file = await claudeTranscriptPath(sessionId, workspace);
   return readJsonlHistoryPage({ file, provider: "claude", sessionId, cursor, pageSize,
+    decoderKey: "claude-native-history-v1",
     decode: row => decodeClaudeRecord(sessionId, row) });
 }
 

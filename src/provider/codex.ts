@@ -159,6 +159,7 @@ export class CodexRuntime implements RuntimeAdapter {
       const transcript = typeof thread.path === "string" ? thread.path : "";
       if (!isAbsolute(transcript) || !transcript.endsWith(".jsonl")) throw new Error("Codex did not return a readable transcript path for this thread.");
       return await readJsonlHistoryPage({ file: transcript, provider: "codex", sessionId: threadId, cursor, pageSize,
+        decoderKey: "codex-native-history-v1",
         decode: row => decodeCodexRecord(threadId, row) });
     } finally {
       await session.stop();

@@ -545,12 +545,12 @@ test("valid records larger than the per-request budget fail explicitly instead o
   try {
     const oversized = { type: "user", uuid: "large", message: { content: [{ type: "text", text: "x".repeat(1024 * 1024 + 128) }] } };
     await writeFile(file, JSON.stringify(oversized));
+    const decode = (row: unknown) => decodeClaudeRecord(sessionId, row);
     let cursor: string | null = null;
     let rejected = false;
     for (let pageNumber = 0; pageNumber < 4 && !rejected; pageNumber++) {
       try {
-        const page = await readJsonlHistoryPage({ file, provider: "claude", sessionId, cursor, pageSize: 1,
-          decode: row => decodeClaudeRecord(sessionId, row) });
+        const page = await readJsonlHistoryPage({ file, provider: "claude", sessionId, cursor, pageSize: 1, decode });
         assert.ok(page.bytesRead <= 1024 * 1024);
         assert.ok(page.nextCursor);
         cursor = page.nextCursor;
@@ -579,6 +579,8 @@ test("large attachment records use the stripped logical budget and preserve page
     ];
     assert.equal(decodeClaudeRecord(sessionId, records[1]).some(item => item.text === "attached image"), true);
     await writeFile(file, `${records.map(value => JSON.stringify(value)).join("\n")}\n`);
+    const otherFile = path.join(root, "other-session.jsonl");
+    await writeFile(otherFile, "\n");
     const decode = (row: unknown) => decodeClaudeRecord(sessionId, row);
     const texts: string[] = [];
     let cursor: string | null = null;
@@ -588,6 +590,13 @@ test("large attachment records use the stripped logical budget and preserve page
       const readPage = () => readJsonlHistoryPage({ file, provider: "claude", sessionId, cursor, pageSize: 1, decode });
       let page: Awaited<ReturnType<typeof readJsonlHistoryPage>>;
       if (cursor?.startsWith("hp:")) {
+        await assert.rejects(readJsonlHistoryPage({ file, provider: "claude", sessionId: "another-session", cursor, pageSize: 1,
+          decode: row => decodeClaudeRecord("another-session", row) }), /does not belong to this request/);
+        await assert.rejects(readJsonlHistoryPage({ file, provider: "codex", sessionId, cursor, pageSize: 1, decode }), /does not belong to this request/);
+        await assert.rejects(readJsonlHistoryPage({ file: otherFile, provider: "claude", sessionId, cursor, pageSize: 1, decode }), /does not belong to this request/);
+        await assert.rejects(readJsonlHistoryPage({ file, provider: "claude", sessionId, cursor, pageSize: 2, decode }), /does not belong to this request/);
+        await assert.rejects(readJsonlHistoryPage({ file, provider: "claude", sessionId, cursor, pageSize: 1,
+          decode: row => decodeClaudeRecord(sessionId, row) }), /does not belong to this request/);
         const [first, duplicate] = await Promise.all([readPage(), readPage()]);
         assert.deepEqual(duplicate.items, first.items);
         assert.equal(duplicate.nextCursor, first.nextCursor);
