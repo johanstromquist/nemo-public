@@ -708,6 +708,7 @@ test("dashboard serves state and requires same-origin session authorization for 
     assert.match(home.headers.get("content-security-policy") ?? "", /script-src 'self' 'nonce-[A-Za-z0-9_-]+'/);
     assert.match(page, /"three\/addons\/":"\/vendor\/three\/examples\/jsm\/"/);
     assert.match(page, /<script type="module" src="\/dashboard\.js"><\/script>/);
+    assert.match(page, /\[hidden\]\{display:none!important\}/);
     assert.match(page, /rel="icon" type="image\/png" sizes="16x16" href="\/icons\/nemo-helmet-16\.png"/);
     assert.match(page, /rel="icon" type="image\/png" sizes="32x32" href="\/icons\/nemo-helmet-32\.png"/);
     assert.match(page, /src="\/icons\/nemo-helmet-header-1x\.png" srcset="\/icons\/nemo-helmet-header-2x\.png 2x"/);
