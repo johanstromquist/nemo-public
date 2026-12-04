@@ -56,7 +56,7 @@ test("guard-hook emits exact Antigravity allow and deny stdout JSON shapes", () 
     input: JSON.stringify({ hookEventName: "PreToolUse", cwd: "/workspace", toolCall: { id: "call-1", name: "Read", args: { filePath: "/workspace/file.txt" } } }), encoding: "utf8",
   });
   assert.equal(allowed.status, 0, allowed.stderr);
-  assert.deepEqual(JSON.parse(allowed.stdout), { decision: "allow", reason: "Allowed within workspace." });
+  assert.deepEqual(JSON.parse(allowed.stdout), { decision: "allow", reason: "Allowed by Nemo guard." });
 
   const denied = spawnSync(process.execPath, [hookPath, "--provider", "antigravity", "--workspace", "/workspace"], {
     input: JSON.stringify({ hookEventName: "PreToolUse", cwd: "/workspace", toolCall: { id: "call-2", name: "run_command", args: { CommandLine: "env" } } }), encoding: "utf8",
