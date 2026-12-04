@@ -63,6 +63,29 @@ test("legacy native/live failures pair only with the failure after their submitt
     .map(item => item.kind === "entry" ? item.entry.text : ""), ["Turn failed: provider refused", "Turn failed: provider refused"]);
 });
 
+test("adjacent failures with different submission IDs are not paired by matching text", () => {
+  const timeline = chronologicalConversationTimeline([page([
+    entry("native-error-b", "assistant", "Turn failed: weekly limit", { nativeClientMessageId: "client-b", status: "failed" }),
+    entry("live:client-a:failure", "assistant", "Turn failed: weekly limit", { nativeClientMessageId: "client-a", status: "failed" }),
+  ])]);
+  assert.deepEqual(timeline.filter(item => item.kind === "entry" && item.entry.status === "failed")
+    .map(item => item.kind === "entry" ? [item.entry.nativeId, item.entry.nativeClientMessageId] : []), [
+      ["native-error-b", "client-b"], ["live:client-a:failure", "client-a"],
+    ]);
+});
+
+test("unrelated intervening tool call blocks legacy failure pairing", () => {
+  const timeline = chronologicalConversationTimeline([page([
+    entry("user-a", "user", "first", { nativeClientMessageId: "client-a" }),
+    entry("tool-b", "assistant", "Read", { nativeClientMessageId: "client-b", kind: "tool_call", status: "failed",
+      toolCall: { callId: "read-b", name: "Read", arguments: null, result: null, resultTruncated: false, status: "failed" } }),
+    entry("native-error-b", "assistant", "Turn failed: weekly limit", { status: "failed" }),
+    entry("live:client-a:failure", "assistant", "Turn failed: weekly limit", { nativeClientMessageId: "client-a", status: "failed" }),
+  ])]);
+  assert.deepEqual(timeline.filter(item => item.kind === "entry" && item.entry.status === "failed")
+    .map(item => item.kind === "entry" ? item.entry.nativeId : "").sort(), ["live:client-a:failure", "native-error-b", "tool-b"]);
+});
+
 test("identical failed diagnostics on separate turns survive live and reloaded timelines", () => {
   const persisted = [
     entry("user-1", "user", "first", { nativeClientMessageId: "client-1", createdAt: "2026-12-04T10:00:00.000Z" }),

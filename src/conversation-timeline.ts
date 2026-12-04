@@ -146,20 +146,46 @@ function findPersistedFailurePair(items: ConversationTimelineItem[], overlayInde
       for (let index = submittedAt + 1; index < items.length; index++) {
         const candidate = items[index];
         if (candidate?.kind !== "entry") break;
-        if (candidate.entry.kind === "tool_call") continue;
+        if (candidate.entry.kind === "tool_call") {
+          if (candidate.entry.nativeClientMessageId && candidate.entry.nativeClientMessageId !== identity) break;
+          continue;
+        }
         if (candidate.entry.role !== "assistant" || candidate.entry.nativeId?.startsWith("live:")
+          || (candidate.entry.nativeClientMessageId && candidate.entry.nativeClientMessageId !== identity)
           || !sameFailureText(candidate.entry, overlay)) break;
         return candidate;
       }
     }
   }
 
-  const previous = items[overlayIndex - 1];
-  const next = items[overlayIndex + 1];
-  for (const candidate of [previous, next]) {
-    if (candidate && isPersistedFailure(candidate) && sameFailureText(candidate.entry, overlay)) return candidate;
+  for (const candidateIndex of [overlayIndex - 1, overlayIndex + 1]) {
+    const candidate = items[candidateIndex];
+    if (candidate && isPersistedFailure(candidate)
+      && (!candidate.entry.nativeClientMessageId || candidate.entry.nativeClientMessageId === identity)
+      && sameFailureText(candidate.entry, overlay)
+      && isImmediateLegacyPair(items, candidateIndex, overlayIndex, identity)) return candidate;
   }
   return null;
+}
+
+function isImmediateLegacyPair(items: ConversationTimelineItem[], failureIndex: number, overlayIndex: number, identity: string | undefined): boolean {
+  if (!identity) return Math.abs(failureIndex - overlayIndex) === 1;
+  let submittedAt = -1;
+  for (let index = failureIndex - 1; index >= 0; index--) {
+    const item = items[index];
+    if (item?.kind === "entry" && item.entry.role === "user" && item.entry.nativeClientMessageId === identity) {
+      submittedAt = index;
+      break;
+    }
+  }
+  if (submittedAt < 0) return false;
+  for (let index = submittedAt + 1; index < failureIndex; index++) {
+    if (index === overlayIndex) continue;
+    const item = items[index];
+    if (item?.kind !== "entry" || item.entry.kind !== "tool_call"
+      || (item.entry.nativeClientMessageId && item.entry.nativeClientMessageId !== identity)) return false;
+  }
+  return true;
 }
 
 function isPersistedFailure(item: ConversationTimelineItem): item is Extract<ConversationTimelineItem, { kind: "entry" }> {
