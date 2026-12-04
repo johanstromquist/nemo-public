@@ -1,6 +1,75 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { ConversationRequestOwner } from "../conversation-timeline.js";
+import { chronologicalConversationTimeline, ConversationRequestOwner, turnFailureText } from "../conversation-timeline.js";
+import type { ConversationEntry, ConversationTimelineItem, ConversationTimelinePage } from "../types.js";
+
+function entry(id: string, role: ConversationEntry["role"], text: string, options: Partial<ConversationEntry> = {}): ConversationTimelineItem {
+  return { kind: "entry", entry: { id: id.length, nativeId: id, agentId: "agent", role, text, status: "complete",
+    createdAt: "2026-12-04T10:00:00.000Z", kind: "message", toolCall: null, ...options } };
+}
+
+function page(items: ConversationTimelineItem[]): ConversationTimelinePage { return { items, nextCursor: null }; }
+
+test("failed turn appears once at its submitted turn position in the chronological timeline", () => {
+  const firstUser = entry("user-1", "user", "first", { nativeClientMessageId: "client-1" });
+  const firstTool = entry("live:client-1:tool:read", "assistant", "Read", {
+    nativeClientMessageId: "client-1", kind: "tool_call", status: "failed",
+    toolCall: { callId: "read", name: "Read", arguments: null, result: null, resultTruncated: false, status: "failed" },
+  });
+  const failure = entry("live:client-1:failure", "assistant", "Turn failed: Turn failed: provider refused\nprovider refused", {
+    nativeClientMessageId: "client-1", status: "failed",
+  });
+  const newerUser = entry("user-2", "user", "later", { nativeClientMessageId: "client-2" });
+  const timeline = chronologicalConversationTimeline([page([newerUser]), page([firstUser, firstTool, failure])]);
+
+  assert.deepEqual(timeline.map(item => item.kind === "entry" ? item.entry.nativeId : item.message.nativeId),
+    ["user-1", "live:client-1:tool:read", "live:client-1:failure", "user-2"]);
+  const visibleFailure = timeline[2]!;
+  assert.equal(visibleFailure.kind, "entry");
+  if (visibleFailure.kind === "entry") {
+    assert.equal(visibleFailure.entry.role, "assistant");
+    assert.equal(visibleFailure.entry.text, "Turn failed: provider refused");
+    assert.equal(visibleFailure.entry.kind, "message");
+  }
+  assert.equal(turnFailureText("Turn failed: Turn failed: provider refused\nprovider refused"), "Turn failed: provider refused");
+});
+
+test("native history replaces its matching live failure instead of adding a second failed card", () => {
+  const timeline = chronologicalConversationTimeline([page([
+    entry("native-error", "assistant", "provider refused"),
+    entry("live:client-1:failure", "assistant", "Turn failed: provider refused", { nativeClientMessageId: "client-1", status: "failed" }),
+  ])]);
+  assert.equal(timeline.length, 1);
+  assert.equal(timeline[0]?.kind, "entry");
+  if (timeline[0]?.kind === "entry") {
+    assert.equal(timeline[0].entry.nativeId, "native-error");
+    assert.equal(timeline[0].entry.role, "assistant");
+    assert.equal(timeline[0].entry.text, "provider refused");
+  }
+});
+
+test("stored failed-turn entries keep one normalized inline message after reload", () => {
+  const timeline = chronologicalConversationTimeline([page([
+    entry("stored-failure", "assistant", "Turn failed: provider refused\nprovider refused", { status: "failed" }),
+  ])]);
+  assert.equal(timeline.length, 1);
+  assert.equal(timeline[0]?.kind, "entry");
+  if (timeline[0]?.kind === "entry") {
+    assert.equal(timeline[0].entry.status, "failed");
+    assert.equal(timeline[0].entry.text, "Turn failed: provider refused");
+    assert.equal(timeline[0].entry.role, "assistant");
+  }
+});
+
+test("distinct concurrent failures with the same diagnostic remain separate messages", () => {
+  const timeline = chronologicalConversationTimeline([page([
+    entry("user-1", "user", "first", { nativeClientMessageId: "client-1" }),
+    entry("user-2", "user", "second", { nativeClientMessageId: "client-2" }),
+    entry("live:client-1:failure", "assistant", "Turn failed: refused", { nativeClientMessageId: "client-1", status: "failed" }),
+    entry("live:client-2:failure", "assistant", "Turn failed: refused", { nativeClientMessageId: "client-2", status: "failed" }),
+  ])]);
+  assert.equal(timeline.filter(item => item.kind === "entry" && item.entry.status === "failed").length, 2);
+});
 
 test("conversation requests serialize by agent and coalesce adjacent refreshes", async () => {
   const owner = new ConversationRequestOwner();

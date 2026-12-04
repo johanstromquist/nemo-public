@@ -658,14 +658,13 @@ function renderConversation(current: DashboardState, agent: DashboardAgent | und
         continue;
       }
       if (!existing) {
-        const failed = entry.status === "failed";
-        const row = node("article"); row.className = `entry ${entry.role}${failed ? " failed" : ""}`;
+        const row = node("article"); row.className = `entry ${entry.role}`;
         const avatar = node("span", entry.role === "user" ? "Y" : initials(agent.name)); avatar.className = "entry-avatar";
         const body = node("div"); body.className = "entry-body";
         const label = node("div"); label.className = "entry-label";
-        label.append(node("strong", failed ? "Turn failed" : entry.role === "user" ? "You" : agent.name), node("time", timeLabel(entry.createdAt)));
+        label.append(node("strong", entry.role === "user" ? "You" : agent.name), node("time", timeLabel(entry.createdAt)));
         const text = node("div"); text.className = "entry-text";
-        if (failed || entry.role === "user") text.textContent = entry.text;
+        if (entry.status === "failed" || entry.role === "user") text.textContent = entry.text;
         else text.innerHTML = renderMarkdown(entry.text);
         body.append(label, text); row.append(avatar, body); elements.set(itemKey, row);
       }
