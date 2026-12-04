@@ -549,7 +549,9 @@ test("dashboard serves state and requires same-origin session authorization for 
     }
     const client = await fetch(new URL("dashboard.js", dashboard.url));
     assert.equal(client.status, 200);
-    assert.match(await client.text(), /renderMarkdown/);
+    const clientSource = await client.text();
+    assert.match(clientSource, /renderMarkdown/);
+    assert.match(clientSource, /model-display\.js/);
     const settings = await fetch(new URL("dashboard-settings.js", dashboard.url));
     assert.equal(settings.status, 200);
     assert.equal(settings.headers.get("content-type"), "text/javascript; charset=utf-8");

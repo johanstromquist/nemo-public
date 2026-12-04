@@ -1,5 +1,10 @@
 import type { Provider, ProviderModelCatalog, ProviderModelOption } from "./types.js";
 
+/** Returns the fixed panel name for the master while preserving configured names for other seats. */
+export function dashboardAgentDisplayName(agent: { name: string; role: string }): string {
+  return agent.role === "master" ? "Nemo Control" : agent.name;
+}
+
 export function formatModelDisplayName(provider: Provider, model: ProviderModelOption): string {
   if (provider !== "claude" || !model.resolvedModel) return model.displayName;
   const version = /-(\d+)-(\d+)$/.exec(model.resolvedModel);

@@ -26,10 +26,6 @@ export interface DashboardAgent {
   lastError: string | null;
 }
 
-/** Returns the fixed panel name for the master while preserving configured names for other seats. */
-export function dashboardAgentDisplayName(agent: Pick<AgentRecord, "name" | "role">): string {
-  return agent.role === "master" ? "Nemo Control" : agent.name;
-}
 
 /** Full dashboard snapshot with model catalogs and diagnostics alongside persisted store data. */
 export interface DashboardState {

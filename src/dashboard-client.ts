@@ -1,9 +1,9 @@
-import { dashboardAgentDisplayName, type DashboardState, type DashboardAgent } from "./dashboard-state.js";
+import type { DashboardState, DashboardAgent } from "./dashboard-state.js";
 import { chronologicalConversationTimeline, ConversationRequestOwner } from "./conversation-timeline.js";
 import type { ArtifactRecord, ChatAttachmentSummary, ConversationTimelineItem, ConversationTimelinePage, Provider, ProviderAccountStatus, ProviderModelCatalog, ProviderPlanStatus, ToolCallRecord } from "./types.js";
 import { renderMarkdown } from "./markdown.js";
 import { harnessChipLabel } from "./harness.js";
-import { resolveDisplayedModel, resolvePendingModel } from "./model-display.js";
+import { dashboardAgentDisplayName, resolveDisplayedModel, resolvePendingModel } from "./model-display.js";
 import { fullModelId, preselectedModels, setupSelectionsReady, type SetupChoiceConfirmations } from "./setup-wizard.js";
 import { modelCatalogChoices, type ModelSelectChoice } from "./dashboard-model-options.js";
 import { ComposerDraftState } from "./composer-drafts.js";
