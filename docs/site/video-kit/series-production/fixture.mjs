@@ -10,6 +10,7 @@ const { NemoDashboard }=await import(pathToFileURL(path.join(dist,"dashboard.js"
 const { callLocalService }=await import(pathToFileURL(path.join(dist,"ipc.js")).href);
 const { parseNemoInboundMessage }=await import(pathToFileURL(path.join(dist,"message-marker.js")).href);
 const root=path.resolve(process.env.NEMO_VIDEO_WORK_DIR??"/tmp/nemo-instruction-video-work");
+const firstRun=process.env.NEMO_VIDEO_FIRST_RUN==="1";
 export const workspace=path.join(root,"Sample Project");
 const workspaceTargetPath=path.join(workspace,"Workspace Target");
 const dataDirectory=path.join(root,"data");
@@ -131,12 +132,14 @@ function adapter(provider) {
 }
 runner=new NemoRunner({dataDirectory,runtimes:{codex:adapter("codex"),claude:adapter("claude"),antigravity:adapter("antigravity")},
   prepareRuntimeConfig:async(_agent,_data,ipcEndpoint,agentToken)=>({ipcEndpoint,agentToken})});
-runner.store.setProjectRoot(workspace);
-for(const key of ["nemo-control","team-lead","default-worker"]) runner.store.updateBuiltinRole({
-  key,claudeModel:"claude-sonnet-4-6",codexModel:"gpt-6-luna",providerModels:{codex:"gpt-6-luna",antigravity:"gemini-4-neon-high"},defaultProvider:"claude",instructions:""
-});
+if(!firstRun){
+  runner.store.setProjectRoot(workspace);
+  for(const key of ["nemo-control","team-lead","default-worker"]) runner.store.updateBuiltinRole({
+    key,claudeModel:"claude-sonnet-4-6",codexModel:"gpt-6-luna",providerModels:{codex:"gpt-6-luna",antigravity:"gemini-4-neon-high"},defaultProvider:"claude",instructions:""
+  });
+}
 const base={provider:"codex",workspace,permissionProfile:"command",model:"gpt-6-luna"};
-runner.store.createAgent({...base,id:"master",name:"Nemo Control",role:"master",teamId:null,providerConversationId:"master-thread"});
+if(!firstRun)runner.store.createAgent({...base,id:"master",name:"Nemo Control",role:"master",teamId:null,providerConversationId:"master-thread"});
 const team=runner.store.createTeam("docs","Docs Review");
 runner.store.createTeamLead({...base,id:"lead",name:"Docs Lead",role:"lead",teamId:team.id,providerConversationId:"lead-thread"});
 runner.store.createAgent({...base,id:"worker",name:"Docs Worker",role:"worker",teamId:team.id,providerConversationId:"worker-thread"});

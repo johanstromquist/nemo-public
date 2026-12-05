@@ -110,13 +110,14 @@
     "script": "Archiving moves older records out of the active transcript after a usable checkpoint. Nemo checks for rotation after five idle minutes when Codex reaches two hundred megabytes or Claude reaches two gigabytes. In this example, Nemo Control rotates a disposable transcript manually. The same seat then retrieves a detail from its archive."
   },
   "setup": {
-    "title": "Set up Nemo with three harnesses",
+    "title": "Set up Nemo for your first project",
     "steps": [
-      "Check Claude Code, Codex, and Antigravity readiness",
-      "Choose models and default harnesses for each role",
-      "Save role defaults and set Effort in Overview when supported"
+      "Check Claude Code, Codex, and Antigravity",
+      "Choose a project root",
+      "Choose harness models and role defaults",
+      "Review and save, then wait for Ready to talk"
     ],
-    "summary": "Choose harness models in setup, then set a supported effort in Overview.",
-    "script": "Nemo supports Claude Code, Codex, and Antigravity. Check each harness, then choose a model for Nemo Control, Team lead, and Default Worker. When Codex needs sign-in, Nemo opens its sign-in page directly if a browser is available; no extra link is needed. Review and save the role defaults. In Overview, select an effort level when the chosen model supports one."
+    "summary": "Nemo Control is ready for its first task; the next video creates a team.",
+    "script": "Let's set up Nemo for your first project. We'll choose where your agents work, pick their default harnesses and models, and check that Nemo Control is ready. This walkthrough starts after you've built Nemo and signed in to at least one provider. Open the local address Nemo prints when it starts. In Provider Setup, check readiness for Claude Code, Codex, and Antigravity. If Codex needs sign-in, Nemo opens the provider page in your browser; no extra link is needed. Choose an existing folder for the project root, then click Choose Models. Choose a model for each signed-in harness, including Antigravity, and set a default harness and model for Nemo Control, Team lead, and Default Worker. When the selected model supports it, you can choose Effort in Overview. Click Review and check the project root and role defaults. Click Save and Finish. Nemo opens the dashboard and starts Nemo Control. Wait until its status says Ready to talk. You now have a saved project root, role defaults, and a Nemo Control seat ready for your first task. In the next video, we'll ask it to set up a team."
   }
 }

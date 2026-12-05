@@ -34,11 +34,12 @@ Stop if the endpoint check fails. Confirm `samantha` appears in `/voices` before
 
 ## Record and render
 
-Run commands from the repository root with Node 22.23.5. Install Playwright into a temporary location once per machine if it is not already available:
+Run commands from the repository root with Node 22.23.5. Install Playwright into a temporary location once per machine if it is not already available. Set `PLAYWRIGHT_MODULE` to its absolute ESM entrypoint; `NODE_PATH` is not used by Node's ESM resolver. Set `CHROME_PATH` only when you need a specific installed browser. Without it, the kit checks standard Chrome locations and then uses Playwright's bundled Chromium.
 
 ```sh
 npm install --prefix /tmp/nemo-video-deps playwright
-export NODE_PATH=/tmp/nemo-video-deps/node_modules
+export PLAYWRIGHT_MODULE=/tmp/nemo-video-deps/node_modules/playwright/index.mjs
+# Optional: export CHROME_PATH=/absolute/path/to/Chrome
 python3.11 -m venv /tmp/nemo-video-python
 /tmp/nemo-video-python/bin/pip install pillow numpy scipy mlx-whisper
 export NEMO_VIDEO_PYTHON=/tmp/nemo-video-python/bin/python
@@ -52,7 +53,7 @@ node docs/site/video-kit/series-production/record.mjs usage
 node docs/site/video-kit/series-production/record.mjs
 ```
 
-When using the shared Chatterbox service on mini-ai, send one synthesis request at a time; do not run two narration jobs concurrently. If the service resets, stop, wait at least 60 seconds after it returns, then retry only the failed episode. Never substitute another voice or service.
+When using the shared Chatterbox service on mini-ai, split narration into short takes of one or two sentences and send one synthesis request at a time; do not run two narration jobs concurrently. Successful takes are cached by text. If a request resets, stop, wait 60 seconds, confirm the service is healthy, and retry only the failed take once. Never substitute another voice or service.
 
 Generate narration for one episode or all scene IDs, then run audio QC before rendering:
 
@@ -100,7 +101,7 @@ Before replacing a clip, compare it with an unchanged reference such as `docs/si
 
 1. Use `ffprobe` to check dimensions, frame rate, codecs, sample rate, and channels. Use FFmpeg `ebur128` for integrated loudness, loudness range, and true peak. Compare voice level and score balance; do not lower or gate speech to meet a target.
 2. Run `rescore/verify.py` against the generated narration and final video. It transcribes the result with Whisper and requires at least 0.94 word coverage and 0.85 coverage in the final 12% of the script. Fix and rerun any clip that misses either threshold.
-3. Check that the VTT has the full spoken text and that caption timings follow the narration. Check the first, middle, and final video frames against the unchanged reference for dimensions, title treatment, legibility, and a clean ending.
+3. Generate final VTT cues from Whisper word alignment on the finished MP4 with `rescore/verify.py --video`. Each sentence cue starts at its first aligned spoken word and ends at its last aligned word. Do not place cues on a fixed or evenly spaced grid. Compare each VTT cue with the reported sentence alignment, and check that all spoken words are captioned. Check the first, middle, and final video frames against the unchanged reference for dimensions, title treatment, legibility, and a clean ending.
 4. Serve the built `docs/` site locally and run `node docs/site/video-kit/rescore/check-playback.mjs http://127.0.0.1:<port>/index.html`. Verify that playback and English captions load. Do not publish a clip that fails a check.
 
 For a multi-clip update, produce and compare one clip first. Report its measured audio and visual comparison before rendering the remaining clips.

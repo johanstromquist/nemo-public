@@ -1,21 +1,23 @@
-import { createRequire } from "node:module";
 import { readFile,writeFile } from "node:fs/promises";
 import assert from "node:assert/strict";
-const require=createRequire(import.meta.url);
-const { chromium }=require("playwright");
-import { app, runner, workspaceTarget } from "./fixture.mjs";
+import { launchChromium } from "../playwright.mjs";
+const requestedScenes=process.argv.slice(2);
+if(requestedScenes.length===0||requestedScenes.includes("setup"))process.env.NEMO_VIDEO_FIRST_RUN="1";
+const { app, runner, workspace, workspaceTarget }=await import("./fixture.mjs");
 const dir=process.env.NEMO_VIDEO_WORK_DIR??"/tmp/nemo-instruction-video-work";
-const browser=await chromium.launch({executablePath:"/Users/johanstromquist/Applications/Google Chrome Beta.app/Contents/MacOS/Google Chrome Beta",headless:true,args:["--disable-features=MacAppCodeSignClone"]});
+const browser=await launchChromium({headless:true,args:["--disable-features=MacAppCodeSignClone"]});
 const duration={};
-const run=async(name,flow)=>{
-  if(process.argv.length>2 && !process.argv.slice(2).includes(name)) return;
+const run=async(name,flow,beforeNavigate)=>{
+  if(requestedScenes.length>0 && !requestedScenes.includes(name)) return;
   const context=await browser.newContext({viewport:{width:1440,height:900},recordVideo:{dir,size:{width:1440,height:900}}});
   const started=Date.now();
   let video;
   try {
     const p=await context.newPage();video=p.video();p.setDefaultTimeout(7500);
+    if(beforeNavigate)await beforeNavigate(p);
     await p.goto(app.url);
-    await p.locator("#active-name").getByText("Nemo Control",{exact:true}).waitFor();
+    if(name==="setup"&&process.env.NEMO_VIDEO_FIRST_RUN==="1")await p.getByRole("heading",{name:"Provider setup",exact:true}).waitFor();
+    else await p.locator("#active-name").getByText("Nemo Control",{exact:true}).waitFor();
     await p.addStyleTag({content:`.film-pointer{position:fixed;z-index:2147483647;width:22px;height:22px;pointer-events:none;border:2px solid #afffdb;border-radius:50%;box-shadow:0 0 0 4px #0f1919a0;transform:translate(-50%,-50%)}.film-pointer.pressed{background:#83ffd2a0}`});
     await p.evaluate(()=>{const c=document.createElement("span");c.className="film-pointer";c.hidden=true;document.body.append(c);
       addEventListener("pointermove",e=>{c.hidden=false;c.style.left=e.clientX+"px";c.style.top=e.clientY+"px";});
@@ -42,46 +44,60 @@ const run=async(name,flow)=>{
   finally{await context.close();if(video)await video.saveAs(dir+"/"+name+".webm");}
 };
 try {
-  await run("setup",async({p,click,select,button,seat,inspector,mark,pause})=>{
-    await inspector("Settings");
-    let codexSignedIn=false;
-    await p.route("**/api/setup",async route=>{
-      const response=await route.fetch();const body=await response.json();
-      body.providers.codex.signedIn=codexSignedIn;
-      await route.fulfill({response,json:body});
-    });
-    await p.route("**/api/setup/codex-login",async route=>{
-      const body={status:"pending",browserOpened:true,authUrl:"https://auth.openai.com/authorize?video-fixture=1"};
-      await route.fulfill({status:200,contentType:"application/json",body:JSON.stringify(body)});
-    });
-    await click(button("Open setup wizard"));
+  await run("setup",async({p,click,select,button,fill,seat,inspector,mark,pause})=>{
+    await p.getByRole("heading",{name:"Provider setup",exact:true}).waitFor();
+    const projectRoot=p.getByLabel("Project root",{exact:true});await projectRoot.waitFor();
+    const providers=p.locator(".setup-provider");assert.equal(await providers.count(),3);
+    for(const provider of ["Claude Code","Codex","Antigravity"])await p.getByRole("heading",{name:provider,exact:true}).waitFor();
+    await pause(4500);mark("providers");
+    await fill("Project root",workspace);await pause(4200);mark("root");
     const codex=p.locator(".setup-provider").filter({has:p.getByRole("heading",{name:"Codex",exact:true})});
     await codex.getByText("Installed and signed out",{exact:true}).waitFor();mark("providers");
     await click(codex.getByRole("button",{name:"Sign in with Codex",exact:true}));
     await codex.getByText("Complete sign-in in your browser. Nemo will confirm it here.",{exact:true}).waitFor();
     assert.equal(await codex.getByRole("link",{name:"Open Codex sign-in"}).count(),0);mark("signin");
-    codexSignedIn=true;
-    await click(p.locator("#setup-wizard-close"));
-    await click(button("Open setup wizard"));
+    await codex.getByText("Installed and signed in",{exact:true}).waitFor({timeout:5000});await pause(800);
     await click(button("Choose models"));
+    await p.getByRole("heading",{name:"Choose role models",exact:true}).waitFor();await pause(3500);
     const roles=[["nemo-control","Nemo Control"],["team-lead","Team lead"],["default-worker","Default Worker"]];
+    const defaults={"Nemo Control":"codex","Team lead":"claude","Default Worker":"antigravity"};
     for(const [key,name] of roles){
       for(const provider of ["claude","codex","antigravity"]){
         const model=p.locator(`[data-setup-choice="${key}-${provider}"]`);
         await model.waitFor();
-        if(!await model.inputValue()) await select(model,{index:1});
+        const selected=await model.inputValue();await select(model,selected||{index:1});
       }
-      await p.getByRole("radio",{name:`Default ${name}: Codex`,exact:true}).check();
+      const label={claude:"Claude Code",codex:"Codex",antigravity:"Antigravity"}[defaults[name]];
+      await p.getByRole("radio",{name:`Default ${name}: ${label}`,exact:true}).check();await pause(3500);
     }
-    await pause(500);mark("models");
+    await pause(2400);mark("models");
     await click(button("Review"));
-    await p.getByRole("heading",{name:"Review and save",exact:true}).waitFor();mark("review");
+    await p.getByRole("heading",{name:"Review and save",exact:true}).waitFor();
+    await p.getByText(new RegExp(`Project root: .*Sample Project`)).waitFor();
+    await p.locator(".setup-review").getByText(/Nemo Control:.*Codex.*\(default\)/).waitFor();
+    await p.locator(".setup-review").getByText(/Team lead:.*Claude Code.*\(default\)/).waitFor();
+    await p.locator(".setup-review").getByText(/Default Worker:.*Antigravity.*\(default\)/).waitFor();
+    await pause(4500);mark("review");
     await click(button("Save and finish"));
-    await p.locator("#setup-wizard-backdrop").waitFor({state:"hidden"});mark("finish");
+    await p.locator("#setup-wizard-backdrop").waitFor({state:"hidden"});
     await seat("Nemo Control");
-    await p.getByRole("tab",{name:"Overview",exact:true}).click();
+    await inspector("Overview");
     const effort=p.getByLabel("Effort",{exact:true});await effort.waitFor();
-    await select(effort,"high");mark("effort");
+    await select(effort,"high");assert.equal(await effort.inputValue(),"high");await pause(3200);mark("effort");
+    await p.locator("#active-activity").getByText("Ready to talk",{exact:true}).waitFor();await pause(7000);mark("ready");
+    await pause(1300);mark("finish");
+  },async p=>{
+    let codexSignedIn=false;let loginStarted=false;let loginChecks=0;
+    await p.route("**/api/setup",async route=>{
+      const response=await route.fetch();const body=await response.json();body.providers.codex.signedIn=codexSignedIn;
+      await route.fulfill({response,json:body});
+    });
+    await p.route("**/api/setup/codex-login",async route=>{
+      const method=route.request().method();if(method==="POST"){loginStarted=true;loginChecks=0;}
+      if(method==="GET"&&loginStarted&&loginChecks++>0)codexSignedIn=true;
+      const body={status:!loginStarted?"signed-out":codexSignedIn?"signed-in":"pending",browserOpened:true,authUrl:"https://auth.openai.com/authorize?video-fixture=1"};
+      await route.fulfill({status:200,contentType:"application/json",body:JSON.stringify(body)});
+    });
   });
   await run("team-control",async({p,seat,send,mark,pause})=>{
     await send("Create a Release Review team with a lead named Release Lead.");

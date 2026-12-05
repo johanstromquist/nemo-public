@@ -15,35 +15,42 @@ stories = json.loads((root / "story.json").read_text())
 endpoint = os.environ.get("NEMO_TTS_ENDPOINT", "http://127.0.0.1:15556/synthesize")
 
 
-def split_script(text, limit=300):
+def split_script(text, limit=180, max_sentences=2):
     sentences = re.split(r"(?<=[.!?])\s+", text.strip())
     chunks = []
-    current = ""
+    current = []
     for sentence in sentences:
         if len(sentence) > limit:
+            if current:
+                chunks.append(" ".join(current))
+                current = []
             words = sentence.split()
+            part = ""
             for word in words:
-                candidate = f"{current} {word}".strip()
-                if current and len(candidate) > limit:
-                    chunks.append(current)
-                    current = word
+                candidate = f"{part} {word}".strip()
+                if part and len(candidate) > limit:
+                    chunks.append(part)
+                    part = word
                 else:
-                    current = candidate
+                    part = candidate
+            if part:
+                chunks.append(part)
             continue
-        candidate = f"{current} {sentence}".strip()
-        if current and len(candidate) > limit:
-            chunks.append(current)
-            current = sentence
+        candidate = " ".join([*current, sentence])
+        if current and (len(candidate) > limit or len(current) >= max_sentences):
+            chunks.append(" ".join(current))
+            current = [sentence]
         else:
-            current = candidate
+            current.append(sentence)
     if current:
-        chunks.append(current)
+        chunks.append(" ".join(current))
     return chunks
 
 
 def synthesize(text, output):
     if output.exists():
         return
+    print(f"Synthesizing {output.name} ({len(text)} characters)", flush=True)
     request = urllib.request.Request(
         endpoint,
         data=json.dumps({"text": text, "voice": "samantha", "exaggeration": 0.35, "cfg_weight": 0.5}).encode(),

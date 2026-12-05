@@ -62,39 +62,19 @@ for path in sorted(media.glob('*.mp4')):
         (body_start,body,pad_filter(loop(new,0,body_n),fin=.22,fout=.36)),
         (outro_start,outro,pad_filter(1.15*loop(new,8,len(outro_effect))+outro_effect,fout=.36)),
     ]
-    voice_dir=kit/'episode-01-production/ash'
-    if path.stem == 'setup' and all((voice_dir/f'{name}.wav').exists() for name in ('opening','root','models','review','closing')):
-        # The setup export was mono and used a different mix. Rebuild from its saved Ash takes.
-        timings=[2.700,18.833,34.267,53.300,67.533]
-        clips=['opening','root','models','review','closing']
-        voice=np.zeros((end,2),dtype=np.float32)
-        for stamp,name in zip(timings,clips):
-            clip=decode(voice_dir/f'{name}.wav') * np.sqrt(2)
-            offset=frames(stamp)
-            voice[offset:offset+len(clip)]+=clip
-        raw=outdir/'setup-voice.f32le'
-        mastered=outdir/'setup-master.f32le'
-        voice.astype('<f4').tofile(raw)
-        sp.run(['ffmpeg','-nostdin','-v','error','-y','-f','f32le','-ar',str(rate),'-ac','2','-i',str(raw),
-            '-af','loudnorm=I=-18:TP=-1.5:LRA=11','-ar',str(rate),'-f','f32le',str(mastered)],check=True,timeout=60)
-        out=np.fromfile(mastered,dtype='<f4').reshape(-1,2)[:end]
-        out[:len(intro_effect)]+=.80*pad_filter(intro_effect,fout=.36)
-        n=min(len(outro_effect),end-outro_start)
-        out[outro_start:outro_start+n]+=.80*pad_filter(outro_effect,fout=.36)[:n]
-    else:
-        delta=np.zeros_like(y)
-        for i,(start,original,_) in enumerate(pairs):
-            lag,scale,certainty=match(y,original,start)
-            print(path.stem,round(start/rate,3),lag,round(scale,4),round(certainty,4),flush=True)
-            assert abs(lag-239)<=1 and certainty>(.35 if i==1 else .98), (path.stem,i)
-            # Original FFmpeg limiter adds 239 samples of latency and 1/0.95 gain.
-            score=[pad_filter(1.15*old[:len(intro_effect)],fout=.36),
-                   body,pad_filter(1.15*loop(old,8,len(outro_effect)),fout=.36)][i]
-            gain=(.62 if i==1 else .80)/.95
-            first=start+239
-            stop=min(len(y),first+len(score))
-            delta[first:stop]-=gain*score[:stop-first]
-        out=(y+delta)[:end]
+    delta=np.zeros_like(y)
+    for i,(start,original,_) in enumerate(pairs):
+        lag,scale,certainty=match(y,original,start)
+        print(path.stem,round(start/rate,3),lag,round(scale,4),round(certainty,4),flush=True)
+        assert abs(lag-239)<=1 and certainty>(.35 if i==1 else .98), (path.stem,i)
+        # Original FFmpeg limiter adds 239 samples of latency and 1/0.95 gain.
+        score=[pad_filter(1.15*old[:len(intro_effect)],fout=.36),
+               body,pad_filter(1.15*loop(old,8,len(outro_effect)),fout=.36)][i]
+        gain=(.62 if i==1 else .80)/.95
+        first=start+239
+        stop=min(len(y),first+len(score))
+        delta[first:stop]-=gain*score[:stop-first]
+    out=(y+delta)[:end]
     # Run the new bed at one continuous phase through the opening, demo and outro.
     x=np.arange(len(out))
     gain=np.interp(x,[0,frames(.15),frames(2.15),frames(2.80),

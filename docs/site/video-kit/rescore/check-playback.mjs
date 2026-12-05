@@ -1,5 +1,5 @@
-import { chromium } from "/Users/johanstromquist/.npm/_npx/9833c18b2d85bc59/node_modules/playwright/index.mjs";
-const browser=await chromium.launch({executablePath:"/Users/johanstromquist/Applications/Google Chrome Beta.app/Contents/MacOS/Google Chrome Beta",headless:true,args:["--disable-features=MacAppCodeSignClone"]});
+import { launchChromium } from "../playwright.mjs";
+const browser=await launchChromium({headless:true,args:["--disable-features=MacAppCodeSignClone"]});
 try {
  const page=await browser.newPage();
  await page.goto(process.argv[2]);

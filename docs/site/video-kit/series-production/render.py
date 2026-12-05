@@ -2,7 +2,6 @@ from pathlib import Path
 import os
 import json
 from math import hypot
-import re
 import subprocess
 import sys
 import textwrap
@@ -145,34 +144,10 @@ for stem,episode in data.items():
     total=postroll+outro_time
     delay=intro_time+0.20
     lines=["WEBVTT",""]
-    for segment in report["segments"]:
-        text=segment["text"].strip()
-        text=re.sub(r"\bnemo\b","Nemo",text,flags=re.IGNORECASE)
-        text=re.sub(r"\bnimo\b","Nemo",text,flags=re.IGNORECASE)
-        text=re.sub(r"\bnima\b","Nemo",text,flags=re.IGNORECASE)
-        text=re.sub(r"\bcloud code\b|\bclod code\b","Claude Code",text,flags=re.IGNORECASE)
-        text=re.sub(r"\bcodecs\b","Codex",text,flags=re.IGNORECASE)
-        text=re.sub(r"\banti[- ]gravity\b","Antigravity",text,flags=re.IGNORECASE)
-        text=re.sub(r"\bcash reads\b","cache reads",text,flags=re.IGNORECASE)
-        text=re.sub(r"\bcash rights\b","cache writes",text,flags=re.IGNORECASE)
-        text=re.sub(r"\bfull access\b","Full access",text,flags=re.IGNORECASE)
-        text=re.sub(r"\bread only\b","Read-only",text,flags=re.IGNORECASE)
-        text=re.sub(r"\btool tip\b","tooltip",text,flags=re.IGNORECASE)
-        text=re.sub(r"\beffort selector\b","Effort selector",text,flags=re.IGNORECASE)
-        text=re.sub(r"\boverview\b","Overview",text,flags=re.IGNORECASE)
-        text=re.sub(r"\bbrowse\b","Browse",text,flags=re.IGNORECASE)
-        text=re.sub(r"\busage tab\b","Usage tab",text,flags=re.IGNORECASE)
-        text=re.sub(r"\bteam lead\b","Team lead",text,flags=re.IGNORECASE)
-        text=re.sub(r"\bdefault worker\b","Default Worker",text,flags=re.IGNORECASE)
-        text=re.sub(r"\bNemo control\b","Nemo Control",text,flags=re.IGNORECASE)
-        text=re.sub(r"\bCodex need sign-in\b","Codex needs sign-in",text,flags=re.IGNORECASE)
-        text=re.sub(r"\bno usage reported\b","No usage reported",text,flags=re.IGNORECASE)
-        text=re.sub(r"project route","project root",text,flags=re.IGNORECASE)
-        text=re.sub(r"Nemo[, ]+control","Nemo Control",text,flags=re.IGNORECASE)
-        text=text.replace("Artifacts","Artefacts").replace("artifact","artefact").replace("harnesses native", "harness’s native")
-        lines += [f"{stamp(delay+segment['start'])} --> {stamp(delay+segment['end'])}",textwrap.fill(text,width=46),""]
+    for cue in report["sentenceCues"]:
+        lines += [f"{stamp(delay+cue['start'])} --> {stamp(delay+cue['end'])}",textwrap.fill(cue["text"],width=46),""]
     vtt=output/f"{stem}.en.vtt"
-    vtt.write_text("\n".join(lines)+"\n")
+    vtt.write_text("\n".join(lines).rstrip()+"\n")
     mix=(f"[1:a]loudnorm=I=-18:TP=-1.5:LRA=11,aresample=48000,adelay={round(delay*1000)}:all=1[voice];"
          f"[2:a]volume=0.62,atrim=duration={body},afade=t=in:d=0.22,afade=t=out:st={body-0.36}:d=0.36,adelay=2500:all=1[bed];"
          f"[3:a]volume=0.80[intro];[4:a]volume=0.80,adelay={round(postroll*1000)}:all=1[outro];"
