@@ -1,0 +1,15 @@
+WEBVTT
+
+00:00:02.380 --> 00:00:07.440
+Open the Usage tab to review the usage
+reported by each provider.
+
+00:00:08.420 --> 00:00:14.740
+Nemo shows input, output, cache reads and
+cache writes when the provider supplies them.
+
+00:00:15.580 --> 00:00:27.480
+Antigravity does not report usage through its
+CLI, so its card says “No usage reported.”
+That is a provider limit, not a missing
+conversation.

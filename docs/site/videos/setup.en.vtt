@@ -1,0 +1,73 @@
+WEBVTT
+
+00:00:02.620 --> 00:00:05.360
+Let's set up Nemo for your first project.
+
+00:00:06.220 --> 00:00:13.360
+We'll choose where your agents work, pick
+their default harnesses and models, and check
+that Nemo Control is ready.
+
+00:00:14.220 --> 00:00:19.780
+This walkthrough starts after you've built
+Nemo and signed in to at least one provider.
+
+00:00:20.720 --> 00:00:23.720
+Open the local address Nemo prints when it
+starts.
+
+00:00:23.720 --> 00:00:30.020
+In Provider Setup, check readiness for Claude
+Code, Codex, and Antigravity.
+
+00:00:31.280 --> 00:00:37.600
+If Codex needs sign-in, Nemo opens the
+provider page in your browser; no extra link
+is needed.
+
+00:00:38.260 --> 00:00:40.860
+Choose an existing folder for the project
+root.
+
+00:00:41.880 --> 00:00:45.000
+This folder is the shared project location.
+
+00:00:45.700 --> 00:00:50.420
+You can adjust role defaults in Settings
+whenever your project needs change.
+
+00:00:50.420 --> 00:00:53.260
+Then click Choose Models.
+
+00:00:54.400 --> 00:01:05.880
+Choose a model for each signed-in harness,
+including Antigravity, and set a default
+harness and model for Nemo Control, Team lead,
+and Default Worker.
+
+00:01:06.560 --> 00:01:11.220
+When the selected model supports it, you can
+choose Effort in Overview.
+
+00:01:11.960 --> 00:01:15.600
+Click Review and check the project root and
+role defaults.
+
+00:01:16.480 --> 00:01:18.480
+Click Save and Finish.
+
+00:01:19.500 --> 00:01:23.700
+Nemo opens the dashboard and starts Nemo
+Control.
+
+00:01:24.580 --> 00:01:27.680
+Wait until its status says Ready to talk.
+
+00:01:28.420 --> 00:01:36.540
+You now have a saved project root, role
+defaults, and a Nemo Control seat ready for
+your first task.
+
+00:01:37.200 --> 00:01:40.280
+In the next video, we'll ask it to set up a
+team.
