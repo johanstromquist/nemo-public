@@ -23,6 +23,14 @@ export interface EpisodeReservation {
   previous: SupervisionEpisode;
 }
 
+/** Identifies a delivery failure that confirms the recipient did not accept the notice. */
+export class DefiniteEpisodeDeliveryError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "DefiniteEpisodeDeliveryError";
+  }
+}
+
 export interface EpisodeGateOptions {
   now?: () => number;
   cooldownMs?: number;

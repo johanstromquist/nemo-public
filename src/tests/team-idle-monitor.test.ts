@@ -4,8 +4,11 @@ import { mkdtemp, rm } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { AgentStore } from "../store.js";
-import { EpisodeNotificationGate } from "../supervision/episode-gate.js";
+import { NemoRunner } from "../runner.js";
+import { DefiniteEpisodeDeliveryError, EpisodeNotificationGate } from "../supervision/episode-gate.js";
 import { TeamIdleMonitor, teamActivitySnapshot } from "../supervision/team-idle-monitor.js";
+import { NativeMessageSubmissionRejectedError } from "../provider/native-message.js";
+import type { RuntimeAdapter, TurnOptions, TurnResult } from "../types.js";
 
 test("team idle notification waits for an active-to-idle edge and persists delivery across restart", async () => {
   const fixture = await createFixture();
@@ -49,7 +52,7 @@ test("overlapping sweeps do not double-notify and definite delivery failure can 
   const monitor = createMonitor(fixture.store, () => now, async () => {
     calls++;
     if (hold) await deliveryHold;
-    else if (failNext) { failNext = false; throw new Error("definite delivery failure"); }
+    else if (failNext) { failNext = false; throw new DefiniteEpisodeDeliveryError("definite delivery failure"); }
   });
   try {
     await monitor.sweep();
@@ -133,6 +136,69 @@ test("finished seats do not block all-idle while queued or lifecycle work does",
   } finally { fixture.store.close(); await rm(fixture.root, { recursive: true, force: true }); }
 });
 
+test("team idle notice is submitted to Nemo Control through its native input path", async () => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "nemo-team-idle-runner-"));
+  const sessions = new Set<string>();
+  const submissions: Array<{ agentId: string; text: string }> = [];
+  let rejectNextNotice = true;
+  let turnNumber = 0;
+  const result = (agentId: string, conversationId: string): TurnResult => ({ turnId: `turn-${++turnNumber}`, conversationId, text: "ack",
+    usage: null, plan: { available: false, reason: "test", status: null, utilizationPercent: null, updatedAt: null, windows: [] },
+    guardEvidence: { evaluations: 0, denials: 0, failures: 0 }, exitCode: 0 });
+  const runtime: RuntimeAdapter = {
+    provider: "claude",
+    async runTurn(options: TurnOptions) { return result(options.agentId, options.conversationId ?? `session-${options.agentId}`); },
+    async openSession(options, onStatus) {
+      sessions.add(options.agentId);
+      onStatus?.("idle");
+      return "idle";
+    },
+    async submitMessage(agentId, text, _onToolCall, clientMessageId) {
+      if (text.includes("Team “Research” is all idle.") && rejectNextNotice) {
+        rejectNextNotice = false;
+        throw new NativeMessageSubmissionRejectedError("provider rejected notice");
+      }
+      submissions.push({ agentId, text });
+      const conversationId = `session-${agentId}`;
+      sessions.add(agentId);
+      return { clientMessageId: clientMessageId ?? `client-${submissions.length}`, nativeSessionId: conversationId,
+        completion: Promise.resolve(result(agentId, conversationId)) };
+    },
+    async stop(agentId) { sessions.delete(agentId); },
+    hasLiveSession(agentId) { return sessions.has(agentId); },
+    async close() {},
+  };
+  const runner = new NemoRunner({ dataDirectory: root, runtimes: { claude: runtime }, prepareRuntimeConfig: async () => ({
+    mcpConfigPath: "mcp", hookConfigPath: "hooks", mcpServerPath: "server", guardHookPath: "guard", ipcEndpoint: "endpoint", agentToken: "token",
+    privateConfigRoot: "private", guardEvidencePath: "evidence", codexGuardStatePath: "state",
+  }) });
+  try {
+    const master = runner.store.createAgent({ id: "master", name: "Nemo Control", provider: "claude", role: "master", teamId: null,
+      workspace: root, providerConversationId: null, permissionProfile: "command" });
+    const team = runner.store.createTeam("team-1", "Research");
+    const lead = runner.store.createTeamLead({ id: "lead", name: "Team Lead", provider: "claude", role: "lead", teamId: team.id,
+      workspace: root, providerConversationId: null, permissionProfile: "command" });
+    const worker = runner.store.createAgent({ id: "worker", name: "Worker One", provider: "claude", role: "worker", teamId: team.id,
+      workspace: root, providerConversationId: null, permissionProfile: "command" });
+    await runner.start();
+    await waitUntil(() => submissions.length >= 3 && [master, lead, worker].every(agent => runner.store.getAgent(agent.id)?.status === "idle"));
+
+    const monitor = (runner as unknown as { teamIdleMonitor: TeamIdleMonitor }).teamIdleMonitor;
+    runner.store.updateAgent(worker.id, { status: "working" });
+    await monitor.sweep();
+    runner.store.updateAgent(worker.id, { status: "idle" });
+    await assert.rejects(monitor.sweep(), /provider rejected notice/);
+    assert.equal(submissions.some(item => item.text.includes("Team “Research” is all idle.")), false,
+      "a definite provider rejection is not treated as an accepted notice");
+    await monitor.sweep();
+
+    const notice = submissions.find(item => item.agentId === master.id && item.text.includes("Team “Research” is all idle."));
+    assert.ok(notice, "Nemo Control receives the notice as native input and can act on it");
+    assert.match(notice.text, /Lead: Team Lead/);
+    assert.match(notice.text, /Members: Worker One/);
+  } finally { await runner.close(); await rm(root, { recursive: true, force: true }); }
+});
+
 async function createFixture() {
   const root = await mkdtemp(path.join(os.tmpdir(), "nemo-team-idle-monitor-"));
   const database = path.join(root, "nemo.sqlite");
@@ -145,6 +211,14 @@ async function createFixture() {
   return { root, database, store, lead, worker };
 }
 
-function createMonitor(store: AgentStore, now: () => number, deliver: (message: string, noticeKey: string) => void | Promise<void>): TeamIdleMonitor {
+function createMonitor(store: AgentStore, now: () => number, deliver: (message: string) => void | Promise<void>): TeamIdleMonitor {
   return new TeamIdleMonitor({ store, now, isSeatActive: agent => agent.status === "working", deliver });
+}
+
+async function waitUntil(predicate: () => boolean | Promise<boolean>): Promise<void> {
+  const deadline = Date.now() + 3000;
+  while (!(await predicate())) {
+    if (Date.now() >= deadline) throw new Error("Timed out waiting for the mocked native turns to finish.");
+    await new Promise(resolve => setTimeout(resolve, 5));
+  }
 }

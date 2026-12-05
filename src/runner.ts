@@ -27,6 +27,7 @@ import { NativeMessageSubmissionRejectedError } from "./provider/native-message.
 import { visibleAttachmentMessageText } from "./provider/history.js";
 import { turnFailureText } from "./conversation-timeline.js";
 import { TeamIdleMonitor } from "./supervision/team-idle-monitor.js";
+import { DefiniteEpisodeDeliveryError } from "./supervision/episode-gate.js";
 
 const seatIdentity = {
   master: "You are Nemo Control. Coordinate work across teams, assign it through team leads, and report progress and decisions to the user.",
@@ -115,7 +116,7 @@ export class NemoRunner {
     this.ipc = new LocalIpcServer(this.store);
     this.runtimes = { ...createRuntimeRegistry({ dataDirectory: this.data }), ...options.runtimes };
     this.teamIdleMonitor = new TeamIdleMonitor({ store: this.store, isSeatActive: agent => this.isSeatActiveForSupervision(agent),
-      deliver: (message, key) => this.deliverSystemNotice(this.store.getMaster()?.id, key, message),
+      deliver: message => this.deliverSystemNotice(this.store.getMaster()?.id, message),
       onError: error => { const master = this.store.getMaster(); if (master) this.onError?.(master, error instanceof Error ? error : new Error(String(error))); } });
     this.ipc.onAgentSpawned = agent => {
       void this.startSeat(agent).catch(error => this.onError?.(agent, error instanceof Error ? error : new Error(String(error))));
@@ -151,6 +152,7 @@ export class NemoRunner {
     });
     await this.ipc.start();
     this.started = true;
+    this.teamIdleMonitor.start();
     for (const agent of this.store.listAgents()) {
       if (agent.status === "finished") continue;
       this.tokenFor(agent.id);
@@ -178,7 +180,6 @@ export class NemoRunner {
         void startup.catch(error => this.onError?.(agent, error instanceof Error ? error : new Error(String(error))));
       }
     }
-    this.teamIdleMonitor.start();
   }
 
   private async discardUnsentChatAttachments(): Promise<void> {
@@ -1123,11 +1124,14 @@ export class NemoRunner {
       || this.lifecycleOperations.has(id) || this.archivingAgents.has(id);
   }
 
-  private deliverSystemNotice(targetAgentId: string | undefined, key: string, message: string): void {
+  private async deliverSystemNotice(targetAgentId: string | undefined, message: string): Promise<void> {
     const target = targetAgentId ? this.store.getAgent(targetAgentId) : undefined;
     if (!target || target.status === "finished") return;
-    this.setLiveEntry(target.id, key, { id: stableNumericId(`live:${key}`), nativeId: `live:${key}`, agentId: target.id,
-      role: "assistant", text: message, status: "complete", createdAt: new Date().toISOString(), kind: "message", toolCall: null });
+    try { await this.submitNativeInput(target, message); }
+    catch (error) {
+      if (error instanceof NativeMessageSubmissionRejectedError) throw new DefiniteEpisodeDeliveryError(error.message);
+      throw error;
+    }
   }
 
   private async runtimeSwitchPlan(agent: AgentRecord, to: Provider, ownsSwitchLock = false, selectedModel?: string | null): Promise<Record<string, unknown>> {

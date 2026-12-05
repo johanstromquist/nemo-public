@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import type { AgentRecord, TeamRecord } from "../types.js";
 import type { AgentStore } from "../store.js";
-import { EpisodeNotificationGate } from "./episode-gate.js";
+import { DefiniteEpisodeDeliveryError, EpisodeNotificationGate } from "./episode-gate.js";
 
 const TEAM_IDLE_MONITOR_KEY = "team-all-idle";
 const SWEEP_INTERVAL_MS = 30_000;
@@ -18,7 +18,7 @@ export interface TeamActivitySnapshot {
 export interface TeamIdleMonitorOptions {
   store: Pick<AgentStore, "listTeamsWithMembers" | "listAgents" | "getSupervisionEpisode" | "saveSupervisionEpisode">;
   isSeatActive: (agent: AgentRecord) => boolean;
-  deliver: (message: string, noticeKey: string) => void | Promise<void>;
+  deliver: (message: string) => void | Promise<void>;
   now?: () => number;
   intervalMs?: number;
   onError?: (error: unknown) => void;
@@ -41,7 +41,6 @@ export function teamActivitySnapshot(teams: Array<TeamRecord & { memberIds: stri
 /** Sweeps team activity on a bounded timer and notifies only for persisted active-to-idle edges. */
 export class TeamIdleMonitor {
   private readonly gate: EpisodeNotificationGate;
-  private readonly now: () => number;
   private readonly intervalMs: number;
   private readonly onError: ((error: unknown) => void) | undefined;
   private timer: ReturnType<typeof setInterval> | null = null;
@@ -51,7 +50,6 @@ export class TeamIdleMonitor {
 
   constructor(private readonly options: TeamIdleMonitorOptions) {
     this.gate = new EpisodeNotificationGate(options.store, options.now ? { now: options.now } : {});
-    this.now = options.now ?? Date.now;
     this.intervalMs = options.intervalMs ?? SWEEP_INTERVAL_MS;
     this.onError = options.onError;
   }
@@ -87,9 +85,11 @@ export class TeamIdleMonitor {
       const reservation = this.gate.observe(TEAM_IDLE_MONITOR_KEY, team.id, team.active, team.fingerprint);
       if (!reservation) continue;
       const message = `Team “${team.name}” is all idle. Lead: ${team.leadName ?? "none"}. Members: ${team.memberNames.length ? team.memberNames.join(", ") : "none"}. Check with the lead on next steps.`;
-      const noticeKey = `${reservation.monitorKey}:${reservation.scopeId}:${reservation.noticeCount}:${this.now()}`;
-      try { await this.options.deliver(message, noticeKey); }
-      catch (error) { this.gate.rollback(reservation); throw error; }
+      try { await this.options.deliver(message); }
+      catch (error) {
+        if (error instanceof DefiniteEpisodeDeliveryError) this.gate.rollback(reservation);
+        throw error;
+      }
     }
   }
 }
