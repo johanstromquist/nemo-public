@@ -1,17 +1,21 @@
 WEBVTT
 
-00:00:02.700 --> 00:00:06.320
-The project root is where new seats work by
-default.
+00:00:02.700 --> 00:00:05.820
+Settings contains Nemo-wide setup and role
+defaults.
 
-00:00:06.800 --> 00:00:10.060
-Open the Setup wizard from Settings to find
-it.
+00:00:05.820 --> 00:00:11.140
+Open Overview to see a seat's permissions,
+workspace, profile, and decommission control.
 
-00:00:10.220 --> 00:00:14.580
-Then open the Workspace Inspector to edit the
-role defaults.
+00:00:11.140 --> 00:00:14.420
+Full access and Read-only describe the seat's
+access.
 
-00:00:14.800 --> 00:00:19.520
-You can still supply an explicit workspace
-when you create a seat.
+00:00:14.420 --> 00:00:17.540
+Browse lets you choose a new workspace when a
+seat is idle.
+
+00:00:17.540 --> 00:00:22.620
+During a turn, Browse is disabled and its
+tooltip says to stop the agent first.

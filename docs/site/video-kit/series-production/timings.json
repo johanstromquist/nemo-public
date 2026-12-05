@@ -1,0 +1,66 @@
+{
+  "team-control": {
+    "start": 0.682,
+    "lead": 5.295,
+    "worker": 12.069,
+    "end": 13.872
+  },
+  "team-ui": {
+    "start": 0.145,
+    "lead": 4.036,
+    "worker": 10.414,
+    "end": 18.632
+  },
+  "mcp": {
+    "start": 0.195,
+    "tool": 7.108,
+    "result": 9.487,
+    "end": 11.289
+  },
+  "artefacts": {
+    "start": 0.135,
+    "inspect": 5.634,
+    "preview": 8.962,
+    "end": 13.298
+  },
+  "workspace": {
+    "start": 0.24,
+    "root": 6.334,
+    "override": 10.296,
+    "end": 13.471
+  },
+  "models": {
+    "start": 0.157,
+    "switch": 8.038,
+    "retained": 11.155,
+    "end": 12.984
+  },
+  "chat": {
+    "start": 0.157,
+    "tool": 5.858,
+    "older": 6.889,
+    "end": 13.777
+  },
+  "history-access": {
+    "start": 0.153,
+    "result": 6.712,
+    "end": 10.021
+  },
+  "usage": {
+    "start": 0.145,
+    "totals": 4.515,
+    "end": 8.12
+  },
+  "compaction": {
+    "start": 0.137,
+    "checkpoint": 2.242,
+    "resumed": 6.771,
+    "end": 8.573
+  },
+  "archive": {
+    "start": 0.138,
+    "rotated": 6.231,
+    "recovered": 11.764,
+    "end": 13.568
+  }
+}

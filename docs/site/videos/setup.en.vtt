@@ -1,65 +1,21 @@
 WEBVTT
 
-00:00:02.700 --> 00:00:05.200
-Let's set up Nemo for your first project.
+00:00:02.700 --> 00:00:05.700
+Nemo supports Claude Code, Codex, and
+Antigravity.
 
-00:00:06.020 --> 00:00:12.920
-We'll choose where your agents work, pick their
-default harnesses and models, and check that
-Nemo Control is ready.
+00:00:05.700 --> 00:00:10.700
+Check each harness, then choose a model for
+Nemo Control, Team lead, and Default Worker.
 
-00:00:13.260 --> 00:00:17.780
-This walkthrough starts after you've built Nemo
-and signed in to a provider.
+00:00:10.700 --> 00:00:14.700
+When Codex needs sign-in, Nemo opens its sign-
+in page directly if a browser is available.
 
-00:00:18.833 --> 00:00:22.313
-Open the local address Nemo prints when it
-starts.
+00:00:14.700 --> 00:00:18.700
+No extra link is needed. Review and save the
+role defaults.
 
-00:00:22.733 --> 00:00:27.393
-In Provider Setup, check that at least one
-harness is signed in.
-
-00:00:27.653 --> 00:00:31.373
-Choose an existing folder for the project root,
-then click.
-
-00:00:31.893 --> 00:00:33.353
-Choose Models.
-
-00:00:34.267 --> 00:00:38.027
-Choose a model from each signed-in harness’s
-dropdown.
-
-00:00:38.387 --> 00:00:41.087
-Nemo marks one option as suggested.
-
-00:00:41.387 --> 00:00:48.747
-Then select the default harness for each role,
-Nemo Control, team lead, and default worker.
-
-00:00:48.987 --> 00:00:52.187
-When every choice is set, click Review.
-
-00:00:53.300 --> 00:00:57.040
-Check the project root and role defaults on the
-review screen.
-
-00:00:57.320 --> 00:00:59.180
-Click Save and Finish.
-
-00:00:59.760 --> 00:01:03.260
-Nemo opens the dashboard and starts Nemo
-Control.
-
-00:01:03.680 --> 00:01:06.460
-Wait until it says, Ready to talk.
-
-00:01:07.533 --> 00:01:14.213
-You now have a saved project root, role
-defaults, and a Nemo Control seat ready for your
-first task.
-
-00:01:14.713 --> 00:01:17.753
-In the next video, we'll ask it to set up a
-team.
+00:00:19.700 --> 00:00:23.700
+In Overview, select an effort level when the
+chosen model supports one.

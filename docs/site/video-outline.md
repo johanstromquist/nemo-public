@@ -1,6 +1,6 @@
 # Nemo video series outline
 
-Each clip covers one outcome and stands on its own. Keep each follow-up to one task. The setup wizard video takes about 80 seconds, while most other walkthroughs are roughly 20–35 seconds each. The [browser regression runbook](../how-to/run-browser-regression.md) supplies fixtures and observable checks. The case IDs below identify what to rehearse before recording.
+Each clip covers one outcome and stands on its own. Keep each follow-up to one task. The setup wizard video takes about 80 seconds, while most other walkthroughs are roughly 20–35 seconds each. The [browser regression runbook](../how-to/run-browser-regression.md) supplies fixtures and observable checks. The case IDs below identify what to rehearse before recording. Recording procedure and source kit are documented in the [Nemo instruction-video project skill](../../.agents/skills/nemo-instruction-videos/SKILL.md) and [`docs/site/video-kit/`](video-kit/).
 
 ## Episode plan
 
