@@ -19,6 +19,7 @@ import { renderToolCallUpdate } from "../tool-call.js";
 import { codexAccountSignedIn, isCodexLoginCompletion, parseCodexLoginStart, codexLoginSucceeded, asRecord as loginRecord } from "./codex-login.js";
 import { codexQueueSubmission, confirmedCodexQueueSubmission, NativeMessageSubmissionRejectedError } from "./native-message.js";
 import { decodeCodexRecord, readJsonlHistoryPage, type NativeHistoryPage } from "./history.js";
+import { ProviderStartFailureError, STARTUP_TIMEOUT_MS } from "../supervision/start-breaker.js";
 
 interface PendingRequest { resolve(value: unknown): void; reject(error: Error): void; timer?: NodeJS.Timeout; }
 interface RpcMessage { id?: number; method?: string; params?: unknown; result?: unknown; error?: { message?: string; code?: number }; }
@@ -413,22 +414,22 @@ export class CodexRuntime implements RuntimeAdapter {
     session.stderr.clear();
     try {
       try {
-        await ensureCodexProjectGuard({ request: (method, params) => request(session, method, params) }, {
+        await ensureCodexProjectGuard({ request: (method, params) => request(session, method, params, STARTUP_TIMEOUT_MS) }, {
           workspace: options.workspace, guardHookPath: options.guardHookPath, statePath: options.codexGuardStatePath, signal,
         });
       } catch (error) {
-        if (error instanceof CodexGuardUnavailableError) throw error;
+        if (error instanceof CodexGuardUnavailableError || error instanceof ProviderStartFailureError) throw error;
         throw new CodexGuardUnavailableError(`Codex guard setup failed for ${options.workspace}. Start another turn to retry. ${providerFailure(error, session.stderr).message}`);
       }
       throwIfAborted(signal);
       if (options.conversationId) {
-        const resumed = await resumeCodexThread((method, params) => request(session, method, params), options);
+        const resumed = await resumeCodexThread((method, params, timeoutMs) => request(session, method, params, timeoutMs), options, STARTUP_TIMEOUT_MS);
         session.reportedModel = parseCodexThreadModel(resumed.response) ?? session.reportedModel;
         if (resumed.recovery) session.historyReset = resumed.recovery;
         session.threadId = readThreadId(resumed.response, resumed.recovery ? undefined : options.conversationId);
         session.restoredStatus = parseCodexThreadStatus(resumed.response);
       } else {
-        const response = asRecord(await request(session, "thread/start", threadParams(options)));
+        const response = asRecord(await request(session, "thread/start", threadParams(options), STARTUP_TIMEOUT_MS));
         session.reportedModel = parseCodexThreadModel(response) ?? session.reportedModel;
         session.threadId = readThreadId(response);
         session.restoredStatus = parseCodexThreadStatus(response);
@@ -436,10 +437,11 @@ export class CodexRuntime implements RuntimeAdapter {
       throwIfAborted(signal);
       try { await assertTrustedNemoGuard(session, options); }
       catch (error) {
+        if (error instanceof ProviderStartFailureError) throw error;
         throw new CodexGuardUnavailableError(`Codex guard setup failed for ${options.workspace}. Start another turn to retry. ${providerFailure(error, session.stderr).message}`);
       }
       try {
-        const rate = await request(session, "account/rateLimits/read", {});
+        const rate = await request(session, "account/rateLimits/read", {}, STARTUP_TIMEOUT_MS);
         this.plan = parseCodexPlan(asRecord(rate).rateLimits) ?? this.plan;
       } catch { /* unavailable is displayed until an update is received */ }
       this.sessions.set(options.agentId, session);
@@ -450,7 +452,7 @@ export class CodexRuntime implements RuntimeAdapter {
         this.sessions.delete(options.agentId);
         throw error;
       }
-      const failure = providerFailure(error, session.stderr);
+      const failure = error instanceof ProviderStartFailureError ? error : providerFailure(error, session.stderr);
       await session.stop();
       this.sessions.delete(options.agentId);
       throw failure;
@@ -464,7 +466,12 @@ export class CodexRuntime implements RuntimeAdapter {
     const codexHome = codexHomeDirectory(this.dataDirectory);
     await mkdir(codexHome, { recursive: true });
     // Codex reads sign-in and rollout state from CODEX_HOME, so each Nemo installation must keep using its own data directory.
-    const child = this.dependencies.spawn({ executable, args: ["app-server"], cwd, env: { ...env, CODEX_HOME: codexHome } });
+    let child: ChildProcess;
+    try { child = this.dependencies.spawn({ executable, args: ["app-server"], cwd, env: { ...env, CODEX_HOME: codexHome } }); }
+    catch (error) {
+      const failure = providerFailure(error, new StderrTail(), "Codex app-server diagnostics");
+      throw new ProviderStartFailureError(failure.message, { cause: error });
+    }
     const pending = new Map<number, PendingRequest>();
     const stderr = new StderrTail();
     let stopPromise: Promise<void> | undefined;
@@ -514,10 +521,13 @@ export class CodexRuntime implements RuntimeAdapter {
       this.clearSessionTurnUsage(session.threadId);
     };
     let sessionFailureHandled = false;
-    const failSession = (error: Error): void => {
+    const failSession = (error: Error, explicitStartFailure = false): void => {
       if (sessionFailureHandled) return;
       sessionFailureHandled = true;
-      rejectPending(pending, error);
+      const failure = explicitStartFailure
+        ? new ProviderStartFailureError(providerFailure(error, stderr, "Codex app-server diagnostics").message, { cause: error })
+        : error;
+      rejectPending(pending, failure);
       // Process exit has no turn/completed event, so reject direct turns and report idle before discarding the dead session.
       session.cancelTurn?.(error);
       rejectNative(error);
@@ -525,8 +535,8 @@ export class CodexRuntime implements RuntimeAdapter {
       session.onStatusChange?.("idle");
       for (const [agentId, current] of this.sessions) if (current === session) this.sessions.delete(agentId);
     };
-    child.once("error", failSession);
-    child.once("exit", code => failSession(new Error(`Codex app-server exited (${code})`)));
+    child.once("error", error => failSession(error, !session.threadId));
+    child.once("exit", code => failSession(new Error(`Codex app-server exited (${code})`), !session.threadId && code !== null && code !== 0));
     const stopOnAbort = (): void => {
       rejectPending(pending, abortReason(signal, "Codex session startup was cancelled."));
       void session.stop().catch(() => {});
@@ -534,13 +544,13 @@ export class CodexRuntime implements RuntimeAdapter {
     signal?.addEventListener("abort", stopOnAbort, { once: true });
 
     try {
-      // Cold Codex launches on Windows can spend tens of seconds in endpoint scanning.
-      await waitWithAbort(request(session, "initialize", { clientInfo: { name: "nemo", title: "Nemo", version: "0.1.0" }, capabilities: { experimentalApi: true } }, 120_000), signal);
+      // Cold Codex launches can spend minutes in endpoint scanning, so the startup handshake gets a generous fixed budget.
+      await waitWithAbort(request(session, "initialize", { clientInfo: { name: "nemo", title: "Nemo", version: "0.1.0" }, capabilities: { experimentalApi: true } }, STARTUP_TIMEOUT_MS), signal);
       throwIfAborted(signal);
       child.stdin?.write(`${JSON.stringify({ method: "initialized", params: {} })}\n`);
       return session;
     } catch (error) {
-      const failure = providerFailure(error, stderr);
+      const failure = error instanceof ProviderStartFailureError ? error : providerFailure(error, stderr);
       await session.stop();
       throw failure;
     } finally {
@@ -755,13 +765,13 @@ function isMissingCodexRollout(error: unknown): boolean {
 }
 
 /** Resumes a saved thread or starts a replacement only when Codex reports that its rollout is missing. */
-export async function resumeCodexThread(requestThread: (method: string, params: Record<string, unknown>) => Promise<unknown>,
-  options: TurnOptions): Promise<{ response: Record<string, unknown>; recovery?: NativeSessionRecovery }> {
+export async function resumeCodexThread(requestThread: (method: string, params: Record<string, unknown>, timeoutMs?: number) => Promise<unknown>,
+  options: TurnOptions, timeoutMs = STARTUP_TIMEOUT_MS): Promise<{ response: Record<string, unknown>; recovery?: NativeSessionRecovery }> {
   try {
-    return { response: asRecord(await requestThread("thread/resume", threadParams(options))) };
+    return { response: asRecord(await requestThread("thread/resume", threadParams(options), timeoutMs)) };
   } catch (error) {
     if (!isMissingCodexRollout(error)) throw error;
-    const response = asRecord(await requestThread("thread/start", threadParams({ ...options, conversationId: null })));
+    const response = asRecord(await requestThread("thread/start", threadParams({ ...options, conversationId: null }), timeoutMs));
     return { response, recovery: { previousSessionId: options.conversationId!, sessionId: readThreadId(response), occurredAt: new Date().toISOString() } };
   }
 }

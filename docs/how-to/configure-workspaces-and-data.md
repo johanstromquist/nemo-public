@@ -40,5 +40,6 @@ The dashboard URL is printed by the process. The setup page shows the saved proj
 
 - **Workspace does not exist or cannot be accessed:** select an existing directory and verify filesystem permissions.
 - **Codex refuses a workspace:** keep the selected workspace within Nemo's configured root and let Nemo establish and verify its project guard before a turn.
+- **Automatic startup is paused after repeated provider failures:** Nemo allows five minutes for a cold provider start. After three explicit start failures for one seat, its error explains that automatic startup has stopped. Send a new message or use **Retry** to clear the breaker and try again.
 - **The agent needs broader permissions:** start or create an agent with **Full access** rather than assuming **Read-only** can be changed in place.
 - **You need to remove Nemo's Codex guard setup:** use the `guard:uninstall` command in [Nemo CLI](../reference/cli.md). It uses the data directory active for that invocation.
