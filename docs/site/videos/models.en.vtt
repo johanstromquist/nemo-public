@@ -1,20 +1,18 @@
 WEBVTT
 
-00:00:02.700 --> 00:00:06.000
-Open the Inspector's Overview tab for an idle
-seat.
+00:00:03.260 --> 00:00:06.460
+Open Overview for an idle seat to select a
+harness and model.
 
-00:00:06.340 --> 00:00:09.180
-Choose a harness to see the models it offers.
+00:00:07.420 --> 00:00:11.400
+When the selected model supports it, the
+Effort selector appears directly under Model.
 
-00:00:09.440 --> 00:00:11.220
-Pick a model and save.
+00:00:12.360 --> 00:00:16.780
+Changing a role default updates agents that
+inherit it while explicit overrides remain in
+place.
 
-00:00:11.600 --> 00:00:15.040
-The seat keeps its identity and earlier
-conversation.
-
-00:00:15.460 --> 00:00:21.320
-If you only change the model during a turn,
-Nemo applies the change after that turn
-finishes.
+00:00:17.480 --> 00:00:20.720
+Runtime switching is supported between Claude
+Code and Codex only.

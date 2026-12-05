@@ -1,0 +1,123 @@
+{
+  "team-control": {
+    "title": "Build a team through chat",
+    "steps": [
+      "Ask Nemo Control for a team",
+      "Have the lead add a worker",
+      "Check the hierarchy in the sidebar"
+    ],
+    "summary": "Nemo Control creates the team. The lead adds its workers.",
+    "script": "Let’s build a team through chat. Tell Nemo Control the team name and ask it to create a lead. Watch the team appear in the sidebar. Then ask the new lead to add a worker and give it an initial task. The sidebar shows who reports to whom."
+  },
+  "team-ui": {
+    "title": "Build a team in the dashboard",
+    "steps": [
+      "Create the team",
+      "Name a lead and set its first task",
+      "Add a worker to the same team"
+    ],
+    "summary": "The sidebar shows the lead and its workers together.",
+    "script": "You can build the same hierarchy in the dashboard. Choose New team and give it a name. Open New agent, choose Team lead, then select your team and enter the initial task. Create a worker through the same form. Check that the worker appears beneath its lead."
+  },
+  "mcp": {
+    "title": "Delegate a task with Nemo tools",
+    "steps": [
+      "Ask the lead to list its agents",
+      "Send the task to a worker",
+      "Inspect the delivery and result"
+    ],
+    "summary": "Tool chips show the call. Team activity shows what was delivered.",
+    "script": "Ask a lead to list its agents and send a task to a worker using Nemo’s tools. Ask the worker to report its result. Expand a tool chip to see the request and its response. In Team activity, you can trace the original delivery and the result."
+  },
+  "artefacts": {
+    "title": "Publish a workspace artefact",
+    "steps": [
+      "Ask the agent to create a file",
+      "Publish it from the workspace",
+      "Preview or download it in Artefacts"
+    ],
+    "summary": "The published file is available in the inspector.",
+    "script": "Ask an agent to create a small file in its workspace and publish it as an artefact. Open the workspace inspector and select Artefacts. Choose the file to preview it, then use Download to save a copy. The preview here reads the CSV the agent published."
+  },
+  "workspace": {
+    "title": "Choose a seat workspace and permissions",
+    "steps": [
+      "Review Nemo-wide settings and role defaults",
+      "Inspect the seat’s Permissions and workspace",
+      "Browse while idle; note the working-state tooltip"
+    ],
+    "summary": "Settings defines Nemo-wide defaults. Overview shows and changes this seat’s access and workspace.",
+    "script": "Settings contains Nemo-wide setup and role defaults. Open Overview to see a seat’s Permissions, workspace, profile, and Decommission control. Full access and Read-only describe the seat’s access. Browse lets you choose a new workspace when a seat is idle. During a turn, Browse is disabled and its tooltip says to stop the agent first."
+  },
+  "models": {
+    "title": "Choose a harness, model, and effort",
+    "steps": [
+      "Open Overview for an idle seat",
+      "Choose harness and model",
+      "Set Effort when the model supports it"
+    ],
+    "summary": "Role defaults flow to inheriting agents; runtime switching is Claude Code and Codex only.",
+    "script": "Open Overview for an idle seat to select a harness and model. When the selected model supports it, the Effort selector appears directly under Model. Changing a role default updates agents that inherit it while explicit overrides remain in place. Runtime switching is supported between Claude Code and Codex only."
+  },
+  "chat": {
+    "title": "Follow a Nemo conversation",
+    "steps": [
+      "Send a message and watch the turn",
+      "Expand a completed tool call",
+      "Page back through native history"
+    ],
+    "summary": "The harness transcript supplies the saved messages and tool results.",
+    "script": "Send a message and watch the activity indicator return to ready. Expand a completed tool call to see its input and result. Use Load older history to see earlier entries. When you reopen the same conversation, Nemo reads the saved chat from the harness’s native transcript."
+  },
+  "history-access": {
+    "title": "Read a worker’s native history",
+    "steps": [
+      "Select the worker’s lead",
+      "Ask it to call the history tool",
+      "Open the result and look for a cursor"
+    ],
+    "summary": "A lead can read native history for its supervised workers.",
+    "script": "A lead can ask Nemo to read a supervised worker’s native history. Ask the lead to call Read Agent History for that worker and expand the result. If Nemo returns a continuation cursor, pass it back with the same worker to read an older page."
+  },
+  "usage": {
+    "title": "Understand provider usage reporting",
+    "steps": [
+      "Open the Usage tab",
+      "Review provider-reported token and plan fields",
+      "See Antigravity’s usage-reporting limit"
+    ],
+    "summary": "Usage appears when providers report it; Antigravity reports no usage through its CLI.",
+    "script": "Open the Usage tab to review the usage reported by each provider. Nemo shows input, output, cache reads and cache writes when the provider supplies them. Antigravity does not report usage through its CLI, so its card says “No usage reported.” That is a provider limit, not a missing conversation."
+  },
+  "compaction": {
+    "title": "Continue after compaction",
+    "steps": [
+      "Find the native compaction marker",
+      "Send a new message to the same seat",
+      "Check that the conversation continues"
+    ],
+    "summary": "The checkpoint helps the harness continue the same native conversation.",
+    "script": "When a conversation gets long, the harness can compact its context. It writes a checkpoint so it can continue the same conversation with less context. Here we use a sample checkpoint to show how it appears in the transcript. The seat can still receive a new message."
+  },
+  "archive": {
+    "title": "Archive and recover older context",
+    "steps": [
+      "Start with an eligible checkpoint",
+      "Rotate from Nemo Control",
+      "Ask the seat for an archived detail"
+    ],
+    "summary": "Codex 200 MB · Claude 2 GB · Five minutes idle",
+    "script": "Archiving moves older records out of the active transcript after a usable checkpoint. Nemo checks for rotation after five idle minutes when Codex reaches two hundred megabytes or Claude reaches two gigabytes. In this example, Nemo Control rotates a disposable transcript manually. The same seat then retrieves a detail from its archive."
+  },
+  "setup": {
+    "title": "Set up Nemo for your first project",
+    "steps": [
+      "Check Claude Code, Codex, and Antigravity",
+      "Choose a project root",
+      "Choose harness models and role defaults",
+      "Review and save, then wait for Ready to talk"
+    ],
+    "summary": "Nemo Control is ready for its first task; the next video creates a team.",
+    "script": "Let's set up Nemo for your first project. We'll choose where your agents work, pick their default harnesses and models, and check that Nemo Control is ready. This walkthrough starts after you've built Nemo and signed in to at least one provider. Open the local address Nemo prints when it starts. In Provider Setup, check readiness for Claude Code, Codex, and Antigravity. If Codex needs sign-in, Nemo opens the provider page in your browser; no extra link is needed. Choose an existing folder for the project root, then click Choose Models. Choose a model for each signed-in harness, including Antigravity, and set a default harness and model for Nemo Control, Team lead, and Default Worker. When the selected model supports it, you can choose Effort in Overview. Click Review and check the project root and role defaults. Click Save and Finish. Nemo opens the dashboard and starts Nemo Control. Wait until its status says Ready to talk. You now have a saved project root, role defaults, and a Nemo Control seat ready for your first task. In the next video, we'll ask it to set up a team."
+  }
+}
