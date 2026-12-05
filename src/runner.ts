@@ -26,6 +26,7 @@ import { enforceAttachmentBatch, validateChatAttachment } from "./chat-attachmen
 import { NativeMessageSubmissionRejectedError } from "./provider/native-message.js";
 import { visibleAttachmentMessageText } from "./provider/history.js";
 import { turnFailureText } from "./conversation-timeline.js";
+import { TeamIdleMonitor } from "./supervision/team-idle-monitor.js";
 
 const seatIdentity = {
   master: "You are Nemo Control. Coordinate work across teams, assign it through team leads, and report progress and decisions to the user.",
@@ -95,6 +96,7 @@ export class NemoRunner {
   private readonly modelCatalogListeners = new Set<() => void>();
   private readonly lastErrors = new Map<string, string>();
   private readonly liveConversationEntries = new Map<string, Map<string, ConversationEntry>>();
+  private readonly teamIdleMonitor: TeamIdleMonitor;
   private readonly usageByProvider: Record<Provider, TokenUsage | null> = Object.fromEntries(RUNTIME_PROVIDER_IDS.map(provider => [provider, null])) as Record<Provider, TokenUsage | null>;
   private readonly plansByProvider: Record<Provider, ProviderPlanStatus> = Object.fromEntries(RUNTIME_PROVIDER_IDS.map(provider =>
     [provider, unavailablePlan(providerMetadata(provider)?.usageUnavailableMessage ?? "Provider usage and plan status have not been reported in this run.")])) as Record<Provider, ProviderPlanStatus>;
@@ -112,6 +114,9 @@ export class NemoRunner {
     this.store = new AgentStore(path.join(this.data, "nemo.sqlite"));
     this.ipc = new LocalIpcServer(this.store);
     this.runtimes = { ...createRuntimeRegistry({ dataDirectory: this.data }), ...options.runtimes };
+    this.teamIdleMonitor = new TeamIdleMonitor({ store: this.store, isSeatActive: agent => this.isSeatActiveForSupervision(agent),
+      deliver: (message, key) => this.deliverSystemNotice(this.store.getMaster()?.id, key, message),
+      onError: error => { const master = this.store.getMaster(); if (master) this.onError?.(master, error instanceof Error ? error : new Error(String(error))); } });
     this.ipc.onAgentSpawned = agent => {
       void this.startSeat(agent).catch(error => this.onError?.(agent, error instanceof Error ? error : new Error(String(error))));
     };
@@ -173,6 +178,7 @@ export class NemoRunner {
         void startup.catch(error => this.onError?.(agent, error instanceof Error ? error : new Error(String(error))));
       }
     }
+    this.teamIdleMonitor.start();
   }
 
   private async discardUnsentChatAttachments(): Promise<void> {
@@ -1086,6 +1092,7 @@ export class NemoRunner {
   async close(): Promise<void> {
     if (this.closing) return;
     this.closing = true;
+    await this.teamIdleMonitor.stop();
     for (const agentId of this.archiveChecks.keys()) this.cancelArchiveCheck(agentId);
     const failures: unknown[] = [];
     const runtimeCloses = await Promise.allSettled(Object.values(this.runtimes).map(runtime => Promise.resolve().then(() => runtime.close())));
@@ -1105,6 +1112,22 @@ export class NemoRunner {
     const token = this.ipc.registerAgent(agentId);
     this.tokens.set(agentId, token);
     return token;
+  }
+
+  private isSeatActiveForSupervision(agent: AgentRecord): boolean {
+    if (agent.status === "finished") return false;
+    const id = agent.id;
+    return agent.status === "working" || (this.nativeTurnCounts.get(id) ?? 0) > 0 || (this.pendingNativeInputs.get(id) ?? 0) > 0
+      || (this.reservedDispatches.get(id) ?? 0) > 0 || this.blockedSubmissions.has(id) || this.startupRetries.has(id)
+      || this.startupTurns.has(id) || this.sessionRestores.has(id) || this.runtimeSwitchLocks.has(id) || this.runtimeSwitching.has(id)
+      || this.lifecycleOperations.has(id) || this.archivingAgents.has(id);
+  }
+
+  private deliverSystemNotice(targetAgentId: string | undefined, key: string, message: string): void {
+    const target = targetAgentId ? this.store.getAgent(targetAgentId) : undefined;
+    if (!target || target.status === "finished") return;
+    this.setLiveEntry(target.id, key, { id: stableNumericId(`live:${key}`), nativeId: `live:${key}`, agentId: target.id,
+      role: "assistant", text: message, status: "complete", createdAt: new Date().toISOString(), kind: "message", toolCall: null });
   }
 
   private async runtimeSwitchPlan(agent: AgentRecord, to: Provider, ownsSwitchLock = false, selectedModel?: string | null): Promise<Record<string, unknown>> {

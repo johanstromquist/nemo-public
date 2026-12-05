@@ -136,6 +136,18 @@ export function initializeStoreSchema(db: Database.Database): void {
       created_at TEXT NOT NULL,
       UNIQUE(agent_id, session_id)
     );
+    CREATE TABLE IF NOT EXISTS supervision_episodes (
+      monitor_key TEXT NOT NULL,
+      scope_id TEXT NOT NULL,
+      active INTEGER NOT NULL CHECK (active IN (0, 1)),
+      fingerprint TEXT NOT NULL,
+      last_notified_fingerprint TEXT,
+      last_notified_at INTEGER,
+      notice_count INTEGER NOT NULL DEFAULT 0,
+      active_since INTEGER,
+      revision INTEGER NOT NULL DEFAULT 1,
+      PRIMARY KEY (monitor_key, scope_id)
+    );
     CREATE TABLE IF NOT EXISTS chat_attachments (
       id TEXT PRIMARY KEY,
       agent_id TEXT NOT NULL REFERENCES agents(id) ON DELETE CASCADE,

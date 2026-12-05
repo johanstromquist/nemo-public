@@ -8,6 +8,7 @@ import type { AgentRecord, AgentRole, ArtifactRecord, ChatAttachmentInput, ChatA
 import { canAssignRoleToAgent, effortForRole, modelForRole } from "./roles.js";
 import { RUNTIME_PROVIDER_IDS } from "./provider/metadata.js";
 import { initializeStoreSchema } from "./store-schema.js";
+import type { SupervisionEpisode } from "./supervision/episode-gate.js";
 
 /** Signals that the requested team name is already in use. */
 export class DuplicateTeamNameError extends Error {
@@ -273,6 +274,28 @@ export class AgentStore {
       .all() as Array<{ id: string; team_id: string }>;
     for (const row of rows) members.get(row.team_id)?.push(row.id);
     return teams.map(team => ({ ...team, memberIds: members.get(team.id)! }));
+  }
+
+  getSupervisionEpisode(monitorKey: string, scopeId: string): SupervisionEpisode | undefined {
+    const row = this.db.prepare(`SELECT monitor_key, scope_id, active, fingerprint, last_notified_fingerprint, last_notified_at,
+      notice_count, active_since, revision FROM supervision_episodes WHERE monitor_key = ? AND scope_id = ?`)
+      .get(monitorKey, scopeId) as { monitor_key: string; scope_id: string; active: number; fingerprint: string;
+        last_notified_fingerprint: string | null; last_notified_at: number | null; notice_count: number; active_since: number | null; revision: number } | undefined;
+    return row ? { monitorKey: row.monitor_key, scopeId: row.scope_id, active: row.active === 1, fingerprint: row.fingerprint,
+      lastNotifiedFingerprint: row.last_notified_fingerprint, lastNotifiedAt: row.last_notified_at, noticeCount: row.notice_count,
+      activeSince: row.active_since, revision: row.revision } : undefined;
+  }
+
+  saveSupervisionEpisode(episode: SupervisionEpisode): SupervisionEpisode {
+    this.db.prepare(`INSERT INTO supervision_episodes
+      (monitor_key, scope_id, active, fingerprint, last_notified_fingerprint, last_notified_at, notice_count, active_since)
+      VALUES (@monitorKey, @scopeId, @active, @fingerprint, @lastNotifiedFingerprint, @lastNotifiedAt, @noticeCount, @activeSince)
+      ON CONFLICT(monitor_key, scope_id) DO UPDATE SET active = excluded.active, fingerprint = excluded.fingerprint,
+        last_notified_fingerprint = excluded.last_notified_fingerprint, last_notified_at = excluded.last_notified_at,
+        notice_count = excluded.notice_count, active_since = excluded.active_since,
+        revision = supervision_episodes.revision + 1`)
+      .run({ ...episode, active: Number(episode.active) });
+    return this.getSupervisionEpisode(episode.monitorKey, episode.scopeId)!;
   }
 
   listVisibleAgents(agentId: string): AgentRecord[] {
