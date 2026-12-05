@@ -13,6 +13,8 @@ parts = work / ".parts"
 parts.mkdir(parents=True, exist_ok=True)
 stories = json.loads((root / "story.json").read_text())
 endpoint = os.environ.get("NEMO_TTS_ENDPOINT", "http://127.0.0.1:15556/synthesize")
+# The unapproved Samantha voice is prohibited; use only the approved male clone.
+voice = "italy-narrator"
 
 
 def split_script(text, limit=180, max_sentences=2):
@@ -53,7 +55,7 @@ def synthesize(text, output):
     print(f"Synthesizing {output.name} ({len(text)} characters)", flush=True)
     request = urllib.request.Request(
         endpoint,
-        data=json.dumps({"text": text, "voice": "samantha", "exaggeration": 0.35, "cfg_weight": 0.5}).encode(),
+        data=json.dumps({"text": text, "voice": voice, "exaggeration": 0.35, "cfg_weight": 0.5}).encode(),
         headers={"Content-Type": "application/json"},
     )
     with urllib.request.urlopen(request, timeout=180) as response:

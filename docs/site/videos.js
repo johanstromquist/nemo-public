@@ -1,15 +1,11 @@
 const episodes = [
   "install",
-  "setup",
   "team-control",
   "team-ui",
   "mcp",
   "artefacts",
-  "workspace",
-  "models",
   "chat",
   "history-access",
-  "usage",
   "compaction",
   "archive",
 ];

@@ -13,7 +13,7 @@ The production kit is in `docs/site/video-kit/`:
 
 - `series-production/record.mjs` and `fixture.mjs` record reproducible dashboard scenes with a simulated runtime.
 - `series-production/story.json`, `episodes.json`, and `timings.json` define narration, scenes, titles, and capture timings.
-- `series-production/narrate.py` generates Samantha voice clips from `story.json` through Chatterbox.
+- `series-production/narrate.py` generates voice clips from `story.json` through Chatterbox after an approved voice is configured.
 - `series-production/render.py` edits capture video, creates title panels and captions, and mixes narration with the original score and intro/outro.
 - `rescore/remix.py` replaces the looped bed with the continuous score. `rescore/verify.py` checks narration against its script and checks the final mix. `rescore/check-playback.mjs` checks browser playback and captions.
 - `nemo-score-continuous.wav` is the continuous 12-second Nemo score. The kit also contains the earlier `nemo-score.wav`, animated intro/outro, and timed sound effects needed by the render and rescore scripts.
@@ -22,7 +22,7 @@ Do not commit generated `.webm`, narration `.wav`, rendered intermediate videos,
 
 ## Requirements and Chatterbox
 
-Use Node.js 22.23.5, Python 3.11 with Pillow, NumPy, SciPy, `mlx-whisper`, and `mlx-whisper`'s `mlx-community/whisper-small.en-mlx` model, Playwright, and FFmpeg. Use only Chatterbox voice `samantha` at `http://127.0.0.1:15556/synthesize`. Never use a macOS voice or Spark. Chatterbox runs on mini-ai; when its local tunnel is not already available, establish the approved tunnel:
+Use Node.js 22.23.5, Python 3.11 with Pillow, NumPy, SciPy, `mlx-whisper`, and `mlx-whisper`'s `mlx-community/whisper-small.en-mlx` model, Playwright, and FFmpeg. Chatterbox runs on mini-ai at `http://127.0.0.1:15556/synthesize`. Use the approved male Chatterbox clone `italy-narrator`, based on `italy-narrator.wav`. The Samantha voice is never allowed for Nemo videos. Never use a macOS voice or Spark. When the local tunnel is not already available, establish the approved tunnel:
 
 ```sh
 ssh -f -N -o ExitOnForwardFailure=yes -L 15556:127.0.0.1:5556 mini-ai
@@ -30,7 +30,7 @@ curl --fail http://127.0.0.1:15556/health
 curl --fail http://127.0.0.1:15556/voices
 ```
 
-Stop if the endpoint check fails. Confirm `samantha` appears in `/voices` before synthesis. Synthesis uses `exaggeration=0.35` and `cfg_weight=0.5`; there is no default voice.
+Stop if the endpoint check fails. Confirm `italy-narrator` appears in `/voices` before synthesis. Synthesis uses `exaggeration=0.35` and `cfg_weight=0.5`; `narrate.py` is fixed to `italy-narrator`. Do not change the voice until Johan approves it.
 
 ## Record and render
 
