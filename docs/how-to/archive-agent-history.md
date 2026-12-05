@@ -4,7 +4,7 @@ After a turn, Nemo checks the size of the active transcript when the seat goes i
 
 ## Rotate on demand
 
-Command-enabled Nemo Control can call `archive_history` for another idle agent with an open native session. This uses the same checkpoint and recovery checks without waiting for the size threshold or idle interval.
+Command-enabled Nemo Control can call `archive_history` for another idle agent with a saved conversation. Claude can rotate when no writer is open, while Codex requires an open session so Nemo can verify that the writer stopped. The operation uses the same checkpoint and recovery checks without waiting for the size threshold or idle interval.
 
 ## Steps
 
@@ -23,7 +23,7 @@ The archive paths are guidance, not an operating-system security boundary: Nemo 
 
 - **No safe checkpoint:** the call is a no-op and leaves the transcript intact. Retry only after the provider has produced a qualifying checkpoint.
 - **Target is active or has pending work:** wait for it to become idle before calling the tool.
-- **Provider cannot expose or resume its native transcript:** Nemo refuses rotation rather than guessing a split point.
+- **Provider cannot expose or resume its native transcript:** Nemo refuses rotation rather than guessing a split point. Codex also requires an open session to verify that its writer stopped.
 - **Recovery journal or transcript validation fails:** Nemo stops the operation and leaves files for diagnosis; do not delete archive or recovery files manually.
 
 **Verification status:** fixture tests and live Codex and Claude checks verified rotation, same-session resume, and archive readback.

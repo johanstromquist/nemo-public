@@ -953,7 +953,8 @@ export class NemoRunner {
     this.assertArchiveLifecycleAvailable(agent.id);
     this.assertArchivable(agent);
     const runtime = this.runtimes[agent.provider];
-    if (!runtime.hasLiveSession(agent.id)) throw new Error("Transcript rotation requires an idle open native session.");
+    // An idle Claude transcript can be safe to rotate after its child has exited; the saved ID is reopened after verification.
+    if (!runtime.hasLiveSession(agent.id) && agent.provider !== "claude") throw new Error("Transcript rotation requires an idle open native session.");
     if (!runtime.transcriptPath) throw new Error(`${agent.provider} does not expose a native transcript path for rotation.`);
     if (!agent.providerConversationId) throw new Error("Transcript rotation requires a saved native conversation id.");
 

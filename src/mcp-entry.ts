@@ -54,7 +54,7 @@ server.tool("read_agent_history", "Read the newest available page of your own or
   { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false }, async ({ agentId: targetId, cursor }) => {
     return serviceResponse(() => callLocalService(endpoint, token, agentId, "read_agent_history", { agentId: targetId, cursor }));
 });
-server.tool("archive_history", "Archive records before a provider checkpoint for one idle agent conversation. Nemo Control only; the native session is stopped and resumed without replaying a turn. Returns archived and retained byte counts; no safe checkpoint is a no-op.", { agentId: z.string() }, { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: false }, async ({ agentId: targetId }) => {
+server.tool("archive_history", "Archive records before a provider checkpoint for one idle agent conversation. Nemo Control only; the native session is stopped and resumed without replaying a turn. Claude can rotate a saved session without an open writer; Codex requires an open session to verify its writer stopped. Returns archived and retained byte counts; no safe checkpoint is a no-op.", { agentId: z.string() }, { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: false }, async ({ agentId: targetId }) => {
   return serviceResponse(() => callLocalService(endpoint, token, agentId, "archive_history", { agentId: targetId }));
 });
 server.tool("resurrect_agent", "Resume a permitted stopped seat in its saved conversation without replaying old messages", { agentId: z.string() }, { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false }, async ({ agentId: targetId }) => {
