@@ -88,7 +88,7 @@ test("Codex reports probe errors and still attempts explicit sign-in after accou
   } finally { await runtime.close(); await rm(dataDirectory, { recursive: true, force: true }); }
 });
 
-test("Codex allows two minutes for app-server initialization", async t => {
+test("Codex allows five minutes for app-server initialization", async t => {
   const dataDirectory = await mkdtemp(path.join(os.tmpdir(), "nemo-codex-login-timeout-"));
   t.mock.timers.enable({ apis: ["setTimeout"] });
   let initializeSent!: () => void;
@@ -104,7 +104,7 @@ test("Codex allows two minutes for app-server initialization", async t => {
   let completed = false;
   const status = runtime.accountStatus().finally(() => { completed = true; });
   await initializing;
-  t.mock.timers.tick(119_999);
+  t.mock.timers.tick(299_999);
   await new Promise<void>(resolve => setImmediate(resolve));
   assert.equal(completed, false);
   t.mock.timers.tick(1);

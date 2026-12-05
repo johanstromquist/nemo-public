@@ -15,6 +15,7 @@ import type { ProviderModelCatalog } from "../types.js";
 import { claudeDocumentInputBlock } from "./native-message.js";
 import { renderToolCallUpdate } from "../tool-call.js";
 import { claudeTranscriptPath, readClaudeHistoryPage, type NativeHistoryPage } from "./history.js";
+import { ProviderStartFailureError, STARTUP_TIMEOUT_MS } from "../supervision/start-breaker.js";
 
 const unavailablePlan: ProviderPlanStatus = { available: false, reason: "Claude print-mode stream did not report account limits.", status: null, utilizationPercent: null, updatedAt: null, windows: [] };
 
@@ -45,6 +46,7 @@ interface ClaudeSession {
   pending: Map<string, ClaudePendingTurn>;
   toolUseOwners: Map<string, ClaudePendingTurn[]>;
   status: ProviderSessionStatus;
+  ready: boolean;
   onStatusChange?: ((status: "idle" | "working") => void) | undefined;
   onModelChange?: ((model: string) => void) | undefined;
 }
@@ -177,9 +179,14 @@ export class ClaudeRuntime implements RuntimeAdapter {
     if (options.roleInstruction?.trim()) args.push("--append-system-prompt", options.roleInstruction.trim());
     args.push(...(options.permissionProfile === "command" ? ["--dangerously-skip-permissions"] : ["--permission-mode", "dontAsk"]));
     if (options.conversationId) args.push("--resume", options.conversationId);
-    const child = this.dependencies.spawn({ executable, args, cwd: options.workspace });
+    let child: ChildProcess;
+    try { child = this.dependencies.spawn({ executable, args, cwd: options.workspace }); }
+    catch (error) {
+      const failure = providerFailure(error, new StderrTail(), "Claude provider diagnostics");
+      throw new ProviderStartFailureError(failure.message, { cause: error });
+    }
     const session: ClaudeSession = { child, options, launchedEffort: options.effort, stderr: new StderrTail(), buffer: "", conversationId: options.conversationId ?? "",
-      reportedModel: null, plan: unavailablePlan, pending: new Map(), toolUseOwners: new Map(), status: null };
+      reportedModel: null, plan: unavailablePlan, pending: new Map(), toolUseOwners: new Map(), status: null, ready: false };
     this.active.set(options.agentId, session);
     child.stdout?.setEncoding("utf8"); child.stderr?.setEncoding("utf8");
     child.stdout?.on("data", (chunk: string) => {
@@ -192,8 +199,8 @@ export class ClaudeRuntime implements RuntimeAdapter {
       }
     });
     child.stderr?.on("data", (chunk: Buffer | string) => session.stderr.append(chunk));
-    child.once("error", error => this.failSession(options.agentId, session, error));
-    child.once("close", code => this.failSession(options.agentId, session, new Error(`Claude turn failed (${code ?? 1})`)));
+    child.once("error", error => this.failSession(options.agentId, session, error, !session.ready));
+    child.once("close", code => this.failSession(options.agentId, session, new Error(`Claude turn failed (${code ?? 1})`), !session.ready && code !== null && code !== 0));
     return session;
   }
 
@@ -205,7 +212,8 @@ export class ClaudeRuntime implements RuntimeAdapter {
     const completion = new Promise<TurnResult>((res, rej) => { resolve = res; reject = rej; }); void completion.catch(() => {});
     const ack = new Promise<void>((res, rej) => { acknowledge = res; rejectAck = rej; });
     const pending: ClaudePendingTurn = { id, output: "", usage: null, turnId: randomUUID(), resolve, reject, acknowledge, rejectAck,
-      ackTimer: setTimeout(() => rejectAck(new Error("Claude did not acknowledge the streamed user message.")), 30_000), onText, onToolCall, onModel };
+      // The first acknowledgement can be delayed by a cold CLI start or machine scanning.
+      ackTimer: setTimeout(() => rejectAck(new Error(`Claude did not acknowledge the streamed user message within ${STARTUP_TIMEOUT_MS / 1000} seconds.`)), STARTUP_TIMEOUT_MS), onText, onToolCall, onModel };
     session.pending.set(id, pending);
     const content: Exclude<MessageContentParam, string> = [];
     if (text) content.push({ type: "text", text });
@@ -245,6 +253,7 @@ export class ClaudeRuntime implements RuntimeAdapter {
       const acknowledged = session.pending.get(event.uuid);
       if (acknowledged) {
         clearTimeout(acknowledged.ackTimer);
+        session.ready = true;
         acknowledged.acknowledge();
         this.setStatus(session, "working");
       }
@@ -354,9 +363,12 @@ export class ClaudeRuntime implements RuntimeAdapter {
     clearTimeout(pending.ackTimer); pending.rejectAck(error); pending.reject(error);
   }
 
-  private failSession(agentId: string, session: ClaudeSession, error: Error): void {
+  private failSession(agentId: string, session: ClaudeSession, error: Error, explicitStartFailure = false): void {
     const pending = [...session.pending.values()];
-    for (const turn of pending) this.rejectPending(turn, providerFailure(error, session.stderr, "Claude provider diagnostics"));
+    const failure = providerFailure(error, session.stderr, "Claude provider diagnostics");
+    const beforeReady = explicitStartFailure && !session.ready && pending.length > 0;
+    const reported = beforeReady ? new ProviderStartFailureError(failure.message, { cause: error }) : failure;
+    for (const turn of pending) this.rejectPending(turn, reported);
     this.removePendingTurns(session, pending);
     this.setStatus(session, "idle");
     if (this.active.get(agentId) === session) this.active.delete(agentId);

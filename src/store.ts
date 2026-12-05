@@ -153,6 +153,24 @@ export class AgentStore {
     return (this.db.prepare("SELECT setting_value FROM app_settings WHERE setting_key = 'project_root'").get() as { setting_value: string } | undefined)?.setting_value;
   }
 
+  getStartFailureCounts(): Record<string, number> {
+    const value = (this.db.prepare("SELECT setting_value FROM app_settings WHERE setting_key = 'start_failure_counts'").get() as { setting_value: string } | undefined)?.setting_value;
+    if (!value) return {};
+    try {
+      const parsed: unknown = JSON.parse(value);
+      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return {};
+      return Object.fromEntries(Object.entries(parsed).filter((entry): entry is [string, number] =>
+        typeof entry[0] === "string" && Number.isInteger(entry[1]) && Number(entry[1]) > 0));
+    } catch { return {}; }
+  }
+
+  setStartFailureCounts(counts: Record<string, number>): void {
+    const currentAgentIds = new Set(this.listAgents().map(agent => agent.id));
+    const activeCounts = Object.fromEntries(Object.entries(counts).filter(([agentId, count]) => currentAgentIds.has(agentId) && count > 0));
+    this.db.prepare("INSERT INTO app_settings (setting_key, setting_value) VALUES ('start_failure_counts', ?) ON CONFLICT(setting_key) DO UPDATE SET setting_value = excluded.setting_value")
+      .run(JSON.stringify(activeCounts));
+  }
+
   setProjectRoot(workspace: string): void {
     const root = workspace.trim();
     if (!root) throw new Error("Project root is required.");

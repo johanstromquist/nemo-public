@@ -10,6 +10,7 @@ import { parseAntigravityInitModel } from "./reported-model.js";
 import { parseAntigravityModelCatalog } from "./model-catalog.js";
 import { readAntigravityHistoryPage, antigravityTranscriptPath } from "./history.js";
 import { codexDocumentInputSuffix } from "./native-message.js";
+import { ProviderStartFailureError, STARTUP_TIMEOUT_MS } from "../supervision/start-breaker.js";
 
 interface AntigravityEvent { type?: string; [key: string]: unknown; }
 interface AntigravityProcess {
@@ -135,13 +136,29 @@ export class AntigravityRuntime implements RuntimeAdapter {
     onText?: (text: string) => void, onToolCall?: (tool: ToolCallUpdate) => void, onModel?: (model: string) => void): Promise<void> {
     let processState: AntigravityProcess | undefined;
     let accepted = false;
-    const fail = (error: Error): void => {
-      if (!accepted) rejectAccept(error);
-      reject(error);
+    let startupTimedOut = false;
+    let spawnAttempted = false;
+    let startupTimer: NodeJS.Timeout | undefined;
+    const fail = (error: Error, explicitStartFailure = false): void => {
+      clearTimeout(startupTimer);
+      const failure = explicitStartFailure && !startupTimedOut
+        ? new ProviderStartFailureError(providerFailure(error, processState?.stderr ?? new StderrTail()).message, { cause: error })
+        : error;
+      if (!accepted) rejectAccept(failure);
+      reject(failure);
     };
+    const markAccepted = (): void => { accepted = true; clearTimeout(startupTimer); };
+    // Let cold provider startup finish before timing out, and never count this timeout as an explicit start failure.
+    startupTimer = setTimeout(() => {
+      startupTimedOut = true;
+      fail(new Error(`Antigravity did not initialize a session within ${STARTUP_TIMEOUT_MS / 1000} seconds.`));
+      if (processState) void stopProcessTree(processState.child).catch(() => {});
+    }, STARTUP_TIMEOUT_MS);
     try {
       const executable = await this.dependencies.findExecutable();
+      if (startupTimedOut) return;
       await mkdir(options.privateConfigRoot, { recursive: true });
+      if (startupTimedOut) return;
       const args = ["--output-format", "stream-json"];
       if (options.model) args.push("--model", options.model);
       if (options.effort) args.push("--effort", options.effort);
@@ -149,6 +166,7 @@ export class AntigravityRuntime implements RuntimeAdapter {
       if (options.permissionProfile === "command") args.push("--dangerously-skip-permissions");
       else args.push("--sandbox", "--mode", "plan");
       args.push(`--print=${prompt}`);
+      spawnAttempted = true;
       const child = this.dependencies.spawn({ executable, args, cwd: options.workspace });
       this.children.add(child);
       const stderr = new StderrTail();
@@ -157,19 +175,20 @@ export class AntigravityRuntime implements RuntimeAdapter {
       child.stderr?.on("data", chunk => stderr.append(chunk as Buffer));
       child.stdout?.setEncoding("utf8");
       child.stdout?.on("data", chunk => {
-        try { this.consumeOutput(typeof chunk === "string" ? chunk : chunk.toString("utf8"), processState!, session, accept, () => { accepted = true; }, onText, onToolCall, onModel); }
+        try { this.consumeOutput(typeof chunk === "string" ? chunk : chunk.toString("utf8"), processState!, session, accept, markAccepted, onText, onToolCall, onModel); }
         catch (error) { fail(error instanceof Error ? error : new Error(String(error))); void stopProcessTree(child).catch(() => {}); }
       });
       child.stdin?.end();
-      child.once("error", error => fail(providerFailure(error, stderr)));
+      child.once("error", error => fail(providerFailure(error, stderr), !accepted));
       child.once("close", (code, signal) => {
         this.children.delete(child);
         delete session.process;
         const state = processState!;
-        void this.finishProcess(options, session, state, code, signal, accept, () => { accepted = true; }, resolve, fail, onModel);
+        void this.finishProcess(options, session, state, code, signal, accept, markAccepted, () => accepted, resolve,
+          (error, explicitStartFailure) => fail(error, explicitStartFailure), onModel);
       });
     } catch (error) {
-      fail(providerFailure(error, processState?.stderr ?? new StderrTail()));
+      fail(providerFailure(error, processState?.stderr ?? new StderrTail()), spawnAttempted && !accepted);
     }
   }
 
@@ -224,14 +243,17 @@ export class AntigravityRuntime implements RuntimeAdapter {
   }
 
   private async finishProcess(options: TurnOptions, session: AntigravitySession, state: AntigravityProcess, code: number | null, signal: NodeJS.Signals | null,
-    accept: (id: string) => void, markAccepted: () => void, resolve: (value: TurnResult) => void, fail: (error: Error) => void,
+    accept: (id: string) => void, markAccepted: () => void, hasAccepted: () => boolean, resolve: (value: TurnResult) => void,
+    fail: (error: Error, explicitStartFailure?: boolean) => void,
     onModel?: (model: string) => void): Promise<void> {
     try {
       if (state.outputBuffer.trim()) this.consumeEvent(state.outputBuffer, state, session, accept, markAccepted, undefined, undefined, onModel);
       const result = state.result;
       if (code !== 0 || !result || stringField(result.status)?.toLowerCase() !== "success") {
         const diagnostic = typeof result?.error === "string" ? result.error : state.stderr.diagnostic() || `Antigravity exited with code ${code ?? signal ?? "unknown"}.`;
-        throw providerFailure(new Error(diagnostic), state.stderr);
+        const error = providerFailure(new Error(diagnostic), state.stderr);
+        fail(error, code !== null && code !== 0 && !hasAccepted());
+        return;
       }
       const usage = antigravityUsage(result.usage);
       const conversationId = typeof result.conversation_id === "string" ? result.conversation_id : state.conversationId;

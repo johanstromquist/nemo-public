@@ -28,6 +28,7 @@ import { visibleAttachmentMessageText } from "./provider/history.js";
 import { turnFailureText } from "./conversation-timeline.js";
 import { TeamIdleMonitor } from "./supervision/team-idle-monitor.js";
 import { DefiniteEpisodeDeliveryError } from "./supervision/episode-gate.js";
+import { MAX_CONSECUTIVE_START_FAILURES, ProviderStartFailureError, START_BREAKER_OPEN_MESSAGE, StartCircuitBreaker } from "./supervision/start-breaker.js";
 
 const seatIdentity = {
   master: "You are Nemo Control. Coordinate work across teams, assign it through team leads, and report progress and decisions to the user.",
@@ -78,6 +79,7 @@ export class NemoRunner {
   private readonly onTurn?: NemoRunnerOptions["onTurn"];
   private readonly onError?: NemoRunnerOptions["onError"];
   private readonly prepareConfig: typeof prepareRuntimeConfig;
+  private readonly startBreaker: StartCircuitBreaker;
   private readonly tokens = new Map<string, string>();
   private readonly startupRetries = new Set<string>();
   private readonly startupTurns = new Map<string, Promise<TurnResult>>();
@@ -113,6 +115,9 @@ export class NemoRunner {
     this.onError = options.onError;
     this.prepareConfig = options.prepareRuntimeConfig ?? prepareRuntimeConfig;
     this.store = new AgentStore(path.join(this.data, "nemo.sqlite"));
+    const agentIds = new Set(this.store.listAgents().map(agent => agent.id));
+    const savedStartFailures = Object.fromEntries(Object.entries(this.store.getStartFailureCounts()).filter(([agentId]) => agentIds.has(agentId)));
+    this.startBreaker = new StartCircuitBreaker(savedStartFailures, counts => this.store.setStartFailureCounts(counts));
     this.ipc = new LocalIpcServer(this.store);
     this.runtimes = { ...createRuntimeRegistry({ dataDirectory: this.data }), ...options.runtimes };
     this.teamIdleMonitor = new TeamIdleMonitor({ store: this.store, isSeatActive: agent => this.isSeatActiveForSupervision(agent),
@@ -156,6 +161,13 @@ export class NemoRunner {
     for (const agent of this.store.listAgents()) {
       if (agent.status === "finished") continue;
       this.tokenFor(agent.id);
+      if (this.startBreaker.isOpen(agent.id)) {
+        // Keep a persisted open breaker closed across process restarts; user input explicitly clears it.
+        this.lastErrors.set(agent.id, START_BREAKER_OPEN_MESSAGE);
+        if (agent.status !== "idle") this.store.updateAgent(agent.id, { status: "idle" });
+        this.store.notifyAgentChanged(agent.id);
+        continue;
+      }
       if (!agent.modelOverride) {
         const configuredModel = configuredModelForAgent(agent, this.store.getRoleDefinition(agent.assignedRole));
         if (agent.model !== configuredModel) this.store.updateAgentModel(agent.id, configuredModel);
@@ -259,13 +271,14 @@ export class NemoRunner {
     const text = prompt.trim();
     if (!text && attachmentIds.length === 0) throw new Error("Message text or an attachment is required.");
     if (text.length > MAX_MESSAGE_LENGTH) throw new Error("Message exceeds the local service size limit.");
-    this.lastErrors.delete(agentId);
     const attachments = this.store.chatAttachmentsForAgent(agentId, attachmentIds);
     if (attachments.length !== attachmentIds.length) throw new Error("One or more attachments are already being sent or are unavailable for this agent.");
     enforceAttachmentBatch(attachments, agent.provider);
     if (!providerMetadata(agent.provider)?.documents?.nativePdf && attachments.some(item => item.mediaType === "application/pdf" && !item.extractedText?.trim())) {
       throw new Error(`Can’t extract text from this PDF for ${providerMetadata(agent.provider)?.displayName ?? agent.provider}. Attach the relevant pages as PNG or JPEG.`);
     }
+    this.resetStartBreaker(agentId);
+    this.lastErrors.delete(agentId);
     const { entry } = await this.submitNativeInput(agent, text, { attachments });
     return entry;
   }
@@ -394,6 +407,7 @@ export class NemoRunner {
 
         this.store.switchAgentRuntime(agentId, to, targetModel, null, plan.modelOverride === true);
         const switched = this.store.getAgent(agentId)!;
+        this.resetStartBreaker(agentId);
         await this.startSeat(switched, true);
         const result = this.store.getAgent(agentId)!;
         if (!result.providerConversationId) throw new Error(`${to} did not report a native session id for the switched agent.`);
@@ -730,6 +744,13 @@ export class NemoRunner {
   }
 
   private startSeat(agent: AgentRecord, allowDuringTransition = false): Promise<TurnResult> {
+    if (this.startBreaker.isOpen(agent.id)) {
+      this.lastErrors.set(agent.id, START_BREAKER_OPEN_MESSAGE);
+      const current = this.store.getAgent(agent.id);
+      if (current && current.status !== "idle" && current.status !== "finished") this.store.updateAgent(agent.id, { status: "idle" });
+      this.store.notifyAgentChanged(agent.id);
+      return Promise.reject(new Error(START_BREAKER_OPEN_MESSAGE));
+    }
     this.startupRetries.delete(agent.id);
     const startup = this.submitNativeInput(agent, startupPrompt, { allowDuringTransition }).then(({ submission }) => submission.completion);
     this.startupTurns.set(agent.id, startup);
@@ -754,13 +775,14 @@ export class NemoRunner {
       if (this.startupRetries.has(agent.id)) await this.startSeat(agent);
       await this.startupTurns.get(agent.id);
       if (this.runtimeSwitching.has(agent.id) || this.blockedSubmissions.has(agent.id) || this.archivingAgents.has(agent.id)) throw new Error("This Nemo agent is changing runtime state.");
+      this.resetStartBreaker(agent.id);
       const { submission } = await this.submitNativeInput(agent, prompt);
       release();
       return await submission.completion;
     } catch (error) {
       const current = this.store.getAgent(agent.id);
       const failure = error instanceof Error ? error : new Error(String(error));
-      this.lastErrors.set(agent.id, safeDiagnostic(failure.message));
+      this.lastErrors.set(agent.id, this.startBreaker.isOpen(agent.id) ? START_BREAKER_OPEN_MESSAGE : safeDiagnostic(failure.message));
       if (current && current.status !== "finished" && (this.nativeTurnCounts.get(agent.id) ?? 0) === 0 && !this.runtimes[current.provider].hasLiveSession(agent.id)) {
         this.store.updateAgent(agent.id, { status: "idle" });
       }
@@ -778,13 +800,20 @@ export class NemoRunner {
         providerReportedState = true;
         this.applyProviderStatus(agent.id, value);
       }, model => this.store.updateAgent(agent.id, { reportedModel: model }), recovery => this.recordCodexHistoryReset(agent.id, recovery));
+      this.startBreaker.recordSuccess(agent.id);
       // A legacy "working" flag is only a hint. If the provider has no active
       // session or cannot report its state, do not leave a ghost active row.
       if (status) providerReportedState = true;
       if (status) this.applyProviderStatus(agent.id, status);
       else if (!providerReportedState) this.applyProviderStatus(agent.id, "idle");
     } catch (error) {
-      if (error instanceof Error) this.lastErrors.set(agent.id, safeDiagnostic(error.message));
+      // Providers mark only spawn errors and non-zero exits before session acceptance; timeouts and turn failures do not count.
+      if (error instanceof ProviderStartFailureError) {
+        const failures = this.startBreaker.recordFailure(agent.id);
+        this.lastErrors.set(agent.id, failures >= MAX_CONSECUTIVE_START_FAILURES
+          ? START_BREAKER_OPEN_MESSAGE : safeDiagnostic(error.message));
+      } else if (error instanceof Error) this.lastErrors.set(agent.id, safeDiagnostic(error.message));
+      this.store.notifyAgentChanged(agent.id);
       const current = this.store.getAgent(agent.id);
       if (current && current.status !== "finished" && !providerReportedState) {
         this.store.updateAgent(agent.id, { status: "idle" });
@@ -806,6 +835,7 @@ export class NemoRunner {
       const current = this.store.getAgent(agent.id);
       if (!current) throw new Error("Nemo agent was removed before its turn started.");
       if (current.status === "finished") throw new Error("This Nemo agent is stopped.");
+      if (this.startBreaker.isOpen(current.id)) throw new Error(START_BREAKER_OPEN_MESSAGE);
       const prompt = text.trim();
       if (!prompt && !options.attachments?.length) throw new Error("Message text or an attachment is required.");
       if (prompt.length > MAX_MESSAGE_LENGTH) throw new Error("Message exceeds the local service size limit.");
@@ -838,6 +868,7 @@ export class NemoRunner {
           const liveId = this.recordLiveToolCall(current.id, clientMessageId, tool);
           liveEntryIds.add(liveId);
         }, clientMessageId, prepared.items, turnOptions);
+        this.startBreaker.recordSuccess(current.id);
       } catch (error) {
         await Promise.all(prepared.cleanupPaths.map(file => rm(file, { force: true })));
         if (!submitAttempted || error instanceof NativeMessageSubmissionRejectedError) {
@@ -860,6 +891,18 @@ export class NemoRunner {
       });
       this.trackNativeCompletion(current, submission.completion, liveEntryIds, clientMessageId, prepared.cleanupPaths);
       return { submission, entry };
+    } catch (error) {
+      if (error instanceof ProviderStartFailureError) {
+        const failures = this.startBreaker.recordFailure(agent.id);
+        this.lastErrors.set(agent.id, failures >= MAX_CONSECUTIVE_START_FAILURES
+          ? START_BREAKER_OPEN_MESSAGE : safeDiagnostic(error.message));
+        const current = this.store.getAgent(agent.id);
+        if (current && current.status !== "finished" && !this.runtimes[current.provider].hasLiveSession(agent.id)) {
+          this.store.updateAgent(agent.id, { status: "idle" });
+        }
+        this.store.notifyAgentChanged(agent.id);
+      }
+      throw error;
     } finally { this.decrementCount(this.pendingNativeInputs, agent.id); }
   }
 
@@ -923,6 +966,7 @@ export class NemoRunner {
       if (agent.status !== "finished" || this.startupTurns.has(agentId) || this.runtimes[agent.provider].hasLiveSession(agentId)) {
         throw new Error("Only a stopped Nemo agent can be resurrected.");
       }
+      this.resetStartBreaker(agentId);
       this.store.updateAgent(agentId, { status: "idle", finishedReason: null, reportedModel: null });
       void this.startSeat(agent, true).catch(error => this.onError?.(agent, error instanceof Error ? error : new Error(String(error))));
       return this.store.getAgent(agentId)!;
@@ -1186,6 +1230,12 @@ export class NemoRunner {
 
   private incrementCount(counts: Map<string, number>, agentId: string): void {
     counts.set(agentId, (counts.get(agentId) ?? 0) + 1);
+  }
+
+  private resetStartBreaker(agentId: string): void {
+    this.startBreaker.reset(agentId);
+    this.lastErrors.delete(agentId);
+    this.store.notifyAgentChanged(agentId);
   }
 
   private decrementCount(counts: Map<string, number>, agentId: string): void {
