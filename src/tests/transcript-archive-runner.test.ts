@@ -81,6 +81,72 @@ test("Nemo Control rotates only an idle live session and resumes the same conver
   }
 });
 
+test("Nemo Control rotates an idle Claude transcript without an open writer and resumes the saved session", async () => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "nemo-archive-idle-claude-"));
+  const data = path.join(root, "data");
+  const workspace = path.join(root, "workspace");
+  const transcript = path.join(root, "provider-session.jsonl");
+  await mkdir(workspace);
+  const rows = [
+    { type: "user", uuid: "old", message: { content: [{ type: "text", text: "archived" }] } },
+    { type: "system", subtype: "compact_boundary", compactMetadata: { preservedMessages: { allUuids: ["checkpoint"] } } },
+    { type: "assistant", uuid: "checkpoint", isCompactSummary: true, parentUuid: "checkpoint" },
+    { type: "assistant", uuid: "new", message: { content: [{ type: "text", text: "retained" }] } },
+  ];
+  await writeFile(transcript, `${rows.map(row => JSON.stringify(row)).join("\n")}\n`);
+  const runtime = createRuntime(transcript);
+  const emptyConfig = { mcpConfigPath: "", hookConfigPath: "", mcpServerPath: "", guardHookPath: "", ipcEndpoint: "", agentToken: "",
+    privateConfigRoot: "", guardEvidencePath: "", codexGuardStatePath: "" };
+  const runner = new NemoRunner({ dataDirectory: data, runtimes: { claude: runtime }, prepareRuntimeConfig: async () => emptyConfig });
+  try {
+    const master = runner.store.createAgent({ id: "master", name: "Nemo Control", provider: "claude", role: "master", teamId: null,
+      workspace, providerConversationId: null, permissionProfile: "command" });
+    const agent = runner.store.createAgent({ id: "worker", name: "Worker", provider: "claude", role: "worker", teamId: null,
+      workspace, providerConversationId: "same-native-session", permissionProfile: "command" });
+    runner.store.updateAgent(master.id, { status: "finished" });
+    runner.store.updateAgent(agent.id, { status: "finished" });
+    await runner.start();
+    runner.store.updateAgent(agent.id, { status: "idle" });
+    assert.equal(runtime.hasLiveSession(agent.id), false);
+
+    const token = runner.ipc.registerAgent(master.id);
+    runner.store.updateAgent(agent.id, { status: "working" });
+    await assert.rejects(callLocalService(runner.endpoint, token, master.id, "archive_history", { agentId: agent.id }), /Only an idle agent/);
+    assert.equal(runtime.stops, 0);
+    assert.equal(runtime.opens, 0);
+
+    runner.store.updateAgent(agent.id, { status: "idle" });
+    const result = await callLocalService(runner.endpoint, token, master.id, "archive_history", { agentId: agent.id }) as { rotated: boolean; archivedBytes: number; retainedBytes: number };
+    assert.equal(result.rotated, true);
+    assert.ok(result.archivedBytes > 0);
+    assert.equal(runtime.stops, 0, "Claude stop is a no-op when no writer is open");
+    assert.equal(runtime.opens, 1);
+    assert.deepEqual(runtime.openedConversationIds, ["same-native-session"]);
+    assert.equal(runner.store.getAgent(agent.id)?.providerConversationId, "same-native-session");
+
+    runtime.submitMessage = async (_agentId, _text, _onToolCall, clientMessageId) => {
+      runtime.submissions++;
+      return {
+        clientMessageId: clientMessageId ?? "test-client-message",
+        nativeSessionId: "same-native-session",
+        completion: Promise.resolve({ turnId: "continued-turn", conversationId: "same-native-session", text: "continued", usage: null, exitCode: 0,
+          plan: { available: false, reason: "not reported", status: null, utilizationPercent: null, updatedAt: null, windows: [] },
+          guardEvidence: { evaluations: 0, denials: 0, failures: 0 } }),
+      };
+    };
+    const savedAgent = runner.store.getAgent(agent.id)!;
+    const turn = await runner.runAgent(savedAgent, "continue after archive");
+    assert.equal(turn.text, "continued");
+    assert.equal(runtime.submissions, 1);
+    assert.equal(runtime.opens, 1, "the next turn uses the resumed same-ID session");
+    assert.equal(runner.store.getAgent(agent.id)?.providerConversationId, "same-native-session");
+    assert.ok(result.archivedBytes + result.retainedBytes > 0);
+  } finally {
+    await runner.close();
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
 test("oversized history rotates only after the seat stays idle", { timeout: 5000 }, async () => {
   const root = await mkdtemp(path.join(os.tmpdir(), "nemo-auto-archive-"));
   const transcript = path.join(root, "session.jsonl");
@@ -189,7 +255,7 @@ function createRuntime(transcriptPath: string): RuntimeAdapter & { stops: number
       return "idle";
     },
     async submitMessage(..._args: Parameters<NonNullable<RuntimeAdapter["submitMessage"]>>): ReturnType<NonNullable<RuntimeAdapter["submitMessage"]>> { runtime.submissions++; throw new Error("Archive resume must not submit a provider message."); },
-    async stop(agentId: string): Promise<void> { runtime.stops++; sessions.delete(agentId); await runtime.afterStop?.(); },
+    async stop(agentId: string): Promise<void> { if (!sessions.has(agentId)) return; runtime.stops++; sessions.delete(agentId); await runtime.afterStop?.(); },
     hasLiveSession(agentId: string): boolean { return sessions.has(agentId); },
     async transcriptPath(): Promise<string> { runtime.pathCalls++; return transcriptPath; },
     async close(): Promise<void> { sessions.clear(); },
