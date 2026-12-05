@@ -46,6 +46,19 @@ server.tool("send_message", "Send a direct message to a permitted agent through 
   { recipientId: z.string(), text: z.string(), expectsResult: z.boolean().optional() }, { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false }, async ({ recipientId, text, expectsResult }) => {
   return serviceResponse(() => callLocalService(endpoint, token, agentId, "send_message", { recipientId, text, expectsResult }));
 });
+server.tool("schedule_prompt", "Schedule one prompt for a permitted agent. Provide exactly one delaySeconds or intervalSeconds, each from 1 second to one year; delivery is checked on the 30-second supervision sweep. When targetAgentId is omitted, the calling agent is targeted. Only command-enabled agents may schedule prompts.",
+  { prompt: z.string().min(1), delaySeconds: z.number().int().positive().max(31_536_000).optional(), intervalSeconds: z.number().int().positive().max(31_536_000).optional(), targetAgentId: z.string().min(1).optional() },
+  { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false }, async params => {
+    return serviceResponse(() => callLocalService(endpoint, token, agentId, "schedule_prompt", params));
+  });
+server.tool("list_scheduled_prompts", "List scheduled prompts created by the calling Nemo agent", {},
+  { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false }, async () => {
+    return serviceResponse(() => callLocalService(endpoint, token, agentId, "list_scheduled_prompts"));
+  });
+server.tool("cancel_scheduled_prompt", "Cancel a scheduled prompt created by the calling Nemo agent", { id: z.string().min(1) },
+  { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: false }, async ({ id }) => {
+    return serviceResponse(() => callLocalService(endpoint, token, agentId, "cancel_scheduled_prompt", { id }));
+  });
 server.tool("list_messages", "List one bounded page of messages visible to the calling agent; pass nextCursor to continue", { cursor: z.number().int().nonnegative().optional() }, { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false }, async ({ cursor }) => {
   return serviceResponse(() => callLocalService(endpoint, token, agentId, "list_messages", cursor === undefined ? {} : { cursor }));
 });

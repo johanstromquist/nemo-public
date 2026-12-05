@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import type { AgentRecord, TeamRecord } from "../types.js";
 import type { AgentStore } from "../store.js";
-import { DefiniteEpisodeDeliveryError, EpisodeNotificationGate } from "./episode-gate.js";
+import { DefiniteDeliveryError, EpisodeNotificationGate } from "./episode-gate.js";
 
 const TEAM_IDLE_MONITOR_KEY = "team-all-idle";
 const SWEEP_INTERVAL_MS = 30_000;
@@ -19,6 +19,7 @@ export interface TeamIdleMonitorOptions {
   store: Pick<AgentStore, "listTeamsWithMembers" | "listAgents" | "getSupervisionEpisode" | "saveSupervisionEpisode">;
   isSeatActive: (agent: AgentRecord) => boolean;
   deliver: (message: string) => void | Promise<void>;
+  afterSweep?: () => void | Promise<void>;
   now?: () => number;
   intervalMs?: number;
   onError?: (error: unknown) => void;
@@ -59,7 +60,7 @@ export class TeamIdleMonitor {
     this.stopped = false;
     this.timer = setInterval(() => { void this.sweep().catch(error => this.onError?.(error)); }, this.intervalMs);
     this.timer.unref();
-    void this.sweep().catch(error => this.onError?.(error));
+    void this.sweep(false).catch(error => this.onError?.(error));
   }
 
   async stop(): Promise<void> {
@@ -69,27 +70,31 @@ export class TeamIdleMonitor {
     await this.activeSweep?.catch(() => undefined);
   }
 
-  async sweep(): Promise<void> {
+  async sweep(includeScheduledPrompts = true): Promise<void> {
     if (this.stopped || this.sweeping) return;
     this.sweeping = true;
-    const pending = this.performSweep();
+    const pending = this.performSweep(includeScheduledPrompts);
     this.activeSweep = pending;
     try { await pending; }
     finally { this.sweeping = false; if (this.activeSweep === pending) this.activeSweep = null; }
   }
 
-  private async performSweep(): Promise<void> {
-    const snapshots = teamActivitySnapshot(this.options.store.listTeamsWithMembers(), this.options.store.listAgents(), this.options.isSeatActive);
-    for (const team of snapshots) {
-      if (this.stopped) return;
-      const reservation = this.gate.observe(TEAM_IDLE_MONITOR_KEY, team.id, team.active, team.fingerprint);
-      if (!reservation) continue;
-      const message = `Team “${team.name}” is all idle. Lead: ${team.leadName ?? "none"}. Members: ${team.memberNames.length ? team.memberNames.join(", ") : "none"}. Check with the lead on next steps.`;
-      try { await this.options.deliver(message); }
-      catch (error) {
-        if (error instanceof DefiniteEpisodeDeliveryError) this.gate.rollback(reservation);
-        throw error;
+  private async performSweep(includeScheduledPrompts: boolean): Promise<void> {
+    try {
+      const snapshots = teamActivitySnapshot(this.options.store.listTeamsWithMembers(), this.options.store.listAgents(), this.options.isSeatActive);
+      for (const team of snapshots) {
+        if (this.stopped) return;
+        const reservation = this.gate.observe(TEAM_IDLE_MONITOR_KEY, team.id, team.active, team.fingerprint);
+        if (!reservation) continue;
+        const message = `Team “${team.name}” is all idle. Lead: ${team.leadName ?? "none"}. Members: ${team.memberNames.length ? team.memberNames.join(", ") : "none"}. Check with the lead on next steps.`;
+        try { await this.options.deliver(message); }
+        catch (error) {
+          if (error instanceof DefiniteDeliveryError) this.gate.rollback(reservation);
+          throw error;
+        }
       }
+    } finally {
+      if (includeScheduledPrompts) await this.options.afterSweep?.();
     }
   }
 }

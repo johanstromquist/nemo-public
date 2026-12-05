@@ -185,6 +185,38 @@ export class LocalIpcServer {
       }
       return await this.sendMessage(agentId, recipientId, requireString(params.text, "Message text"), expectsResult);
     }
+    if (method === "schedule_prompt") {
+      const caller = this.requireAgent(agentId);
+      this.requireCommandAccess(agentId);
+      const hasDelay = params.delaySeconds !== undefined;
+      const hasInterval = params.intervalSeconds !== undefined;
+      if (hasDelay === hasInterval) throw new Error("Provide exactly one of delaySeconds or intervalSeconds.");
+      const secondsValue = hasDelay ? params.delaySeconds : params.intervalSeconds;
+      if (typeof secondsValue !== "number" || !Number.isSafeInteger(secondsValue) || secondsValue < 1 || secondsValue > 31_536_000) {
+        throw new Error("Schedule seconds must be a positive integer no greater than one year.");
+      }
+      const prompt = requireString(params.prompt, "Prompt");
+      if (prompt.length > 1_000_000) throw new Error("Prompt exceeds the local service size limit.");
+      const targetId = params.targetAgentId === undefined ? caller.id : requireString(params.targetAgentId, "Target agent id");
+      const target = this.requireAgent(targetId);
+      if (target.status === "finished") throw new Error("Resurrect the target agent before scheduling a prompt.");
+      if (target.id !== caller.id) this.authorizeMessage(caller.id, target.id);
+      const now = Date.now();
+      const intervalMs = hasInterval ? secondsValue * 1000 : null;
+      return this.store.createScheduledPrompt({ id: randomUUID(), targetAgentId: target.id, createdByAgentId: caller.id, prompt,
+        scheduleKind: hasInterval ? "interval" : "once", intervalMs, nextRunAt: now + secondsValue * 1000, createdAt: now });
+    }
+    if (method === "list_scheduled_prompts") {
+      this.requireAgent(agentId);
+      return this.store.listScheduledPrompts(agentId);
+    }
+    if (method === "cancel_scheduled_prompt") {
+      this.requireCommandAccess(agentId);
+      const id = requireString(params.id, "Scheduled prompt id");
+      const prompt = this.store.cancelScheduledPrompt(agentId, id);
+      if (!prompt) throw new Error("Scheduled prompt was not found or is not owned by this agent.");
+      return prompt;
+    }
     if (method === "list_messages") {
       const cursor = params.cursor === undefined ? 0 : params.cursor;
       if (!Number.isSafeInteger(cursor) || typeof cursor !== "number" || cursor < 0) throw new Error("Message cursor must be a non-negative integer.");

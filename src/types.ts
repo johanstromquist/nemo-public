@@ -47,6 +47,22 @@ export interface MessageRecord {
   createdAt: string;
   attachments?: ChatAttachmentSummary[];
 }
+
+export interface ScheduledPromptRecord {
+  id: string;
+  targetAgentId: string;
+  createdByAgentId: string;
+  prompt: string;
+  scheduleKind: "once" | "interval";
+  intervalMs: number | null;
+  nextRunAt: number;
+  enabled: boolean;
+  cancelled: boolean;
+  lastRunAt: number | null;
+  lastError: string | null;
+  consecutiveFailures: number;
+  createdAt: number;
+}
 /** Durable, body-free lookup state for resolving one delivery in its recipient's native history. */
 export interface NativeMessageLocator {
   id: number;

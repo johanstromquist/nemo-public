@@ -136,6 +136,64 @@ The caller and recipient must be related by Nemo's parent/team messaging rules. 
 
 Call with `{"recipientId":"<worker-id>","text":"Research the migration options.","expectsResult":true}` from that worker's team lead.
 
+## `schedule_prompt`
+
+### Inputs
+
+- `prompt` (string): nonblank prompt, up to the local service size limit.
+- Exactly one of `delaySeconds` (one-shot) or `intervalSeconds` (recurring): positive integer from 1 second to one year.
+- `targetAgentId` (optional string): permitted recipient. Defaults to the calling agent.
+
+Only command-enabled agents may create schedules. A caller may target itself or an agent it may message. Finished targets must be resurrected first.
+
+### Result
+
+Returns the stored schedule, including its ID, target, next due time and current failure state. The scheduled text is sent through the target provider as native input on the first 30-second supervision sweep at or after its due time. Due input is claimed before submission so an interrupted request is not automatically replayed.
+
+### Errors
+
+Supplying both or neither schedule interval, an invalid interval, blank or oversized text, an unauthorized target, or a finished target returns an MCP error. A one-shot schedule retries only after a failure that confirms the provider did not accept the input and is disabled after three consecutive definite failures. Nemo Control receives a notice when that limit is reached.
+
+### Example
+
+Call with `{"prompt":"Check the build status.","delaySeconds":300}` to send a one-shot prompt to yourself in about five minutes.
+
+## `list_scheduled_prompts`
+
+### Inputs
+
+No inputs.
+
+### Result
+
+Returns schedules created by the calling agent, including disabled schedules and their last error when present.
+
+### Errors
+
+A failed local-service request returns an MCP error.
+
+### Example
+
+Call with `{}` to list your schedules.
+
+## `cancel_scheduled_prompt`
+
+### Inputs
+
+- `id` (string): ID of a schedule created by the calling agent.
+
+### Result
+
+Returns the schedule with `enabled` set to false. A due prompt already claimed for delivery may still complete, but cancellation prevents a definite rejection from scheduling another attempt.
+
+### Errors
+
+An unknown schedule or one created by another agent returns an MCP error. Read-only agents cannot cancel schedules.
+
+### Example
+
+Call with `{"id":"<schedule-id>"}` to cancel one of your schedules.
+
 ## `list_messages`
 
 ### Inputs

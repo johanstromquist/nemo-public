@@ -24,10 +24,10 @@ export interface EpisodeReservation {
 }
 
 /** Identifies a delivery failure that confirms the recipient did not accept the notice. */
-export class DefiniteEpisodeDeliveryError extends Error {
+export class DefiniteDeliveryError extends Error {
   constructor(message: string) {
     super(message);
-    this.name = "DefiniteEpisodeDeliveryError";
+    this.name = "DefiniteDeliveryError";
   }
 }
 

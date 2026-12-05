@@ -5,7 +5,7 @@ import os from "node:os";
 import path from "node:path";
 import { AgentStore } from "../store.js";
 import { NemoRunner } from "../runner.js";
-import { DefiniteEpisodeDeliveryError, EpisodeNotificationGate } from "../supervision/episode-gate.js";
+import { DefiniteDeliveryError, EpisodeNotificationGate } from "../supervision/episode-gate.js";
 import { TeamIdleMonitor, teamActivitySnapshot } from "../supervision/team-idle-monitor.js";
 import { NativeMessageSubmissionRejectedError } from "../provider/native-message.js";
 import type { RuntimeAdapter, TurnOptions, TurnResult } from "../types.js";
@@ -52,7 +52,7 @@ test("overlapping sweeps do not double-notify and definite delivery failure can 
   const monitor = createMonitor(fixture.store, () => now, async () => {
     calls++;
     if (hold) await deliveryHold;
-    else if (failNext) { failNext = false; throw new DefiniteEpisodeDeliveryError("definite delivery failure"); }
+    else if (failNext) { failNext = false; throw new DefiniteDeliveryError("definite delivery failure"); }
   });
   try {
     await monitor.sweep();

@@ -148,6 +148,23 @@ export function initializeStoreSchema(db: Database.Database): void {
       revision INTEGER NOT NULL DEFAULT 1,
       PRIMARY KEY (monitor_key, scope_id)
     );
+    CREATE TABLE IF NOT EXISTS scheduled_prompts (
+      id TEXT PRIMARY KEY,
+      target_agent_id TEXT NOT NULL REFERENCES agents(id) ON DELETE CASCADE,
+      created_by_agent_id TEXT NOT NULL REFERENCES agents(id) ON DELETE CASCADE,
+      prompt TEXT NOT NULL,
+      schedule_kind TEXT NOT NULL CHECK (schedule_kind IN ('once', 'interval')),
+      interval_ms INTEGER CHECK ((schedule_kind = 'once' AND interval_ms IS NULL) OR (schedule_kind = 'interval' AND interval_ms IS NOT NULL AND interval_ms > 0)),
+      next_run_at INTEGER NOT NULL,
+      enabled INTEGER NOT NULL DEFAULT 1 CHECK (enabled IN (0, 1)),
+      cancelled INTEGER NOT NULL DEFAULT 0 CHECK (cancelled IN (0, 1)),
+      last_run_at INTEGER,
+      last_error TEXT,
+      consecutive_failures INTEGER NOT NULL DEFAULT 0,
+      created_at INTEGER NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS scheduled_prompts_due_idx ON scheduled_prompts(enabled, next_run_at);
+    CREATE INDEX IF NOT EXISTS scheduled_prompts_owner_idx ON scheduled_prompts(created_by_agent_id, created_at, id);
     CREATE TABLE IF NOT EXISTS chat_attachments (
       id TEXT PRIMARY KEY,
       agent_id TEXT NOT NULL REFERENCES agents(id) ON DELETE CASCADE,

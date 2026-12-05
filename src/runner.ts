@@ -27,8 +27,9 @@ import { NativeMessageSubmissionRejectedError } from "./provider/native-message.
 import { visibleAttachmentMessageText } from "./provider/history.js";
 import { turnFailureText } from "./conversation-timeline.js";
 import { TeamIdleMonitor } from "./supervision/team-idle-monitor.js";
-import { DefiniteEpisodeDeliveryError } from "./supervision/episode-gate.js";
+import { DefiniteDeliveryError } from "./supervision/episode-gate.js";
 import { MAX_CONSECUTIVE_START_FAILURES, ProviderStartFailureError, START_BREAKER_OPEN_MESSAGE, StartCircuitBreaker } from "./supervision/start-breaker.js";
+import { ScheduledPromptScheduler } from "./supervision/scheduled-prompts.js";
 
 const seatIdentity = {
   master: "You are Nemo Control. Coordinate work across teams, assign it through team leads, and report progress and decisions to the user.",
@@ -99,6 +100,7 @@ export class NemoRunner {
   private readonly modelCatalogListeners = new Set<() => void>();
   private readonly lastErrors = new Map<string, string>();
   private readonly liveConversationEntries = new Map<string, Map<string, ConversationEntry>>();
+  private readonly scheduledPromptScheduler: ScheduledPromptScheduler;
   private readonly teamIdleMonitor: TeamIdleMonitor;
   private readonly usageByProvider: Record<Provider, TokenUsage | null> = Object.fromEntries(RUNTIME_PROVIDER_IDS.map(provider => [provider, null])) as Record<Provider, TokenUsage | null>;
   private readonly plansByProvider: Record<Provider, ProviderPlanStatus> = Object.fromEntries(RUNTIME_PROVIDER_IDS.map(provider =>
@@ -120,8 +122,12 @@ export class NemoRunner {
     this.startBreaker = new StartCircuitBreaker(savedStartFailures, counts => this.store.setStartFailureCounts(counts));
     this.ipc = new LocalIpcServer(this.store);
     this.runtimes = { ...createRuntimeRegistry({ dataDirectory: this.data }), ...options.runtimes };
+    this.scheduledPromptScheduler = new ScheduledPromptScheduler({ store: this.store,
+      deliverSystemNotice: (targetAgentId, message) => this.deliverSystemNotice(targetAgentId, message),
+      onError: error => { const master = this.store.getMaster(); if (master) this.onError?.(master, error instanceof Error ? error : new Error(String(error))); } });
     this.teamIdleMonitor = new TeamIdleMonitor({ store: this.store, isSeatActive: agent => this.isSeatActiveForSupervision(agent),
       deliver: message => this.deliverSystemNotice(this.store.getMaster()?.id, message),
+      afterSweep: () => this.scheduledPromptScheduler.tick(),
       onError: error => { const master = this.store.getMaster(); if (master) this.onError?.(master, error instanceof Error ? error : new Error(String(error))); } });
     this.ipc.onAgentSpawned = agent => {
       void this.startSeat(agent).catch(error => this.onError?.(agent, error instanceof Error ? error : new Error(String(error))));
@@ -824,14 +830,18 @@ export class NemoRunner {
   }
 
   private async submitNativeInput(agent: AgentRecord, text: string,
-    options: { expectsResultFrom?: string; delivery?: { id: string; senderId: string; recipientId: string }; allowDuringTransition?: boolean; attachments?: ChatAttachmentInput[] } = {}): Promise<{ submission: NativeMessageSubmission; entry: ConversationEntry }> {
-    this.ensureStarted();
-    if ((this.runtimeSwitching.has(agent.id) || this.blockedSubmissions.has(agent.id) || this.archivingAgents.has(agent.id)) && !options.allowDuringTransition) {
-      throw new Error("This Nemo agent is changing runtime state.");
-    }
-    this.cancelArchiveCheck(agent.id);
-    this.incrementCount(this.pendingNativeInputs, agent.id);
+    options: { expectsResultFrom?: string; delivery?: { id: string; senderId: string; recipientId: string }; allowDuringTransition?: boolean; attachments?: ChatAttachmentInput[] } = {},
+    systemNoticeDelivery = false): Promise<{ submission: NativeMessageSubmission; entry: ConversationEntry }> {
+    let submitAttempted = false;
+    let pendingCounted = false;
     try {
+      this.ensureStarted();
+      if ((this.runtimeSwitching.has(agent.id) || this.blockedSubmissions.has(agent.id) || this.archivingAgents.has(agent.id)) && !options.allowDuringTransition) {
+        throw new Error("This Nemo agent is changing runtime state.");
+      }
+      this.cancelArchiveCheck(agent.id);
+      this.incrementCount(this.pendingNativeInputs, agent.id);
+      pendingCounted = true;
       const current = this.store.getAgent(agent.id);
       if (!current) throw new Error("Nemo agent was removed before its turn started.");
       if (current.status === "finished") throw new Error("This Nemo agent is stopped.");
@@ -857,7 +867,6 @@ export class NemoRunner {
       const liveEntryIds = new Set<string>();
       if (attachmentIds.length) this.store.reserveChatAttachments(current.id, attachmentIds, clientMessageId);
       let prepared: { items: ChatAttachmentInput[]; cleanupPaths: string[] } = { items: [], cleanupPaths: [] };
-      let submitAttempted = false;
       let submission: NativeMessageSubmission;
       try {
         prepared = await this.prepareProviderAttachments(current.provider, options.attachments ?? []);
@@ -902,8 +911,11 @@ export class NemoRunner {
         }
         this.store.notifyAgentChanged(agent.id);
       }
+      if (systemNoticeDelivery && (!submitAttempted || error instanceof NativeMessageSubmissionRejectedError)) {
+        throw new DefiniteDeliveryError(error instanceof Error ? error.message : String(error));
+      }
       throw error;
-    } finally { this.decrementCount(this.pendingNativeInputs, agent.id); }
+    } finally { if (pendingCounted) this.decrementCount(this.pendingNativeInputs, agent.id); }
   }
 
   private setLiveEntry(agentId: string, key: string, entry: ConversationEntry): void {
@@ -1137,6 +1149,7 @@ export class NemoRunner {
   async close(): Promise<void> {
     if (this.closing) return;
     this.closing = true;
+    this.scheduledPromptScheduler.stop();
     await this.teamIdleMonitor.stop();
     for (const agentId of this.archiveChecks.keys()) this.cancelArchiveCheck(agentId);
     const failures: unknown[] = [];
@@ -1171,11 +1184,7 @@ export class NemoRunner {
   private async deliverSystemNotice(targetAgentId: string | undefined, message: string): Promise<void> {
     const target = targetAgentId ? this.store.getAgent(targetAgentId) : undefined;
     if (!target || target.status === "finished") return;
-    try { await this.submitNativeInput(target, message); }
-    catch (error) {
-      if (error instanceof NativeMessageSubmissionRejectedError) throw new DefiniteEpisodeDeliveryError(error.message);
-      throw error;
-    }
+    await this.submitNativeInput(target, message, {}, true);
   }
 
   private async runtimeSwitchPlan(agent: AgentRecord, to: Provider, ownsSwitchLock = false, selectedModel?: string | null): Promise<Record<string, unknown>> {

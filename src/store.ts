@@ -4,7 +4,7 @@ import type Database from "better-sqlite3";
 const DatabaseRuntime = loadBetterSqlite(() => createRequire(import.meta.url)("better-sqlite3") as typeof Database);
 import { mkdirSync } from "node:fs";
 import path from "node:path";
-import type { AgentRecord, AgentRole, ArtifactRecord, ChatAttachmentInput, ChatAttachmentSummary, ConversationNotice, NativeMessageLocator, NativeSessionReference, Provider, RoleDefinition, RoleKind, TeamRecord } from "./types.js";
+import type { AgentRecord, AgentRole, ArtifactRecord, ChatAttachmentInput, ChatAttachmentSummary, ConversationNotice, NativeMessageLocator, NativeSessionReference, Provider, RoleDefinition, RoleKind, ScheduledPromptRecord, TeamRecord } from "./types.js";
 import { canAssignRoleToAgent, effortForRole, modelForRole } from "./roles.js";
 import { RUNTIME_PROVIDER_IDS } from "./provider/metadata.js";
 import { initializeStoreSchema } from "./store-schema.js";
@@ -314,6 +314,62 @@ export class AgentStore {
         revision = supervision_episodes.revision + 1`)
       .run({ ...episode, active: Number(episode.active) });
     return this.getSupervisionEpisode(episode.monitorKey, episode.scopeId)!;
+  }
+
+  createScheduledPrompt(prompt: Pick<ScheduledPromptRecord, "id" | "targetAgentId" | "createdByAgentId" | "prompt" | "scheduleKind" | "intervalMs" | "nextRunAt"> & { createdAt?: number }): ScheduledPromptRecord {
+    this.db.prepare(`INSERT INTO scheduled_prompts
+      (id, target_agent_id, created_by_agent_id, prompt, schedule_kind, interval_ms, next_run_at, enabled, created_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?)`)
+      .run(prompt.id, prompt.targetAgentId, prompt.createdByAgentId, prompt.prompt, prompt.scheduleKind, prompt.intervalMs,
+        prompt.nextRunAt, prompt.createdAt ?? Date.now());
+    return this.getScheduledPrompt(prompt.id)!;
+  }
+
+  listScheduledPrompts(createdByAgentId: string): ScheduledPromptRecord[] {
+    return (this.db.prepare(`SELECT * FROM scheduled_prompts WHERE created_by_agent_id = ? ORDER BY created_at, id`)
+      .all(createdByAgentId) as ScheduledPromptRow[]).map(scheduledPromptFromRow);
+  }
+
+  getDueScheduledPrompts(now: number, limit = 100): ScheduledPromptRecord[] {
+    return (this.db.prepare(`SELECT * FROM scheduled_prompts WHERE enabled = 1 AND next_run_at <= ? ORDER BY next_run_at, id LIMIT ?`)
+      .all(now, Math.max(1, Math.min(100, Math.floor(limit)))) as ScheduledPromptRow[]).map(scheduledPromptFromRow);
+  }
+
+  claimScheduledPrompt(id: string, now: number): boolean {
+    return this.db.prepare(`UPDATE scheduled_prompts SET enabled = CASE schedule_kind WHEN 'once' THEN 0 ELSE 1 END,
+      next_run_at = CASE WHEN schedule_kind = 'interval' THEN ? + interval_ms ELSE next_run_at END, last_run_at = ?
+      WHERE id = ? AND enabled = 1 AND next_run_at <= ?`)
+      .run(now, now, id, now).changes === 1;
+  }
+
+  completeScheduledPrompt(id: string): void {
+    this.db.prepare("UPDATE scheduled_prompts SET last_error = NULL, consecutive_failures = 0 WHERE id = ?").run(id);
+  }
+
+  failScheduledPrompt(id: string, error: string, now: number, definite: boolean, retryDelayMs: number, failureLimit: number): ScheduledPromptRecord | undefined {
+    const prompt = this.getScheduledPrompt(id);
+    if (!prompt) return undefined;
+    const failures = definite ? prompt.consecutiveFailures + 1 : 0;
+    const disabled = definite && failures >= failureLimit;
+    const retryOneShot = definite && !disabled && !prompt.cancelled && prompt.scheduleKind === "once";
+    this.db.prepare(`UPDATE scheduled_prompts SET last_error = ?, consecutive_failures = ?,
+      enabled = CASE WHEN cancelled = 1 THEN 0 WHEN ? THEN 0 WHEN ? THEN 1 ELSE enabled END,
+      next_run_at = CASE WHEN ? THEN ? ELSE next_run_at END
+      WHERE id = ?`)
+      .run(error, failures, Number(disabled), Number(retryOneShot), Number(retryOneShot), now + retryDelayMs, id);
+    return this.getScheduledPrompt(id);
+  }
+
+  cancelScheduledPrompt(createdByAgentId: string, id: string): ScheduledPromptRecord | undefined {
+    this.db.prepare("UPDATE scheduled_prompts SET enabled = 0, cancelled = 1 WHERE id = ? AND created_by_agent_id = ?").run(id, createdByAgentId);
+    const row = this.db.prepare("SELECT * FROM scheduled_prompts WHERE id = ? AND created_by_agent_id = ?")
+      .get(id, createdByAgentId) as ScheduledPromptRow | undefined;
+    return row ? scheduledPromptFromRow(row) : undefined;
+  }
+
+  private getScheduledPrompt(id: string): ScheduledPromptRecord | undefined {
+    const row = this.db.prepare("SELECT * FROM scheduled_prompts WHERE id = ?").get(id) as ScheduledPromptRow | undefined;
+    return row ? scheduledPromptFromRow(row) : undefined;
   }
 
   listVisibleAgents(agentId: string): AgentRecord[] {
@@ -673,6 +729,16 @@ interface NativeMessageLocatorRow { id: number; message_id: string; sender_id: s
   history_scan_cursor: string | null; history_record_cursor: string | null; history_located: number; }
 interface NativeSessionReferenceRow { id: number; agent_id: string; provider: Provider; session_id: string; workspace: string; created_at: string; }
 interface ConversationNoticeRow { agent_id: string; session_id: string; text: string; created_at: string; }
+interface ScheduledPromptRow {
+  id: string; target_agent_id: string; created_by_agent_id: string; prompt: string; schedule_kind: ScheduledPromptRecord["scheduleKind"];
+  interval_ms: number | null; next_run_at: number; enabled: number; cancelled: number; last_run_at: number | null; last_error: string | null;
+  consecutive_failures: number; created_at: number;
+}
+function scheduledPromptFromRow(row: ScheduledPromptRow): ScheduledPromptRecord {
+  return { id: row.id, targetAgentId: row.target_agent_id, createdByAgentId: row.created_by_agent_id, prompt: row.prompt,
+    scheduleKind: row.schedule_kind, intervalMs: row.interval_ms, nextRunAt: row.next_run_at, enabled: Boolean(row.enabled), cancelled: Boolean(row.cancelled),
+    lastRunAt: row.last_run_at, lastError: row.last_error, consecutiveFailures: row.consecutive_failures, createdAt: row.created_at };
+}
 interface ChatAttachmentRow { id: string; agent_id: string; name: string; media_type: string; kind: "image" | "document"; size_bytes: number; storage_path: string; extracted_text: string | null; page_count: number; }
 function chatAttachmentFromRow(row: ChatAttachmentRow): ChatAttachmentInput {
   return { id: row.id, agentId: row.agent_id, name: row.name, mediaType: row.media_type, kind: row.kind,
