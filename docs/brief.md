@@ -46,7 +46,7 @@ Use Node and TypeScript for one foreground local application, a small browser UI
 
 ### Default agent permissions
 
-Nemo starts each agent in its selected workspace. The default **Full access** permission lets agents run commands, edit files, build and test without approval prompts. The workspace is the starting directory. Provider processes use the Windows user’s filesystem and network access, subject to OS and organisation policy and the checks below.
+Nemo starts each agent in its selected workspace. The default **Full access** permission lets agents run commands, edit files, build and test without approval prompts. The workspace is the starting directory. Provider processes use the local user’s filesystem and network access, subject to OS and organisation policy and the checks below.
 
 - **Claude Code.** Use `--dangerously-skip-permissions`. Enable normal command and tool use.
 - **Codex.** Set `approvalPolicy: never` and `sandbox: danger-full-access` on thread start and resume. Use those same settings on Windows after verifying the hook works under the pinned app-server build. [Codex App Server source](https://github.com/openai/codex/tree/main/codex-rs/app-server)
