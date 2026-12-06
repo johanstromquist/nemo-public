@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { modelCatalogChoices, modelEffortChoices, modelForSelection } from "../dashboard-model-options.js";
+import { loadProviderModelCatalog, modelCatalogChoices, modelEffortChoices, modelForSelection } from "../dashboard-model-options.js";
 
 const claudeCatalog = {
   defaultModel: "claude-sonnet-5-5",
@@ -10,6 +10,25 @@ const claudeCatalog = {
     { value: "alias-without-id", displayName: "Unresolved alias" },
   ],
 };
+
+test("uninstalled provider returns an empty catalog without requesting provider models", async () => {
+  let requests = 0;
+  const catalog = await loadProviderModelCatalog("antigravity", false, async () => {
+    requests++;
+    return { defaultModel: null, models: [] };
+  });
+  assert.deepEqual(catalog, { defaultModel: null, models: [] });
+  assert.equal(requests, 0);
+});
+
+test("installed provider still loads its model catalog", async () => {
+  const expected = { defaultModel: "claude-sonnet-5-5", models: [] };
+  const catalog = await loadProviderModelCatalog("claude", true, async provider => {
+    assert.equal(provider, "claude");
+    return expected;
+  });
+  assert.equal(catalog, expected);
+});
 
 test("model catalog choices preserve order, resolve aliases, and retain saved models", () => {
   const result = modelCatalogChoices("claude", claudeCatalog, "sonnet", [{ value: "", label: "Provider default" }]);
