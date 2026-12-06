@@ -1,0 +1,37 @@
+WEBVTT
+
+00:00:02.500 --> 00:00:06.420
+Nemo Control supervises teams through system
+notices.
+
+00:00:07.440 --> 00:00:16.700
+When every active seat in a team finishes and
+goes idle, Nemo Control receives one notice
+naming the team, lead, and members.
+
+00:00:17.300 --> 00:00:21.200
+A cooldown and anti-flap protection prevent
+repeated alerts.
+
+00:00:22.060 --> 00:00:25.620
+Nemo Control checks with the lead about any
+remaining work.
+
+00:00:25.620 --> 00:00:37.600
+Scheduled prompts can wake Nemo Control for
+recurring reviews or one-time follow-ups, and
+alert Nemo Control if a schedule fails three
+times.
+
+00:00:38.440 --> 00:00:51.580
+New seats get five minutes to start; if a seat
+explicitly fails to start three times in a
+row, a circuit breaker stops automatic retries
+and shows a clear diagnostic until you retry
+manually.
+
+00:00:52.340 --> 00:01:03.840
+System notices go only to Nemo Control, never
+to every seat, so Nemo Control can follow up
+with team leads, run scheduled prompts, or
+surface issues to you.

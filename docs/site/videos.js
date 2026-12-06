@@ -12,6 +12,7 @@ const episodes = [
   "usage",
   "compaction",
   "archive",
+  "system-notices",
 ];
 
 for (const id of episodes) {
