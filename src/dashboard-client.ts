@@ -5,7 +5,7 @@ import { renderMarkdown } from "./markdown.js";
 import { harnessChipLabel } from "./harness.js";
 import { dashboardAgentDisplayName, permissionProfileLabel, providerPlanDisplay, resolveDisplayedModel, resolvePendingModel } from "./model-display.js";
 import { fullModelId, preselectedModels, setupSelectionsReady, type SetupChoiceConfirmations } from "./setup-wizard.js";
-import { modelCatalogChoices, modelForSelection, type ModelSelectChoice } from "./dashboard-model-options.js";
+import { loadProviderModelCatalog, modelCatalogChoices, modelForSelection, type ModelSelectChoice } from "./dashboard-model-options.js";
 import { ComposerDraftState } from "./composer-drafts.js";
 import { DashboardSettings } from "./dashboard-settings.js";
 import { rolesAvailableForAgent, modelForRole } from "./roles.js";
@@ -106,7 +106,8 @@ function defaultProjectWorkspace(): string {
 function loadModelCatalog(provider: Provider): Promise<ProviderModelCatalog> {
   const existing = modelCatalogs.get(provider);
   if (existing && existing.expiresAt > Date.now()) return existing.request;
-  const pending = request<ProviderModelCatalog>(`/api/models/${provider}`);
+  const pending = loadProviderModelCatalog(provider, setupStatus?.providers[provider].installed,
+    requestedProvider => request<ProviderModelCatalog>(`/api/models/${requestedProvider}`));
   const entry = { expiresAt: Date.now() + 60_000, request: pending };
   modelCatalogs.set(provider, entry);
   void pending.catch(() => { if (modelCatalogs.get(provider) === entry) modelCatalogs.delete(provider); });

@@ -6,6 +6,16 @@ export interface ModelSelectChoice {
   label: string;
 }
 
+/** Avoid a provider catalog request when setup has confirmed the provider is absent. */
+export async function loadProviderModelCatalog(
+  provider: Provider,
+  installed: boolean | undefined,
+  load: (provider: Provider) => Promise<ProviderModelCatalog>,
+): Promise<ProviderModelCatalog> {
+  if (installed === false) return { defaultModel: null, models: [] };
+  return load(provider);
+}
+
 export function modelForSelection(provider: Provider, catalog: ProviderModelCatalog, modelValue: string): ProviderModelCatalog["models"][number] | undefined {
   const selected = modelValue.trim() || catalog.defaultModel || "";
   return catalog.models.find(item => item.value === selected || item.resolvedModel === selected || fullModelId(provider, item) === selected);
