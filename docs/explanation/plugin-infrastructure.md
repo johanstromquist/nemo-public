@@ -12,7 +12,7 @@ Plugin helpers can affect the desktop user's files and network access. The initi
 
 The remote authorization core in `src/remote-access.ts` binds a request to a stored device key and owner subject, checks timestamp and signature before consuming its nonce, and rejects replayed or over-capacity nonces. SQLite stores device records, nonce expirations, and audit events. Audit paths contain only the URL pathname; query values are not persisted.
 
-This core layer does not itself expose a remote listener or enable remote access. The listener and desktop controls are separate integration work and must remain disabled until those controls are implemented.
+The dashboard exposes a dedicated ephemeral loopback listener only when remote access is enabled and a compiled remote-ingress plugin is registered. The listener requires its per-run bridge token and sends every request through core signature, replay, and desktop-only administration checks before route dispatch. Remote access remains off by default; local dashboard endpoints control enablement, disablement, kill, and device revocation.
 
 ## Trade-offs
 

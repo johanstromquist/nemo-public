@@ -36,14 +36,14 @@ export class PluginManager {
       const directory = path.join(this.dataDirectory, "plugins", plugin.id);
       await mkdir(directory, { recursive: true, mode: 0o700 });
       const configPath = path.join(directory, "config.json");
+      const ingress = remoteIngress ?? this.options.remoteIngress;
       const ctx: NemoPluginContext = {
         pluginId: plugin.id,
         config: {
           read: async () => { try { return JSON.parse(await readFile(configPath, "utf8")) as unknown; } catch (error) { if ((error as NodeJS.ErrnoException).code === "ENOENT") return {}; throw error; } },
           write: async value => { await writeFile(configPath, `${JSON.stringify(value, null, 2)}\n`, { mode: 0o600 }); },
         },
-        transport: plugin.capabilities?.remote_ingress && (remoteIngress ?? this.options.remoteIngress)
-          ? { remote_ingress: remoteIngress ?? this.options.remoteIngress } : {},
+        transport: plugin.capabilities?.remote_ingress && ingress ? { remote_ingress: ingress } : {},
         audit: { emit: event => this.options.audit?.(plugin.id, event.eventType, event.outcome, event.detail) },
       };
       await plugin.lifecycle.start(ctx);

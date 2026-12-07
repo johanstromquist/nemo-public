@@ -21,6 +21,7 @@ import { effortForRole } from "./roles.js";
 import { openExternalUrl } from "./open-browser.js";
 import { pickFolder } from "./pick-folder.js";
 import { CodexGuardUnavailableError } from "./provider/codex-project-guard.js";
+import { RemoteAccessSecurity, RemoteIngressListener } from "./remote-access.js";
 
 const MAX_REQUEST_BYTES = 256 * 1024;
 const here = path.dirname(fileURLToPath(import.meta.url));
@@ -58,6 +59,7 @@ export class NemoDashboard {
   private startingControl = false;
   private codexBrowserOpened = false;
   private codexBrowserError: string | undefined;
+  private remoteListener: RemoteIngressListener | null = null;
 
   constructor(private readonly runner: NemoRunner, private readonly portOverride?: number,
     private readonly startup?: { workspace: string; permissionProfile: "command" | "read-only"; prompt: string },
@@ -68,6 +70,7 @@ export class NemoDashboard {
       this.sockets.add(socket);
       socket.once("close", () => this.sockets.delete(socket));
     });
+    this.runner.setRemoteIngressShutdown(async () => { await this.remoteListener?.close(); this.remoteListener = null; });
   }
 
   /** Returns the loopback dashboard URL after the server has started. */
@@ -93,15 +96,43 @@ export class NemoDashboard {
     const address = this.server.address();
     if (!address || typeof address === "string") throw new Error("Nemo dashboard did not receive a TCP port.");
     this.portValue = address.port;
+    if (this.runner.store.remoteAccessEnabled() && this.runner.hasRemoteIngressPlugin) await this.startRemoteIngress();
   }
 
   /** Closes connected clients and releases state subscriptions and the listener. */
   async close(): Promise<void> {
+    await this.stopRemoteIngress();
     if (!this.server.listening) return;
     for (const socket of this.sockets) socket.destroy();
     await new Promise<void>((resolve, reject) => this.server.close(error => error ? reject(error) : resolve()));
     this.clearStateSubscriptions();
     this.portValue = null;
+  }
+
+  private async startRemoteIngress(): Promise<void> {
+    if (this.remoteListener || !this.runner.store.remoteAccessEnabled()) return;
+    if (!this.runner.hasRemoteIngressPlugin) throw new DashboardClientError(409, "No remote-ingress transport plugin is available.");
+    const listener = new RemoteIngressListener(this.runner.store, (request, response) => {
+      const host = `127.0.0.1:${this.portValue}`;
+      request.headers.host = host;
+      request.headers.origin = `http://${host}`;
+      request.headers["x-nemo-session"] = this.sessionToken;
+      void this.handle(request, response);
+    });
+    this.remoteListener = listener;
+    try {
+      const handle = await listener.listen();
+      await this.runner.startRemoteIngressPlugins(handle);
+      this.runner.setRemoteIngressShutdown(async () => { await listener.close(); if (this.remoteListener === listener) this.remoteListener = null; });
+    } catch (error) { await listener.close(); this.remoteListener = null; throw error; }
+  }
+
+  private async stopRemoteIngress(): Promise<void> {
+    const listener = this.remoteListener;
+    if (!listener) return;
+    await this.runner.stopRemoteIngressPlugins();
+    await listener.close();
+    this.remoteListener = null;
   }
 
   private subscribeState(listener: (state: DashboardState, changedAgentId?: string) => void): () => void {
@@ -269,6 +300,10 @@ export class NemoDashboard {
       }
       if (request.method === "GET" && url.pathname.startsWith("/vendor/three/")) { await this.serveThreeModule(url.pathname, response); return; }
       // GET /api/state returns the current agent, role, usage, plan, and diagnostic projection.
+      if (request.method === "GET" && url.pathname === "/api/remote/status") {
+        if (!this.isLocalHost(request.headers.host)) { this.fail(response, 403, "Local dashboard host required."); return; }
+        this.json(response, 200, { enabled: this.runner.store.remoteAccessEnabled(), listening: Boolean(this.remoteListener), devices: this.runner.store.listRemoteDevices().map(({ publicKey: _key, ...device }) => device) }); return;
+      }
       if (request.method === "GET" && url.pathname === "/api/state") {
         const modelInfo = await this.runner.providerModelDisplayInfo();
         this.json(response, 200, readDashboardState(this.runner.store, modelInfo.defaults, modelInfo.names, this.runner.dashboardLastErrors,
@@ -338,6 +373,17 @@ export class NemoDashboard {
       if (request.method === "POST") {
         if (!this.authorizedMutation(request)) { this.fail(response, 403, "Dashboard session check failed."); return; }
         const body = await readJsonBody(request);
+        if (url.pathname === "/api/remote/enable") {
+          this.runner.store.setRemoteAccessEnabled(true);
+          try { await this.startRemoteIngress(); } catch (error) { this.runner.store.setRemoteAccessEnabled(false); throw error; }
+          this.runner.store.recordRemoteAudit({ eventType: "remote-enable", method: "POST", pathname: url.pathname, outcome: "success" });
+          this.json(response, 200, { enabled: true, listening: Boolean(this.remoteListener) }); return;
+        }
+        if (url.pathname === "/api/remote/disable" || url.pathname === "/api/remote/kill") {
+          await this.stopRemoteIngress(); this.runner.store.setRemoteAccessEnabled(false);
+          this.runner.store.recordRemoteAudit({ eventType: url.pathname.endsWith("kill") ? "remote-kill" : "remote-disable", method: "POST", pathname: url.pathname, outcome: "success" });
+          this.json(response, 200, { enabled: false }); return;
+        }
         // POST /api/pick-folder opens the native picker and returns null when canceled.
         if (url.pathname === "/api/pick-folder") {
           try { this.json(response, 200, { workspace: await this.folderPicker() }); }
@@ -548,6 +594,15 @@ export class NemoDashboard {
           if (!this.runner.store.getAgent(agentId)) { this.fail(response, 404, "Nemo agent was not found."); return; }
           await this.runner.stopAgent(agentId); this.json(response, 200, { stopped: true }); return;
         }
+      }
+      const revokeRemoteDevice = /^\/api\/remote\/devices\/([^/]+)$/.exec(url.pathname);
+      if (request.method === "DELETE" && revokeRemoteDevice) {
+        if (!this.authorizedMutation(request)) { this.fail(response, 403, "Dashboard session check failed."); return; }
+        const deviceId = decodeURIComponent(revokeRemoteDevice[1]!);
+        const revoked = this.runner.store.revokeRemoteDevice(deviceId);
+        this.remoteListener?.disconnect(deviceId);
+        this.runner.store.recordRemoteAudit({ deviceId, eventType: "device-revoke", method: "DELETE", pathname: url.pathname, outcome: revoked ? "success" : "not-found" });
+        this.json(response, revoked ? 200 : 404, { revoked }); return;
       }
       const stagedAttachment = /^\/api\/agents\/([^/]+)\/attachments\/([0-9a-f-]{36})$/i.exec(url.pathname);
       if (request.method === "DELETE" && stagedAttachment) {

@@ -124,7 +124,7 @@ export class NemoRunner {
     this.prepareConfig = options.prepareRuntimeConfig ?? prepareRuntimeConfig;
     this.store = new AgentStore(path.join(this.data, "nemo.sqlite"));
     this.pluginManager = new PluginManager(this.data, options.plugins ?? [], { audit: (_pluginId, eventType, outcome, detail) => {
-      this.store.recordRemoteAudit({ eventType, method: "PLUGIN", pathname: "/api/remote/plugins", outcome, detail });
+      this.store.recordRemoteAudit({ eventType, method: "PLUGIN", pathname: "/api/remote/plugins", outcome, ...(detail ? { detail } : {}) });
     } });
     const agentIds = new Set(this.store.listAgents().map(agent => agent.id));
     const savedStartFailures = Object.fromEntries(Object.entries(this.store.getStartFailureCounts()).filter(([agentId]) => agentIds.has(agentId)));
@@ -164,6 +164,7 @@ export class NemoRunner {
   async startRemoteIngressPlugins(handle: import("./remote-access.js").RemoteIngressHandle): Promise<void> {
     if (this.store.remoteAccessEnabled()) await this.pluginManager.startEnabled(this.remoteIngressPluginIds, handle);
   }
+  async stopRemoteIngressPlugins(): Promise<void> { await this.pluginManager.stopAll(); }
 
   /** Recovers interrupted archive rotations, restores working sessions, and starts saved seats. */
   async start(): Promise<void> {
