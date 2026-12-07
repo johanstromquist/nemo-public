@@ -30,6 +30,8 @@ import { TeamIdleMonitor } from "./supervision/team-idle-monitor.js";
 import { DefiniteDeliveryError } from "./supervision/episode-gate.js";
 import { MAX_CONSECUTIVE_START_FAILURES, ProviderStartFailureError, START_BREAKER_OPEN_MESSAGE, StartCircuitBreaker } from "./supervision/start-breaker.js";
 import { ScheduledPromptScheduler } from "./supervision/scheduled-prompts.js";
+import { PluginManager } from "./plugins/manager.js";
+import type { NemoPlugin } from "./plugins/types.js";
 
 const seatIdentity = {
   master: "You are Nemo Control. Coordinate work across teams, assign it through team leads, and report progress and decisions to the user.",
@@ -65,6 +67,8 @@ export interface NemoRunnerOptions {
   prepareRuntimeConfig?: typeof prepareRuntimeConfig;
   archiveThresholdBytes?: Partial<Record<Provider, number>>;
   archiveIdleMs?: number;
+  /** Statically compiled first-party plugins; remote transport plugins are started only after desktop enablement. */
+  plugins?: readonly NemoPlugin[];
 }
 
 /** Owns Nemo agents, provider sessions, message delivery, and their persisted state. */
@@ -102,6 +106,8 @@ export class NemoRunner {
   private readonly liveConversationEntries = new Map<string, Map<string, ConversationEntry>>();
   private readonly scheduledPromptScheduler: ScheduledPromptScheduler;
   private readonly teamIdleMonitor: TeamIdleMonitor;
+  private readonly pluginManager: PluginManager;
+  private remoteIngressShutdown?: () => Promise<void>;
   private readonly usageByProvider: Record<Provider, TokenUsage | null> = Object.fromEntries(RUNTIME_PROVIDER_IDS.map(provider => [provider, null])) as Record<Provider, TokenUsage | null>;
   private readonly plansByProvider: Record<Provider, ProviderPlanStatus> = Object.fromEntries(RUNTIME_PROVIDER_IDS.map(provider =>
     [provider, unavailablePlan(providerMetadata(provider)?.usageUnavailableMessage ?? "Provider usage and plan status have not been reported in this run.")])) as Record<Provider, ProviderPlanStatus>;
@@ -117,6 +123,9 @@ export class NemoRunner {
     this.onError = options.onError;
     this.prepareConfig = options.prepareRuntimeConfig ?? prepareRuntimeConfig;
     this.store = new AgentStore(path.join(this.data, "nemo.sqlite"));
+    this.pluginManager = new PluginManager(this.data, options.plugins ?? [], { audit: (_pluginId, eventType, outcome, detail) => {
+      this.store.recordRemoteAudit({ eventType, method: "PLUGIN", pathname: "/api/remote/plugins", outcome, detail });
+    } });
     const agentIds = new Set(this.store.listAgents().map(agent => agent.id));
     const savedStartFailures = Object.fromEntries(Object.entries(this.store.getStartFailureCounts()).filter(([agentId]) => agentIds.has(agentId)));
     this.startBreaker = new StartCircuitBreaker(savedStartFailures, counts => this.store.setStartFailureCounts(counts));
@@ -148,6 +157,13 @@ export class NemoRunner {
   /** Local IPC endpoint passed to provider-owned tool configuration. */
   get endpoint(): string { return this.ipc.endpoint; }
   get chatAttachmentDirectory(): string { return path.resolve(this.data, "chat-attachments"); }
+
+  get hasRemoteIngressPlugin(): boolean { return this.pluginManager.hasCapability("remote_ingress"); }
+  get remoteIngressPluginIds(): string[] { return this.pluginManager.remoteIngressPluginIds; }
+  setRemoteIngressShutdown(shutdown: () => Promise<void>): void { this.remoteIngressShutdown = shutdown; }
+  async startRemoteIngressPlugins(handle: import("./remote-access.js").RemoteIngressHandle): Promise<void> {
+    if (this.store.remoteAccessEnabled()) await this.pluginManager.startEnabled(this.remoteIngressPluginIds, handle);
+  }
 
   /** Recovers interrupted archive rotations, restores working sessions, and starts saved seats. */
   async start(): Promise<void> {
@@ -1149,10 +1165,12 @@ export class NemoRunner {
   async close(): Promise<void> {
     if (this.closing) return;
     this.closing = true;
+    const failures: unknown[] = [];
     this.scheduledPromptScheduler.stop();
+    try { await this.pluginManager.stopAll(); } catch (error) { failures.push(error); }
+    try { await this.remoteIngressShutdown?.(); } catch (error) { failures.push(error); }
     await this.teamIdleMonitor.stop();
     for (const agentId of this.archiveChecks.keys()) this.cancelArchiveCheck(agentId);
-    const failures: unknown[] = [];
     const runtimeCloses = await Promise.allSettled(Object.values(this.runtimes).map(runtime => Promise.resolve().then(() => runtime.close())));
     for (const result of runtimeCloses) if (result.status === "rejected") failures.push(result.reason);
     const drains = await Promise.allSettled([...this.inFlight]);

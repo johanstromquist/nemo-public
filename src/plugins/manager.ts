@@ -24,7 +24,13 @@ export class PluginManager {
     }
   }
 
-  async startEnabled(enabledIds: readonly string[]): Promise<void> {
+  hasCapability(capability: "remote_ingress"): boolean {
+    return this.plugins.some(plugin => capability === "remote_ingress" && plugin.capabilities?.remote_ingress === true);
+  }
+
+  get remoteIngressPluginIds(): string[] { return this.plugins.filter(plugin => plugin.capabilities?.remote_ingress).map(plugin => plugin.id); }
+
+  async startEnabled(enabledIds: readonly string[], remoteIngress?: RemoteIngressHandle): Promise<void> {
     for (const plugin of this.plugins) {
       if (!enabledIds.includes(plugin.id)) continue;
       const directory = path.join(this.dataDirectory, "plugins", plugin.id);
@@ -36,7 +42,8 @@ export class PluginManager {
           read: async () => { try { return JSON.parse(await readFile(configPath, "utf8")) as unknown; } catch (error) { if ((error as NodeJS.ErrnoException).code === "ENOENT") return {}; throw error; } },
           write: async value => { await writeFile(configPath, `${JSON.stringify(value, null, 2)}\n`, { mode: 0o600 }); },
         },
-        transport: plugin.capabilities?.remote_ingress && this.options.remoteIngress ? { remote_ingress: this.options.remoteIngress } : {},
+        transport: plugin.capabilities?.remote_ingress && (remoteIngress ?? this.options.remoteIngress)
+          ? { remote_ingress: remoteIngress ?? this.options.remoteIngress } : {},
         audit: { emit: event => this.options.audit?.(plugin.id, event.eventType, event.outcome, event.detail) },
       };
       await plugin.lifecycle.start(ctx);
