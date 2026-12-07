@@ -12,6 +12,7 @@ COPY package.json package-lock.json ./
 RUN npm ci --omit=dev && npm cache clean --force
 
 FROM node:22.23.5-bookworm-slim
+LABEL org.opencontainers.image.source="https://github.com/johanstromquist/nemo-public"
 ENV NODE_ENV=production PORT=8080
 WORKDIR /app
 COPY --from=production-deps --chown=node:node /app/node_modules ./node_modules
