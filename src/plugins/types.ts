@@ -1,0 +1,28 @@
+import type { RemoteIngressHandle } from "../remote-access.js";
+
+export type PluginStatus = { state: "disabled" | "starting" | "connected" | "error"; detail?: string };
+
+/** Supplies a first-party plugin with its isolated config namespace and core-owned capabilities. */
+export interface NemoPluginContext {
+  readonly pluginId: string;
+  readonly config: { read(): Promise<unknown>; write(value: unknown): Promise<void> };
+  readonly transport: { remote_ingress?: RemoteIngressHandle };
+  readonly audit: { emit(event: { eventType: string; outcome: string; detail?: string }): void };
+}
+
+/** Describes a compiled first-party plugin; modules are never loaded dynamically from disk or network. */
+export interface NemoPlugin {
+  readonly id: string;
+  readonly capabilities?: { remote_ingress?: boolean; settings_panel?: SettingsPanelDescriptor };
+  readonly lifecycle: {
+    start(ctx: NemoPluginContext): Promise<void>;
+    stop(): Promise<void>;
+    status(): PluginStatus;
+  };
+}
+
+export interface SettingsPanelDescriptor {
+  readonly title: string;
+  readonly statusLabel?: string;
+  readonly actions?: readonly { id: string; label: string; endpoint: string }[];
+}
