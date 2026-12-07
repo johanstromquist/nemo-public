@@ -79,6 +79,36 @@ test("remote ingress verifies bridge signatures, blocks admin routes, and revoke
   } finally { await dashboard.close(); await runner.close(); await rm(root, { recursive: true, force: true }); }
 });
 
+test("runner close closes remote ingress before waiting for a plugin stop", async t => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "nemo-remote-close-order-"));
+  let bridge: { url: string; bridgeToken: string } | undefined;
+  let stopStarted!: () => void;
+  const stopStartedPromise = new Promise<void>(resolve => { stopStarted = resolve; });
+  let finishStop!: () => void;
+  const pendingStop = new Promise<void>(resolve => { finishStop = resolve; });
+  const plugin = { id: "pending-transport", capabilities: { remote_ingress: true }, lifecycle: {
+    start: async (ctx: import("../plugins/types.js").NemoPluginContext) => { bridge = ctx.transport.remote_ingress; },
+    stop: () => { stopStarted(); return pendingStop; }, status: () => ({ state: "connected" as const }),
+  } };
+  const runner = new NemoRunner({ dataDirectory: root, plugins: [plugin], runtimes: { antigravity: fakeRuntime("antigravity"), claude: fakeRuntime("claude"), codex: fakeRuntime("codex") } });
+  runner.store.setRemoteAccessEnabled(true);
+  const dashboard = new NemoDashboard(runner);
+  try {
+    await runner.start(); await dashboard.start();
+    assert.ok(bridge);
+    const closing = runner.close();
+    await stopStartedPromise;
+    await assert.rejects(fetch(new URL("api/state", bridge.url)));
+    finishStop();
+    await closing;
+  } finally {
+    finishStop();
+    await dashboard.close();
+    await runner.close().catch(() => undefined);
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
 test("dashboard honors NEMO_PORT and fails clearly when that port is occupied", async () => {
   const reservation = createServer();
   await new Promise<void>((resolve, reject) => {

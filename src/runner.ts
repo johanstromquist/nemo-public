@@ -1168,8 +1168,8 @@ export class NemoRunner {
     this.closing = true;
     const failures: unknown[] = [];
     this.scheduledPromptScheduler.stop();
-    try { await this.pluginManager.stopAll(); } catch (error) { failures.push(error); }
     try { await this.remoteIngressShutdown?.(); } catch (error) { failures.push(error); }
+    try { await this.pluginManager.stopAll(); } catch (error) { failures.push(error); }
     await this.teamIdleMonitor.stop();
     for (const agentId of this.archiveChecks.keys()) this.cancelArchiveCheck(agentId);
     const runtimeCloses = await Promise.allSettled(Object.values(this.runtimes).map(runtime => Promise.resolve().then(() => runtime.close())));
