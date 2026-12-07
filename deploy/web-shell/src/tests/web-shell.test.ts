@@ -10,6 +10,7 @@ import { isOverlayOrigin } from "../pairing.js";
 import { HeadscaleRestClient } from "../headscale.js";
 import { sessionIsValid } from "../session.js";
 import { createWebShellServer } from "../server.js";
+import { approvePairedDevice, assertionPayload, coseFromAttestation, openPasskeySession, publicKeyRequestOptions, registerPasskey } from "../browser-client.js";
 import type { HeadscaleNode, OidcTransaction, PairedNemo, WebSession, WebShellStore } from "../types.js";
 
 const issuer = "https://identity.example/tenant";
@@ -39,7 +40,7 @@ class MemoryStore implements WebShellStore {
   async saveNemo(nemo: PairedNemo): Promise<void> {
     const existing = this.nemos.get(nemo.id);
     if (existing && existing.ownerSub !== nemo.ownerSub) throw new Error("Nemo ID is already paired to another owner");
-    this.nemos.set(nemo.id, nemo);
+    this.nemos.set(nemo.id, { ...nemo, credentialIds: [...new Set([...(existing?.credentialIds ?? []), ...(nemo.credentialIds ?? [])])] });
   }
 }
 
@@ -238,38 +239,41 @@ test("landing page uses a restrictive CSP and owner-scoped Nemo list", async () 
     assert.deepEqual(body.nemos.map((nemo) => nemo.id), ["mine"]);
     const script = await fetch(`${app.origin}/app.js`);
     const js = await script.text();
-    assert.match(js, /indexedDB/);
+    assert.match(js, /registerPasskey/);
+    assert.doesNotMatch(js, /indexedDB|localStorage|sessionStorage/);
     assert.match(js, /serviceWorker\.register\('\/sw\.js'/);
     assert.doesNotMatch(js, /localStorage/);
     const worker = await fetch(`${app.origin}/sw.js`);
     assert.equal(worker.status, 200);
     assert.equal(worker.headers.get("service-worker-allowed"), "/");
-    assert.match(await worker.text(), /signNemoRequest/);
+    assert.match(await worker.text(), /requestPageSessionCredential/);
     const signer = await fetch(`${app.origin}/browser-client.js`);
     assert.equal(signer.status, 200);
   } finally { app.server.close(); }
 });
 
-test("paired dashboard injects its signer before app scripts and serves the browser module", async () => {
-  const app = await serve(async () => new Response("<!doctype html><html><head><script src=\"/dashboard-client.js\"></script></head><body></body></html>", {
+test("paired dashboard injects its page-memory session responder before app scripts", async () => {
+  const app = await serve(async () => new Response("<!doctype html><html><head><script nonce=\"abc123\" src=\"/dashboard-client.js\"></script></head><body></body></html>", {
     headers: { "content-type": "text/html; charset=utf-8", "content-security-policy": "default-src 'self'; script-src 'self' 'nonce-abc123'" },
   }));
   app.store.nemos.set("mine", { id: "mine", ownerSub: "account-1", label: "Mine", overlayOrigin: "https://100.100.1.2", online: true });
   try {
-    const response = await fetch(`${app.origin}/n/mine/`, { headers: { cookie: sessionCookie } });
+    const response = await fetch(`${app.origin}/n/mine/`, { headers: { cookie: sessionCookie, "x-nemo-remote-session": "S".repeat(43) } });
     const html = await response.text();
     assert.equal(response.status, 200);
+    assert.ok(html.indexOf("__nemoRemoteSessionCredential") < html.indexOf("/nemo-client.js?nemo=mine"));
     assert.ok(html.indexOf("/nemo-client.js?nemo=mine") < html.indexOf("/n/mine/dashboard-client.js"));
     assert.match(html, /nonce="abc123"/);
     const script = await fetch(`${app.origin}/nemo-client.js`);
     const javascript = await script.text();
     assert.equal(script.status, 200);
-    assert.match(javascript, /X-Nemo-Signature/);
+    assert.match(javascript, /X-Nemo-Remote-Session/);
     assert.match(javascript, /parseSseStream/);
+    assert.doesNotMatch(javascript, /indexedDB|localStorage|sessionStorage/);
   } finally { app.server.close(); }
 });
 
-test("enrollment and pairing use the account namespace and call the selected overlay node", async () => {
+test("enrollment and WebAuthn pairing use the account namespace and call the selected overlay node", async () => {
   const app = await serve();
   const node: HeadscaleNode = { id: "17", name: "desktop-one", online: true, ipAddresses: ["100.100.1.2"] };
   const headscale = { ensureUser: async (name: string) => { assert.match(name, /^u-[0-9a-f]{16}$/); return { id: "9" }; }, createPreAuthKey: async () => "secret", listNodes: async () => [node] };
@@ -289,15 +293,105 @@ test("enrollment and pairing use the account namespace and call the selected ove
     const enrollment = await fetch(`http://127.0.0.1:${address.port}/api/enrollment-keys`, { method: "POST", headers: { cookie: sessionCookie, origin: config.publicOrigin.origin } });
     assert.equal(enrollment.status, 201);
     assert.deepEqual(await enrollment.json(), { username: headscaleUser(issuer, "account-1"), key: "secret", expiresAt: new Date(301_000).toISOString(), reusable: false, tags: ["tag:nemo-node"] });
-    const unowned = await fetch(`http://127.0.0.1:${address.port}/api/pairings`, { method: "POST", headers: { cookie: sessionCookie, origin: config.publicOrigin.origin, "content-type": "application/json" }, body: JSON.stringify({ nodeId: "somebody-elses-node", pairingCode: "ABC12345", deviceLabel: "Phone", devicePublicKey: { kty: "EC", crv: "P-256", x: "x", y: "y" } }) });
+    const passkey = { credentialId: "A".repeat(43), cosePublicKey: "pQECAyYgASFYIQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA" };
+    const unowned = await fetch(`http://127.0.0.1:${address.port}/api/pairings`, { method: "POST", headers: { cookie: sessionCookie, origin: config.publicOrigin.origin, "content-type": "application/json" }, body: JSON.stringify({ nodeId: "somebody-elses-node", pairingCode: "ABC23456", deviceLabel: "Phone", ...passkey }) });
     assert.equal(unowned.status, 404);
-    const response = await fetch(`http://127.0.0.1:${address.port}/api/pairings`, { method: "POST", headers: { cookie: sessionCookie, origin: config.publicOrigin.origin, "content-type": "application/json" }, body: JSON.stringify({ nodeId: "17", pairingCode: "ABC12345", deviceLabel: "Phone", devicePublicKey: { kty: "EC", crv: "P-256", x: "x", y: "y" } }) });
+    const response = await fetch(`http://127.0.0.1:${address.port}/api/pairings`, { method: "POST", headers: { cookie: sessionCookie, origin: config.publicOrigin.origin, "content-type": "application/json" }, body: JSON.stringify({ nodeId: "17", pairingCode: "ABC23456", deviceLabel: "Phone", ...passkey }) });
     assert.equal(response.status, 201);
     assert.deepEqual(await response.json(), { nemoId: "17", deviceId: "device-9", ownerSub: "account-1", sas: "ABC123" });
     assert.equal(pairedUrl, "http://100.100.1.2:443/api/remote/pair");
-    assert.deepEqual(pairedBody, { pairingCode: "ABC12345", ownerSub: "account-1", deviceLabel: "Phone", devicePublicKey: { kty: "EC", crv: "P-256", x: "x", y: "y" } });
+    assert.deepEqual(pairedBody, { pairingCode: "ABC23456", ownerSub: "account-1", deviceLabel: "Phone", ...passkey });
+    assert.deepEqual((await app.store.getNemo("17"))?.credentialIds, [passkey.credentialId]);
     assert.equal((await app.store.listNemos("account-1")).length, 1);
   } finally { server.close(); }
+});
+
+test("passkey session challenge and open bind the credential to the owner and return the session header", async () => {
+  const calls: Array<{ url: string; headers: Headers; body: Record<string, unknown> }> = [];
+  const app = await serve(async (input, init) => {
+    const body = JSON.parse(String(init?.body)) as Record<string, unknown>;
+    calls.push({ url: String(input), headers: new Headers(init?.headers), body });
+    if (String(input).endsWith("/api/remote/session/challenge")) return Response.json({ challengeId: "challenge-1", challenge: "A".repeat(43) });
+    return new Response("{}", { headers: { "x-nemo-remote-session": "S".repeat(43) } });
+  });
+  app.store.nemos.set("mine", { id: "mine", ownerSub: "account-1", label: "Mine", overlayOrigin: "https://100.100.1.2", online: true, credentialIds: ["C".repeat(43)] });
+  try {
+      const challenge = await fetch(`${app.origin}/api/remote/session/challenge`, { method: "POST", headers: { cookie: sessionCookie, origin: config.publicOrigin.origin, "content-type": "application/json" }, body: JSON.stringify({ nemoId: "mine" }) });
+    assert.equal(challenge.status, 200);
+    const challengeBody = await challenge.json() as { challengeId: string; publicKey: Record<string, unknown> };
+    assert.equal(challengeBody.challengeId, "challenge-1");
+    assert.deepEqual(challengeBody.publicKey, { challenge: "A".repeat(43), rpId: "nemo.example", userVerification: "required", allowCredentials: [{ type: "public-key", id: "C".repeat(43) }] });
+    const assertion = { authenticatorData: "A".repeat(43), clientDataJSON: "B".repeat(43), signature: "D".repeat(43) };
+    const opened = await fetch(`${app.origin}/api/remote/session/open`, { method: "POST", headers: { cookie: sessionCookie, origin: config.publicOrigin.origin, "content-type": "application/json" }, body: JSON.stringify({ nemoId: "mine", challengeId: "challenge-1", credential_id: "C".repeat(43), ...assertion }) });
+    assert.equal(opened.status, 200);
+    assert.deepEqual(await opened.json(), { ok: true });
+    assert.equal(opened.headers.get("x-nemo-remote-session"), "S".repeat(43));
+    assert.equal(calls.length, 2);
+    assert.equal(calls[0]?.headers.get("x-nemo-owner-sub"), "account-1");
+    assert.deepEqual(calls[0]?.body.credential_ids, ["C".repeat(43)]);
+    assert.equal(calls[1]?.headers.get("x-nemo-owner-sub"), "account-1");
+    assert.equal(calls[1]?.body.challengeId, "challenge-1");
+    const wrongOwner = await fetch(`${app.origin}/api/remote/session/challenge`, { method: "POST", headers: { cookie: sessionCookie, origin: config.publicOrigin.origin, "content-type": "application/json" }, body: JSON.stringify({ nemoId: "other" }) });
+    assert.equal(wrongOwner.status, 403);
+  } finally { app.server.close(); }
+});
+
+test("WebAuthn client builds required-verification registration and assertion data from COSE attestation", async () => {
+  const cose = Uint8Array.from([0xa1, 0x01, 0x02]);
+  const authData = new Uint8Array(55 + 1 + cose.length); authData[32] = 0x40; authData[53] = 0; authData[54] = 1; authData[55] = 7; authData.set(cose, 56);
+  const encoded = Uint8Array.from([0xa1, 0x68, ...new TextEncoder().encode("authData"), 0x58, authData.length, ...authData]);
+  assert.deepEqual(coseFromAttestation(encoded), cose);
+  let createdOptions: CredentialCreationOptions | undefined;
+  const registered = await registerPasskey("Phone", "nemo.example", { create: async options => {
+    createdOptions = options;
+    return { rawId: Uint8Array.from([7]).buffer, response: { attestationObject: encoded.buffer } } as unknown as Credential;
+  } });
+  assert.ok(createdOptions);
+  assert.ok(createdOptions.publicKey);
+  assert.equal((createdOptions.publicKey as PublicKeyCredentialCreationOptions).rp.id, "nemo.example");
+  assert.equal((createdOptions.publicKey as PublicKeyCredentialCreationOptions).authenticatorSelection?.userVerification, "required");
+  assert.equal((createdOptions.publicKey as PublicKeyCredentialCreationOptions).attestation, "none");
+  assert.equal(registered.cosePublicKey, "oQEC");
+  assert.equal(registered.credentialId, "Bw");
+  const options = publicKeyRequestOptions({ challenge: "A".repeat(43), allowCredentials: [{ id: registered.credentialId }] }, "nemo.example");
+  assert.equal(options.userVerification, "required"); assert.equal(options.rpId, "nemo.example"); assert.equal(options.allowCredentials?.length, 1);
+});
+
+test("passkey session-open requests a fresh assertion and holds the returned credential only in module memory", async () => {
+  const calls: Array<{ url: string; body: Record<string, unknown> }> = [];
+  const rawId = Uint8Array.from({ length: 32 }, () => 4).buffer;
+  const assertion = { rawId, response: { authenticatorData: Uint8Array.from([1]).buffer, clientDataJSON: Uint8Array.from([2]).buffer, signature: Uint8Array.from([3]).buffer } } as unknown as PublicKeyCredential;
+  const fetcher: typeof fetch = async (input, init) => {
+    const url = String(input); const body = JSON.parse(String(init?.body)) as Record<string, unknown>; calls.push({ url, body });
+    if (url.endsWith("challenge")) return Response.json({ challengeId: "challenge-9", publicKey: { challenge: "A".repeat(43), rpId: "nemo.example", allowCredentials: [{ id: "C".repeat(43) }] } });
+    return new Response(JSON.stringify({ ok: true }), { headers: { "content-type": "application/json", "x-nemo-remote-session": "R".repeat(43) } });
+  };
+  const credential = await openPasskeySession("nemo-9", fetcher, { get: async options => {
+    assert.ok(options?.publicKey);
+    const publicKey = options.publicKey as PublicKeyCredentialRequestOptions;
+    assert.equal(publicKey.userVerification, "required"); assert.equal(publicKey.rpId, "nemo.example"); return assertion;
+  } });
+  assert.equal(credential, "R".repeat(43));
+  assert.equal(calls[0]?.url, "/api/remote/session/challenge");
+  assert.equal(calls[0]?.body.nemoId, "nemo-9");
+  assert.equal(calls[1]?.url, "/api/remote/session/open");
+  assert.equal(calls[1]?.body.challengeId, "challenge-9");
+  assert.equal(calls[1]?.body.credential_id, Buffer.from(rawId).toString("base64url"));
+});
+
+test("Add device approval obtains a fresh assertion explicitly naming new_device_id", async () => {
+  const calls: Array<{ url: string; body: Record<string, unknown> }> = [];
+  const fetcher: typeof fetch = async (input, init) => {
+    const url = String(input); const body = JSON.parse(String(init?.body)) as Record<string, unknown>; calls.push({ url, body });
+    return url.endsWith("challenge") ? Response.json({ challengeId: "approval-5", publicKey: { challenge: "D".repeat(43), rpId: "nemo.example" } }) : Response.json({ ok: true });
+  };
+  await approvePairedDevice("new-device-5", fetcher, { get: async options => {
+    assert.ok(options?.publicKey);
+    assert.equal((options.publicKey as PublicKeyCredentialRequestOptions).userVerification, "required"); return { rawId: new Uint8Array(32).buffer,
+      response: { authenticatorData: new Uint8Array([1]).buffer, clientDataJSON: new Uint8Array([2]).buffer, signature: new Uint8Array([3]).buffer } } as unknown as PublicKeyCredential;
+  } });
+  assert.equal(calls[0]?.url, "/api/remote/pair/approve/challenge"); assert.equal(calls[0]?.body.new_device_id, "new-device-5");
+  assert.equal(calls[1]?.url, "/api/remote/pair/approve"); assert.equal(calls[1]?.body.new_device_id, "new-device-5"); assert.equal(calls[1]?.body.challengeId, "approval-5");
 });
 
 test("proxy returns 403 for another owner's Nemo and streams same-owner SSE with signed headers", async () => {
@@ -311,13 +405,14 @@ test("proxy returns 403 for another owner's Nemo and streams same-owner SSE with
   try {
     const denied = await fetch(`${app.origin}/n/foreign/`, { headers: { cookie: sessionCookie } });
     assert.equal(denied.status, 403);
-    const response = await fetch(`${app.origin}/n/mine/events?keep=1`, { headers: { cookie: sessionCookie, "x-nemo-device-id": "device-1", "x-nemo-timestamp": "1", "x-nemo-nonce": "nonce", "x-nemo-signature": "sig", "x-nemo-bridge-token": "browser-forgery", "x-nemo-owner-sub": "forged" } });
+    const response = await fetch(`${app.origin}/n/mine/events?keep=1`, { headers: { cookie: sessionCookie, "x-nemo-remote-session": "P".repeat(43), "x-nemo-device-id": "device-1", "x-nemo-timestamp": "1", "x-nemo-nonce": "nonce", "x-nemo-signature": "sig", "x-nemo-bridge-token": "browser-forgery", "x-nemo-owner-sub": "forged" } });
     assert.equal(response.headers.get("content-type"), "text/event-stream");
     assert.equal(response.headers.get("x-accel-buffering"), "no");
     assert.equal(await response.text(), "data: ready\n\n");
     assert.equal(forwarded?.get("x-nemo-device-id"), "device-1");
     assert.equal(forwarded?.get("x-nemo-signature"), "sig");
     assert.equal(forwarded?.get("x-nemo-owner-sub"), "account-1");
+    assert.equal(forwarded?.get("x-nemo-remote-session"), "P".repeat(43));
     assert.equal(forwarded?.get("x-nemo-bridge-token"), null);
     assert.equal(forwarded?.get("cookie"), null);
   } finally { app.server.close(); }
@@ -341,7 +436,7 @@ test("proxy failure logs omit query strings and request secrets", async () => {
   const original = console.error;
   console.error = (message?: unknown) => logs.push(String(message));
   try {
-    await fetch(`${app.origin}/n/mine/api/state?access_token=secret-query-value`, { headers: { cookie: sessionCookie } });
+    await fetch(`${app.origin}/n/mine/api/state?access_token=secret-query-value`, { headers: { cookie: sessionCookie, "x-nemo-remote-session": "L".repeat(43) } });
     assert.equal(logs.length, 1);
     assert.doesNotMatch(logs[0]!, /secret-query-value|access_token/);
     assert.match(logs[0]!, /"route":"\/n\/:id\/\*"/);

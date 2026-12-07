@@ -1,45 +1,44 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { forwardScopedNemoRequest, routeNemoRequest, signNemoRequest } from "../service-worker.js";
+import { forwardNemoRequest, requestPageSessionCredential, routeNemoRequest } from "../service-worker.js";
 
-test("service worker signs navigation, module, and API requests for their upstream paths", async () => {
-  const keys = await crypto.subtle.generateKey({ name: "ECDSA", namedCurve: "P-256" }, false, ["sign", "verify"]);
-  const device = { privateKey: keys.privateKey, deviceId: "device-9", ownerSub: "owner-4" };
+test("worker asks the controlled page for its in-memory credential after every restart", async () => {
+  let requests = 0;
+  const page = { postMessage(message: unknown, transfer: MessagePort[]) {
+    requests++;
+    assert.deepEqual(message, { type: "nemo-session-request", nemoId: "nemo-1" });
+    transfer[0]!.postMessage({ credential: "S".repeat(43) });
+  } };
+  assert.equal(await requestPageSessionCredential(page, "nemo-1"), "S".repeat(43));
+  // A second call represents a fresh worker with no retained state.
+  assert.equal(await requestPageSessionCredential(page, "nemo-1"), "S".repeat(43));
+  assert.equal(requests, 2);
+});
+
+test("worker forwards navigation, static module and API requests with the page credential", async () => {
   const cases = [
-    { incoming: "https://shell.example/n/nemo-1/", expected: "https://shell.example/n/nemo-1/", canonical: "/" },
-    { incoming: "https://shell.example/n/nemo-1/dashboard.js", expected: "https://shell.example/n/nemo-1/dashboard.js", canonical: "/dashboard.js" },
-    { incoming: "https://shell.example/api/state?view=full", expected: "https://shell.example/n/nemo-1/api/state?view=full", canonical: "/api/state?view=full" },
+    { incoming: "https://shell.example/n/nemo-1/", expected: "https://shell.example/n/nemo-1/" },
+    { incoming: "https://shell.example/n/nemo-1/dashboard.js", expected: "https://shell.example/n/nemo-1/dashboard.js" },
+    { incoming: "https://shell.example/n/nemo-1/api/state?view=full", expected: "https://shell.example/n/nemo-1/api/state?view=full" },
   ];
   for (const item of cases) {
-    const request = new Request(item.incoming);
     assert.equal(routeNemoRequest(item.incoming, "nemo-1").target.href, item.expected);
+    const request = new Request(item.incoming);
+    const page = { postMessage(_message: unknown, transfer: MessagePort[]) { transfer[0]!.postMessage({ credential: "P".repeat(43) }); } };
     let forwarded: Request | undefined;
-    await signNemoRequest(request, "nemo-1", device, async input => { forwarded = input as Request; return new Response("ok"); });
+    await forwardNemoRequest(request, "https://shell.example", "nemo-1", page, async input => { forwarded = input as Request; return new Response("ok"); });
     assert.equal(forwarded?.url, item.expected);
-    const headers = new Headers(forwarded?.headers);
-    assert.equal(headers.get("X-Nemo-Device-Id"), "device-9");
-    assert.equal(headers.get("X-Nemo-Owner-Sub"), "owner-4");
-    const timestamp = headers.get("X-Nemo-Timestamp")!;
-    const nonce = headers.get("X-Nemo-Nonce")!;
-    const signature = Uint8Array.from(atob(headers.get("X-Nemo-Signature")!.replace(/-/g, "+").replace(/_/g, "/")), char => char.charCodeAt(0));
-    const canonical = `GET\n${item.canonical}\n${"e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"}\n${timestamp}\n${nonce}\ndevice-9\nowner-4`;
-    assert.equal(await crypto.subtle.verify({ name: "ECDSA", hash: "SHA-256" }, keys.publicKey, signature, new TextEncoder().encode(canonical)), true);
+    assert.equal(forwarded?.headers.get("X-Nemo-Remote-Session"), "P".repeat(43));
   }
 });
 
-test("service worker forwards cross-origin requests without looking up signing material or adding headers", async () => {
-  let fetchCount = 0;
-  let forwarded: Request | undefined;
+test("worker bypasses cross-origin requests before asking for credentials", async () => {
+  let clientCalls = 0; let forwarded: Request | undefined;
   const request = new Request("https://outside.example/resource");
-  const device = { privateKey: {} as CryptoKey, deviceId: "device-9", ownerSub: "owner-4" };
-  await forwardScopedNemoRequest(request, "https://shell.example", "nemo-1", device, async input => {
-    fetchCount++;
-    forwarded = input as Request;
-    return new Response("ok");
+  await forwardNemoRequest(request, "https://shell.example", "nemo-1", { postMessage() { clientCalls++; } }, async input => {
+    forwarded = input as Request; return new Response("ok");
   });
-  assert.equal(fetchCount, 1);
+  assert.equal(clientCalls, 0);
   assert.equal(forwarded?.url, request.url);
-  for (const header of ["X-Nemo-Device-Id", "X-Nemo-Timestamp", "X-Nemo-Nonce", "X-Nemo-Signature", "X-Nemo-Owner-Sub"]) {
-    assert.equal(forwarded?.headers.get(header), null);
-  }
+  assert.equal(forwarded?.headers.get("X-Nemo-Remote-Session"), null);
 });
