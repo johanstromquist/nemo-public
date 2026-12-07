@@ -1,6 +1,6 @@
 import { callLocalService } from "../ipc.js";
 import assert from "node:assert/strict";
-import { mkdtemp, mkdir, readFile, rm, writeFile } from "node:fs/promises";
+import { chmod, mkdtemp, mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import { createServer } from "node:net";
 import os from "node:os";
 import path from "node:path";
@@ -929,17 +929,19 @@ test("Codex guard setup failure returns the agent to retryable idle and exposes 
   } finally { await dashboard.close(); await runner.close(); await rm(root, { recursive: true, force: true }); }
 });
 
-test("missing and non-directory Codex workspaces leave agents idle with path-specific lastError", async () => {
+test("missing and unreadable Codex workspaces leave agents idle with path-specific lastError", async () => {
   const root = await mkdtemp(path.join(os.tmpdir(), "nemo-dashboard-workspace-errors-"));
-  const notDirectory = path.join(root, "not-a-directory");
+  const invalidWorkspace = path.join(root, process.platform === "win32" ? "not-a-directory" : "unreadable");
   const runner = new NemoRunner({ dataDirectory: path.join(root, "data"), runtimes: { antigravity: fakeRuntime("antigravity"), claude: fakeRuntime("claude"), codex: fakeRuntime("codex") } });
   const dashboard = new NemoDashboard(runner);
   try {
     await runner.start();
-    await writeFile(notDirectory, "workspace path is a file");
+    if (process.platform === "win32") await writeFile(invalidWorkspace, "workspace path is a file");
+    else { await mkdir(invalidWorkspace); await chmod(invalidWorkspace, 0); }
     const master = runner.store.createAgent({ id: "master", name: "Nemo Control", provider: "codex", role: "master", teamId: null, workspace: root, providerConversationId: null, permissionProfile: "command", assignedRole: "nemo-control" });
     await dashboard.start();
-    for (const [id, workspace] of [["missing", path.join(root, "missing")], ["not-directory", notDirectory]] as const) {
+    const invalidId = process.platform === "win32" ? "not-directory" : "unreadable";
+    for (const [id, workspace] of [["missing", path.join(root, "missing")], [invalidId, invalidWorkspace]] as const) {
       const agent = runner.store.createAgent({ id, name: id, provider: "codex", role: "worker", teamId: null, workspace, providerConversationId: null, permissionProfile: "command", assignedRole: "default-worker" });
       await assert.rejects(runner.runAgent(agent, "Try the turn"), /Codex guard setup failed/);
       assert.equal(runner.store.getAgent(id)?.status, "idle");
@@ -947,7 +949,10 @@ test("missing and non-directory Codex workspaces leave agents idle with path-spe
       const state = await response.json() as { agents: Array<{ id: string; lastError: string | null }> };
       assert.match(state.agents.find(item => item.id === id)?.lastError ?? "", new RegExp(workspace.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")));
     }
-  } finally { await dashboard.close(); await runner.close(); await rm(root, { recursive: true, force: true }); }
+  } finally {
+    if (process.platform !== "win32") await chmod(invalidWorkspace, 0o700).catch(() => {});
+    await dashboard.close(); await runner.close(); await rm(root, { recursive: true, force: true });
+  }
 });
 
 test("decommission hides a seat from the dashboard and an authorized agent can resurrect it", async () => {
