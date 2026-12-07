@@ -1,3 +1,4 @@
+import { isIP } from "node:net";
 import postgres, { type Sql } from "postgres";
 import type { OidcTransaction, PairedNemo, WebSession, WebShellStore } from "./types.js";
 
@@ -6,7 +7,7 @@ export class PostgresStore implements WebShellStore {
   private constructor(private readonly sql: Sql) {}
 
   static async connect(databaseUrl: string): Promise<PostgresStore> {
-    const store = new PostgresStore(postgres(databaseUrl, { max: 10, idle_timeout: 20, ssl: process.env.NODE_ENV === "production" ? "require" : undefined }));
+    const store = new PostgresStore(postgres(databaseUrl, { max: 10, idle_timeout: 20, ssl: resolvePostgresSsl(databaseUrl, process.env.NODE_ENV, process.env) }));
     await store.initialize();
     return store;
   }
@@ -92,4 +93,23 @@ export class PostgresStore implements WebShellStore {
       await this.sql`INSERT INTO paired_nemo_credentials (nemo_id, owner_sub, credential_id) VALUES (${nemo.id}, ${nemo.ownerSub}, ${credentialId}) ON CONFLICT (nemo_id, credential_id) DO NOTHING`;
     }
   }
+}
+
+/** Production connections require TLS unless the database URL explicitly selects a private container-only connection. */
+export function resolvePostgresSsl(databaseUrl: string, nodeEnv: string | undefined,
+  env: Readonly<Record<string, string | undefined>> = process.env): false | "require" | undefined {
+  const url = new URL(databaseUrl);
+  if (url.searchParams.get("sslmode") === "disable") {
+    if (nodeEnv === "production" && (env.NEMO_DATABASE_PRIVATE_CONTAINER_NETWORK !== "true" || !isPrivatePostgresHost(url.hostname))) {
+      throw new Error("Production sslmode=disable requires explicit private-container opt-in and a local or single-label PostgreSQL host");
+    }
+    return false;
+  }
+  return nodeEnv === "production" ? "require" : undefined;
+}
+
+function isPrivatePostgresHost(hostname: string): boolean {
+  const host = hostname.replace(/^\[|\]$/g, "").toLowerCase();
+  if (host === "localhost" || host === "127.0.0.1" || host === "::1") return true;
+  return isIP(host) === 0 && /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/.test(host);
 }

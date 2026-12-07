@@ -4,7 +4,7 @@ This standalone Node service authenticates a browser with OIDC, stores revocable
 
 ## Runtime configuration
 
-Use Node 22.23.5 for local development. Production runs the pinned Node image in `Dockerfile` and requires a PostgreSQL service reachable through `DATABASE_URL_FILE`. The database URL must use TLS in production. The service stores only hashes of session cookie IDs and one-time OIDC states. Session cookies are `HttpOnly`, `Secure`, and `SameSite=Lax`, expire after eight hours idle, and have a 24-hour absolute limit.
+Use Node 22.23.5 for local development. Production runs the pinned Node image in `Dockerfile` and requires a PostgreSQL service reachable through `DATABASE_URL_FILE`. Use TLS when connecting to PostgreSQL across a non-private network. For PostgreSQL on a private container-only network, `sslmode=disable` is accepted only when `NEMO_DATABASE_PRIVATE_CONTAINER_NETWORK=true` is explicitly set and the database URL uses a single-label service hostname or loopback address. Dotted hostnames and private LAN addresses are rejected even with the opt-in. The service stores only hashes of session cookie IDs and one-time OIDC states. Session cookies are `HttpOnly`, `Secure`, and `SameSite=Lax`, expire after eight hours idle, and have a 24-hour absolute limit.
 
 1. Copy `.env.example` to a deployment-specific environment file. Set `NEMO_WEB_PUBLIC_ORIGIN` to the exact HTTPS origin and select `porter` or `entra`.
 2. Set `NEMO_OIDC_ISSUER` to the exact `issuer` value in the provider's discovery document and configure the same exact `/auth/callback` URI at the identity provider.

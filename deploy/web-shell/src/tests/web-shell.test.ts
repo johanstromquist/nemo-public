@@ -11,6 +11,7 @@ import { HeadscaleRestClient } from "../headscale.js";
 import { sessionIsValid } from "../session.js";
 import { createWebShellServer } from "../server.js";
 import { approvePairedDevice, assertionPayload, coseFromAttestation, openPasskeySession, publicKeyRequestOptions, registerPasskey } from "../browser-client.js";
+import { resolvePostgresSsl } from "../store.js";
 import type { HeadscaleNode, OidcTransaction, PairedNemo, WebSession, WebShellStore } from "../types.js";
 
 const issuer = "https://identity.example/tenant";
@@ -60,6 +61,16 @@ async function serve(handler: Parameters<typeof createWebShellServer>[0]["fetche
 }
 
 const sessionCookie = "nemo_web_session=browser-session";
+
+test("production PostgreSQL TLS can be disabled only for an explicitly private container URL", () => {
+  const privateNetwork = { NEMO_DATABASE_PRIVATE_CONTAINER_NETWORK: "true" };
+  assert.equal(resolvePostgresSsl("postgres://db.example/webshell", "production"), "require");
+  assert.throws(() => resolvePostgresSsl("postgres://infra-db-1/webshell?sslmode=disable", "production"), /private-container opt-in/);
+  assert.throws(() => resolvePostgresSsl("postgres://192.168.20.10/webshell?sslmode=disable", "production", privateNetwork), /private-container opt-in/);
+  assert.throws(() => resolvePostgresSsl("postgres://db.example/webshell?sslmode=disable", "production", privateNetwork), /private-container opt-in/);
+  assert.equal(resolvePostgresSsl("postgres://infra-db-1/webshell?sslmode=disable", "production", privateNetwork), false);
+  assert.equal(resolvePostgresSsl("postgres://127.0.0.1/webshell?sslmode=disable", "production", privateNetwork), false);
+});
 
 test("Headscale usernames are stable and owner-specific", () => {
   assert.equal(headscaleUser("https://issuer.example", "account"), headscaleUser("https://issuer.example", "account"));
