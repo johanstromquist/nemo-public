@@ -61,7 +61,7 @@ export async function findProviderExecutable(
   try { fromPath = await locate(executable.command, env); } catch { /* try standard per-user install locations */ }
   if (fromPath) return resolve(fromPath);
   const home = env.USERPROFILE || env.HOME;
-  const pathApi = platform === "win32" ? path.win32 : path;
+  const pathApi = platform === "win32" ? path.win32 : path.posix;
   const windows = platform === "win32";
   const candidates = [
     ...(home ? executable.userInstallDirectories.map(directory => pathApi.join(home, directory, windows ? `${executable.command}.exe` : executable.command)) : []),

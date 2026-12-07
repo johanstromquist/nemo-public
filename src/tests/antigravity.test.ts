@@ -55,18 +55,18 @@ test("Antigravity history keeps completed response records and omits stream delt
   assert.equal(item?.id, "antigravity:result:2");
   assert.equal(item?.role, "assistant");
   assert.equal(item?.text, "final answer");
-  assert.match(await antigravityTranscriptPath("conversation-1", "/home/test"), /\.gemini\/antigravity-cli\/brain\/conversation-1\/\.system_generated\/logs\/transcript\.jsonl$/);
+  assert.match(await antigravityTranscriptPath("conversation-1", "/home/test"), /[\\/]\.gemini[\\/]antigravity-cli[\\/]brain[\\/]conversation-1[\\/]\.system_generated[\\/]logs[\\/]transcript\.jsonl$/);
   await assert.rejects(antigravityTranscriptPath("../escape", "/home/test"), /invalid/);
 });
 
 test("Antigravity executable discovery checks its per-user local bin and Windows command shim", async () => {
   const home = "/Users/example";
-  const agyPath = path.join(home, ".local", "bin", "agy");
+  const agyPath = path.posix.join(home, ".local", "bin", "agy");
   const locate = async (candidate: string): Promise<string> => {
     if (candidate === agyPath) return candidate;
     throw new Error("not found");
   };
-  assert.equal(await findProviderExecutable("antigravity", { HOME: home }, { findExecutable: locate }), agyPath);
+  assert.equal(await findProviderExecutable("antigravity", { HOME: home }, { platform: "darwin", architecture: "arm64", findExecutable: locate }), agyPath);
 
   const winHome = String.raw`C:\Users\example`;
   const cmdPath = String.raw`C:\Users\example\.local\bin\agy.cmd`;
@@ -109,7 +109,13 @@ test("Antigravity plugin is workspace-scoped and keeps the agent token in Nemo p
     assert.deepEqual(mcp.mcpServers.nemo.env, { NEMO_AGENT_TOKEN_FILE: path.join(appData, "runtime", agent.id, "agent-token") });
     assert.equal(JSON.stringify(mcp).includes(token), false);
     assert.equal(await readFile(mcp.mcpServers.nemo.env.NEMO_AGENT_TOKEN_FILE, "utf8"), token);
-    assert.equal((await stat(mcp.mcpServers.nemo.env.NEMO_AGENT_TOKEN_FILE)).mode & 0o777, 0o600);
+    if (process.platform === "win32") {
+      const relativeTokenPath = path.relative(workspace, mcp.mcpServers.nemo.env.NEMO_AGENT_TOKEN_FILE);
+      assert.ok(relativeTokenPath === ".." || relativeTokenPath.startsWith(`..${path.sep}`));
+      assert.equal(await readFile(mcp.mcpServers.nemo.env.NEMO_AGENT_TOKEN_FILE, "utf8"), token);
+    } else {
+      assert.equal((await stat(mcp.mcpServers.nemo.env.NEMO_AGENT_TOKEN_FILE)).mode & 0o777, 0o600);
+    }
     assert.equal(await readFile(path.join(pluginRoot, "rules", "AGENTS.md"), "utf8"), "Agent-specific instruction\n");
     assert.ok(JSON.parse(await readFile(path.join(pluginRoot, "hooks.json"), "utf8")));
   } finally { await rm(root, { recursive: true, force: true }); }
