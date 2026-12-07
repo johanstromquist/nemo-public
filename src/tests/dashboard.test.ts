@@ -31,17 +31,25 @@ function assertionFor(keys: ReturnType<typeof generateKeyPairSync>, credentialId
   return { challenge, credentialId, clientDataJSON: clientData.toString("base64url"), authenticatorData: authData.toString("base64url"),
     signature: sign("sha256", signedData, keys.privateKey).toString("base64url") };
 }
+function wireAssertion(keys: ReturnType<typeof generateKeyPairSync>, credentialId: string, challenge: string, count = 1) {
+  const assertion = assertionFor(keys, credentialId, challenge, count);
+  return { credential_id: assertion.credentialId, authenticatorData: assertion.authenticatorData, clientDataJSON: assertion.clientDataJSON, signature: assertion.signature };
+}
 async function openRemoteSession(bridge: { url: string; bridgeToken: string }, keys: ReturnType<typeof generateKeyPairSync>, count = 1, ownerSub = "owner", credentialId = "phone-credential") {
-  const baseHeaders = { "X-Nemo-Bridge-Token": bridge.bridgeToken, "X-Nemo-Device-Id": "remote-device", "X-Nemo-Owner-Sub": ownerSub, "Content-Type": "application/json" };
-  const challengeResponse = await fetch(new URL("/api/remote/session/challenge", bridge.url), { method: "POST", headers: baseHeaders, body: "{}" });
+  const baseHeaders = { "X-Nemo-Bridge-Token": bridge.bridgeToken, "X-Nemo-Owner-Sub": ownerSub, "Content-Type": "application/json" };
+  const challengeResponse = await fetch(new URL("/api/remote/session/challenge", bridge.url), { method: "POST", headers: baseHeaders, body: JSON.stringify({ credential_ids: [credentialId] }) });
   assert.equal(challengeResponse.status, 200);
-  const challenge = (await challengeResponse.json() as { challenge: string }).challenge;
-  const opened = await fetch(new URL("/api/remote/session/open", bridge.url), { method: "POST", headers: baseHeaders, body: JSON.stringify(assertionFor(keys, credentialId, challenge, count)) });
+  const challenge = await challengeResponse.json() as { challenge: string; challengeId: string };
+  assert.match(challenge.challengeId, /^[A-Za-z0-9_-]{32}$/);
+  assert.match(challenge.challenge, /^[A-Za-z0-9_-]{43}$/);
+  const opened = await fetch(new URL("/api/remote/session/open", bridge.url), { method: "POST", headers: baseHeaders,
+    body: JSON.stringify({ challengeId: challenge.challengeId, ...wireAssertion(keys, credentialId, challenge.challenge, count) }) });
   assert.equal(opened.status, 200);
+  assert.equal(opened.headers.get("x-nemo-remote-session"), (await opened.clone().json() as { sessionToken: string }).sessionToken);
   return (await opened.json() as { sessionToken: string }).sessionToken;
 }
 
-test("remote ingress opens a passkey session, blocks administration, and revokes devices and listener immediately", async t => {
+test("dashboard matches the web-shell passkey wire contract for session and paired-device approval", async t => {
   const root = await mkdtemp(path.join(os.tmpdir(), "nemo-remote-ingress-api-"));
   const keys = generateKeyPairSync("ec", { namedCurve: "prime256v1" });
   let bridge: { url: string; bridgeToken: string } | undefined;
@@ -67,11 +75,11 @@ test("remote ingress opens a passkey session, blocks administration, and revokes
     const ingress = bridge!;
     assert.equal((await fetch(new URL("/api/remote/session/challenge", ingress.url), { method: "POST", headers: { "X-Nemo-Device-Id": "remote-device" }, body: "{}" })).status, 401);
     assert.equal((await fetch(new URL("/api/remote/session/challenge", ingress.url), { method: "POST", headers: { "X-Nemo-Bridge-Token": ingress.bridgeToken,
-      "X-Nemo-Device-Id": "remote-device", "X-Nemo-Owner-Sub": "wrong-owner" }, body: "{}" })).status, 403);
-    const challengeResponse = await fetch(new URL("/api/remote/session/challenge", ingress.url), { method: "POST", headers: { "X-Nemo-Bridge-Token": ingress.bridgeToken, "X-Nemo-Device-Id": "remote-device" }, body: "{}" });
-    const invalidChallenge = (await challengeResponse.json() as { challenge: string }).challenge;
-    const invalid = assertionFor(keys, "phone-credential", invalidChallenge); invalid.signature = Buffer.alloc(64).toString("base64url");
-    const invalidOpen = await fetch(new URL("/api/remote/session/open", ingress.url), { method: "POST", headers: { "X-Nemo-Bridge-Token": ingress.bridgeToken, "X-Nemo-Device-Id": "remote-device", "Content-Type": "application/json" }, body: JSON.stringify(invalid) });
+      "X-Nemo-Owner-Sub": "wrong-owner", "Content-Type": "application/json" }, body: JSON.stringify({ credential_ids: ["phone-credential"] }) })).status, 403);
+    const challengeResponse = await fetch(new URL("/api/remote/session/challenge", ingress.url), { method: "POST", headers: { "X-Nemo-Bridge-Token": ingress.bridgeToken, "X-Nemo-Owner-Sub": "owner", "Content-Type": "application/json" }, body: JSON.stringify({ credential_ids: ["phone-credential"] }) });
+    const invalidChallenge = await challengeResponse.json() as { challenge: string; challengeId: string };
+    const invalid = wireAssertion(keys, "phone-credential", invalidChallenge.challenge); invalid.signature = Buffer.alloc(64).toString("base64url");
+    const invalidOpen = await fetch(new URL("/api/remote/session/open", ingress.url), { method: "POST", headers: { "X-Nemo-Bridge-Token": ingress.bridgeToken, "X-Nemo-Owner-Sub": "owner", "Content-Type": "application/json" }, body: JSON.stringify({ challengeId: invalidChallenge.challengeId, ...invalid }) });
     assert.equal(invalidOpen.status, 401);
     assert.equal(runner.store.countLiveRemoteNonces(Date.now()), 0);
     assert.equal(runner.store.listRemoteAudit().length, 0, "invalid assertions cause no SQLite writes");
@@ -178,11 +186,15 @@ test("pairing API limits redemption and persists a device only after same-owner 
     assert.match(pending.requests[0]?.sas ?? "", /^[A-F0-9]{6}$/);
     assert.equal(runner.store.listRemoteDevices().length, 1, "redemption cannot auto-approve a device");
     const challengeResponse = await fetch(new URL("api/remote/pair/approve/challenge", bridgeUrl), { method: "POST", headers: remoteHeaders,
-      body: JSON.stringify({ newDeviceId: pending.requests[0]!.deviceId }) });
+      body: JSON.stringify({ new_device_id: pending.requests[0]!.deviceId }) });
     assert.equal(challengeResponse.status, 200);
-    const challenge = (await challengeResponse.json() as { challenge: string }).challenge;
+    const approvalChallenge = await challengeResponse.json() as { challengeId: string; publicKey: { challenge: string; rpId: string; userVerification: string; allowCredentials: Array<{ type: string; id: string }> } };
+    assert.equal(approvalChallenge.publicKey.rpId, "nemo.praxisnow.cc");
+    assert.equal(approvalChallenge.publicKey.userVerification, "required");
+    assert.deepEqual(approvalChallenge.publicKey.allowCredentials, [{ type: "public-key", id: "approver-key" }]);
     const approved = await fetch(new URL("api/remote/pair/approve", bridgeUrl), { method: "POST", headers: remoteHeaders,
-      body: JSON.stringify({ newDeviceId: pending.requests[0]!.deviceId, assertion: assertionFor(approvingKeys, "approver-key", challenge, 2) }) });
+      body: JSON.stringify({ new_device_id: pending.requests[0]!.deviceId, challengeId: approvalChallenge.challengeId,
+        ...wireAssertion(approvingKeys, "approver-key", approvalChallenge.publicKey.challenge, 2) }) });
     assert.equal(approved.status, 200);
     assert.equal(runner.store.listRemoteDevices().length, 2);
     assert.ok(runner.store.listRemoteAudit().some(row => row.pathname === "/api/remote/pair/approve" && row.outcome === "success"));
@@ -194,7 +206,7 @@ test("pairing API limits redemption and persists a device only after same-owner 
     assert.equal((await fetch(new URL("/api/remote/pair", bridgeUrl), { method: "POST", headers: { "X-Nemo-Bridge-Token": bridgeToken, "Content-Type": "application/json" }, body: otherEnrollment })).status, 202);
     const otherPending = (await (await fetch(new URL("api/remote/tailscale/pair/pending", dashboard.url))).json() as { requests: Array<{ deviceId: string }> }).requests[0]!;
     assert.equal((await fetch(new URL("api/remote/pair/approve/challenge", bridgeUrl), { method: "POST", headers: remoteHeaders,
-      body: JSON.stringify({ newDeviceId: otherPending.deviceId }) })).status, 403);
+      body: JSON.stringify({ new_device_id: otherPending.deviceId }) })).status, 403);
     assert.equal(runner.store.listRemoteDevices().length, 2, "different-owner approval is refused before device persistence");
   } finally { await dashboard.close(); await runner.close(); }
 });

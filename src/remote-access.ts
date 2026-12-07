@@ -12,7 +12,7 @@ const REMOTE_CHALLENGE_TTL_MS = 60_000;
 const REMOTE_SESSION_IDLE_MS = 30 * 60_000;
 const REMOTE_SESSION_ABSOLUTE_MS = 8 * 60 * 60_000;
 
-interface PendingChallenge { deviceId: string; ownerSub: string; purpose: "session" | "approval"; newDeviceId?: string; expiresAt: number; }
+interface PendingChallenge { challenge: string; deviceIds: string[]; ownerSub: string; purpose: "session" | "approval"; newDeviceId?: string; expiresAt: number; }
 interface RemoteSession { deviceId: string; ownerSub: string; label: string; token: Buffer; createdAt: number; lastActivity: number; requestsStarted: number; requests: number; }
 
 /** Holds one-use WebAuthn challenges and short-lived session credentials only in process memory. */
@@ -23,60 +23,69 @@ export class RemoteSessionAuth {
   constructor(private readonly store: AgentStore, private readonly hubOrigin: () => Promise<string>, private readonly now: () => number = Date.now,
     private readonly random: (size: number) => Buffer = randomBytes) {}
 
-  /** Issues a one-use WebAuthn challenge for a stored credential with a 60-second lifetime and per-device rate limit. */
-  issueChallenge(deviceId: string, ownerHeader?: string): { ok: true; challenge: string; expiresAt: number } | { ok: false; status: 401 | 403 | 429; reason: string } {
+  /** Issues a one-use WebAuthn challenge for the supplied owner's stored credentials. */
+  issueChallenge(ownerSub: string | undefined, credentialIds: unknown): { ok: true; challengeId: string; challenge: string; credentialIds: string[]; expiresAt: number } | { ok: false; status: 401 | 403 | 429; reason: string } {
     this.prune();
-    const device = this.store.getRemoteDevice(deviceId);
-    if (!device || !device.credentialId) return { ok: false, status: 401, reason: "unknown-device" };
-    if (ownerHeader !== undefined && ownerHeader !== device.ownerSub) return { ok: false, status: 403, reason: "principal-mismatch" };
-    if (!this.admitChallenge(deviceId) || this.challenges.size >= 1024) return { ok: false, status: 429, reason: "challenge-rate-limit" };
+    if (typeof ownerSub !== "string" || !ownerSub) return { ok: false, status: 403, reason: "principal-mismatch" };
+    if (!Array.isArray(credentialIds) || credentialIds.length < 1 || credentialIds.length > 64
+      || credentialIds.some(id => typeof id !== "string" || !/^[A-Za-z0-9_-]{1,2048}$/.test(id))) return { ok: false, status: 401, reason: "unknown-credential" };
+    if ((credentialIds as string[]).some(id => !this.store.getRemoteDeviceByCredential(ownerSub, id) && this.store.getRemoteDeviceByCredentialId(id))) {
+      return { ok: false, status: 403, reason: "principal-mismatch" };
+    }
+    const matched = [...new Set(credentialIds as string[])].filter(id => this.store.getRemoteDeviceByCredential(ownerSub, id));
+    if (!matched.length) return { ok: false, status: 401, reason: "unknown-credential" };
+    if (!this.admitChallenge(ownerSub) || this.challenges.size >= 1024) return { ok: false, status: 429, reason: "challenge-rate-limit" };
     const challenge = this.random(32).toString("base64url");
+    const challengeId = this.random(24).toString("base64url");
     const expiresAt = this.now() + REMOTE_CHALLENGE_TTL_MS;
-    this.challenges.set(challenge, { deviceId, ownerSub: device.ownerSub, purpose: "session", expiresAt });
-    return { ok: true, challenge, expiresAt };
+    this.challenges.set(challengeId, { challenge, deviceIds: matched.map(id => this.store.getRemoteDeviceByCredential(ownerSub, id)!.deviceId), ownerSub, purpose: "session", expiresAt });
+    return { ok: true, challengeId, challenge, credentialIds: matched, expiresAt };
   }
 
   /** Verifies and consumes a challenge before updating credential state and issuing an in-memory session token. */
-  async openSession(deviceId: string, ownerHeader: string | undefined, assertion: WebAuthnAssertion & { challenge: unknown }): Promise<RemoteDecision & { sessionToken?: string }> {
-    const challengeText = typeof assertion?.challenge === "string" ? assertion.challenge : "";
-    const pending = this.challenges.get(challengeText);
-    if (pending) this.challenges.delete(challengeText);
-    const device = this.store.getRemoteDevice(deviceId);
-    if (!device || !pending || pending.purpose !== "session" || pending.deviceId !== deviceId || pending.ownerSub !== device.ownerSub || pending.expiresAt <= this.now()) {
+  async openSession(ownerSub: string | undefined, challengeId: unknown, assertion: WebAuthnAssertion): Promise<RemoteDecision & { sessionToken?: string }> {
+    const id = typeof challengeId === "string" ? challengeId : "";
+    const pending = this.challenges.get(id);
+    if (pending) this.challenges.delete(id);
+    const device = typeof ownerSub === "string" ? this.store.getRemoteDeviceByCredential(ownerSub, assertion?.credentialId) : undefined;
+    if (!device && typeof assertion?.credentialId === "string" && this.store.getRemoteDeviceByCredentialId(assertion.credentialId)) {
+      return { ok: false, status: 403, reason: "principal-mismatch" };
+    }
+    if (!device || !pending || pending.purpose !== "session" || !pending.deviceIds.includes(device.deviceId) || pending.ownerSub !== device.ownerSub || pending.expiresAt <= this.now()) {
       return { ok: false, status: 401, reason: "challenge-invalid" };
     }
-    if (ownerHeader !== undefined && ownerHeader !== device.ownerSub) return { ok: false, status: 403, reason: "principal-mismatch" };
-    try { await this.verifyAndUpdate(device, assertion, challengeText); }
+    try { await this.verifyAndUpdate(device, assertion, pending.challenge); }
     catch { return { ok: false, status: 401, reason: "webauthn-invalid" }; }
     const token = this.random(32);
-    this.sessions.set(deviceId, { deviceId, ownerSub: device.ownerSub, label: device.label, token, createdAt: this.now(), lastActivity: this.now(), requestsStarted: this.now(), requests: 0 });
-    return { ok: true, deviceId, ownerSub: device.ownerSub, label: device.label, sessionToken: token.toString("base64url") };
+    this.sessions.set(device.deviceId, { deviceId: device.deviceId, ownerSub: device.ownerSub, label: device.label, token, createdAt: this.now(), lastActivity: this.now(), requestsStarted: this.now(), requests: 0 });
+    return { ok: true, deviceId: device.deviceId, ownerSub: device.ownerSub, label: device.label, sessionToken: token.toString("base64url") };
   }
 
   /** Issues a one-use passkey challenge bound to the approving device and requested new device ID. */
-  issueApprovalChallenge(deviceId: string, newDeviceId: string, newOwnerSub: string): { ok: true; challenge: string; expiresAt: number } | { ok: false; status: 401 | 403 | 429; reason: string } {
+  issueApprovalChallenge(deviceId: string, newDeviceId: string, newOwnerSub: string): { ok: true; challengeId: string; challenge: string; credentialId: string; expiresAt: number } | { ok: false; status: 401 | 403 | 429; reason: string } {
     this.prune();
     const device = this.store.getRemoteDevice(deviceId);
     if (!device || !device.credentialId) return { ok: false, status: 401, reason: "unknown-device" };
     if (device.ownerSub !== newOwnerSub) return { ok: false, status: 403, reason: "principal-mismatch" };
     if (!this.admitChallenge(deviceId) || this.challenges.size >= 1024) return { ok: false, status: 429, reason: "challenge-rate-limit" };
     const challenge = this.random(32).toString("base64url");
+    const challengeId = this.random(24).toString("base64url");
     const expiresAt = this.now() + REMOTE_CHALLENGE_TTL_MS;
-    this.challenges.set(challenge, { deviceId, ownerSub: device.ownerSub, purpose: "approval", newDeviceId, expiresAt });
-    return { ok: true, challenge, expiresAt };
+    this.challenges.set(challengeId, { challenge, deviceIds: [deviceId], ownerSub: device.ownerSub, purpose: "approval", newDeviceId, expiresAt });
+    return { ok: true, challengeId, challenge, credentialId: device.credentialId, expiresAt };
   }
 
   /** Verifies a fresh assertion for a same-owner approval request before allowing device persistence. */
-  async approveDevice(deviceId: string, newDeviceId: string, newOwnerSub: string, assertion: WebAuthnAssertion & { challenge: unknown }): Promise<{ ok: boolean; status: 400 | 401 | 403; reason: string } | { ok: true }> {
-    const challengeText = typeof assertion?.challenge === "string" ? assertion.challenge : "";
-    const pending = this.challenges.get(challengeText);
-    if (pending) this.challenges.delete(challengeText);
+  async approveDevice(deviceId: string, newDeviceId: string, newOwnerSub: string, challengeId: unknown, assertion: WebAuthnAssertion): Promise<{ ok: boolean; status: 400 | 401 | 403; reason: string } | { ok: true }> {
+    const id = typeof challengeId === "string" ? challengeId : "";
+    const pending = this.challenges.get(id);
+    if (pending) this.challenges.delete(id);
     const device = this.store.getRemoteDevice(deviceId);
-    if (!device || !pending || pending.purpose !== "approval" || pending.deviceId !== deviceId || pending.newDeviceId !== newDeviceId || pending.expiresAt <= this.now()) {
+    if (!device || !pending || pending.purpose !== "approval" || !pending.deviceIds.includes(deviceId) || pending.newDeviceId !== newDeviceId || pending.expiresAt <= this.now()) {
       return { ok: false, status: 401, reason: "challenge-invalid" };
     }
     if (pending.ownerSub !== device.ownerSub || newOwnerSub !== device.ownerSub) return { ok: false, status: 403, reason: "principal-mismatch" };
-    try { await this.verifyAndUpdate(device, assertion, challengeText); }
+    try { await this.verifyAndUpdate(device, assertion, pending.challenge); }
     catch { return { ok: false, status: 401, reason: "webauthn-invalid" }; }
     return { ok: true };
   }
@@ -115,10 +124,10 @@ export class RemoteSessionAuth {
     const result = verifyWebAuthnAssertion(assertion, { credentialId: device.credentialId, publicKey: device.publicKey, signCount: device.signCount }, challenge, origin);
     if (result.signCount !== 0) this.store.updateRemoteDeviceSignCount(device.deviceId, result.signCount);
   }
-  private admitChallenge(deviceId: string): boolean {
+  private admitChallenge(rateKey: string): boolean {
     const now = this.now();
-    let bucket = this.rates.get(deviceId);
-    if (!bucket) { if (this.rates.size >= 1024) return false; bucket = { startedAt: now, count: 0 }; this.rates.set(deviceId, bucket); }
+    let bucket = this.rates.get(rateKey);
+    if (!bucket) { if (this.rates.size >= 1024) return false; bucket = { startedAt: now, count: 0 }; this.rates.set(rateKey, bucket); }
     if (now - bucket.startedAt >= 60_000) { bucket.startedAt = now; bucket.count = 0; }
     return ++bucket.count <= 10;
   }
@@ -191,20 +200,28 @@ export class RemoteIngressListener {
       // Session bootstrap requires the per-run bridge token; WebAuthn completion is checked before any credential-table write.
       if (request.method === "POST" && pathAndQuery === "/api/remote/session/challenge") {
         if (headers["x-nemo-bridge-token"] !== this.bridgeToken) { this.reply(response, 401, { error: "bridge-token" }); return; }
-        const result = this.sessions.issueChallenge(headers["x-nemo-device-id"] ?? "", headers["x-nemo-owner-sub"]);
-        this.reply(response, result.ok ? 200 : result.status, result.ok ? { challenge: result.challenge, expiresAt: result.expiresAt } : { error: result.reason }); return;
+        let payload: unknown;
+        try { payload = JSON.parse(body.toString("utf8")) as unknown; } catch { this.reply(response, 400, { error: "challenge-invalid" }); return; }
+        if (!isRecord(payload)) { this.reply(response, 400, { error: "challenge-invalid" }); return; }
+        const result = this.sessions.issueChallenge(headers["x-nemo-owner-sub"], payload.credential_ids);
+        this.reply(response, result.ok ? 200 : result.status, result.ok
+          ? { challengeId: result.challengeId, challenge: result.challenge, expiresAt: result.expiresAt }
+          : { error: result.reason }); return;
       }
       if (request.method === "POST" && pathAndQuery === "/api/remote/session/open") {
         if (headers["x-nemo-bridge-token"] !== this.bridgeToken) { this.reply(response, 401, { error: "bridge-token" }); return; }
         let payload: unknown;
         try { payload = JSON.parse(body.toString("utf8")) as unknown; } catch { this.reply(response, 400, { error: "assertion-invalid" }); return; }
         if (!isRecord(payload)) { this.reply(response, 400, { error: "assertion-invalid" }); return; }
-        const result = await this.sessions.openSession(headers["x-nemo-device-id"] ?? "", headers["x-nemo-owner-sub"], payload as unknown as WebAuthnAssertion & { challenge: unknown });
+        const assertion = webAuthnAssertionFromWire(payload);
+        if (!assertion || typeof payload.challengeId !== "string") { this.reply(response, 400, { error: "assertion-invalid" }); return; }
+        const result = await this.sessions.openSession(headers["x-nemo-owner-sub"], payload.challengeId, assertion);
         if (!result.ok) { this.reply(response, result.status, { error: result.reason }); return; }
         this.disconnect(result.deviceId);
         this.lastActivity.set(result.deviceId, Date.now());
         this.storeAudit("POST", pathAndQuery, result, "", "session-open");
-        this.reply(response, 200, { sessionToken: result.sessionToken, expiresInMs: REMOTE_SESSION_IDLE_MS, absoluteExpiresInMs: REMOTE_SESSION_ABSOLUTE_MS }); return;
+        response.writeHead(200, { "content-type": "application/json", "cache-control": "no-store", "x-nemo-remote-session": result.sessionToken! });
+        response.end(JSON.stringify({ sessionToken: result.sessionToken, expiresInMs: REMOTE_SESSION_IDLE_MS, absoluteExpiresInMs: REMOTE_SESSION_ABSOLUTE_MS })); return;
       }
       if (headers["x-nemo-bridge-token"] !== this.bridgeToken) { this.reply(response, 401, { error: "bridge-token" }); return; }
       for (const expiredDeviceId of this.sessions.expire()) this.disconnect(expiredDeviceId);
@@ -232,13 +249,19 @@ export class RemoteIngressListener {
   revokeSession(deviceId: string): void { this.sessions.revoke(deviceId); this.lastActivity.delete(deviceId); this.disconnect(deviceId); }
   revokeAllSessions(): void { this.sessions.revoke(); this.lastActivity.clear(); this.disconnect(); }
   issuePairApprovalChallenge(deviceId: string, newDeviceId: string, newOwnerSub: string) { return this.sessions.issueApprovalChallenge(deviceId, newDeviceId, newOwnerSub); }
-  approvePairedDevice(deviceId: string, newDeviceId: string, newOwnerSub: string, assertion: WebAuthnAssertion & { challenge: unknown }) {
-    return this.sessions.approveDevice(deviceId, newDeviceId, newOwnerSub, assertion);
+  approvePairedDevice(deviceId: string, newDeviceId: string, newOwnerSub: string, challengeId: unknown, assertion: WebAuthnAssertion) {
+    return this.sessions.approveDevice(deviceId, newDeviceId, newOwnerSub, challengeId, assertion);
   }
   private storeAudit(method: string, pathnameAndQuery: string, principal: Extract<RemoteDecision, { ok: true }>, detail: string, outcome: string): void {
     this.security.recordAuthenticatedAudit(method, pathnameAndQuery, principal, detail, outcome);
   }
   private reply(response: ServerResponse, status: number, body: unknown): void { response.writeHead(status, { "content-type": "application/json", "cache-control": "no-store" }).end(JSON.stringify(body)); }
+}
+
+function webAuthnAssertionFromWire(value: Record<string, unknown>): WebAuthnAssertion | undefined {
+  if (typeof value.credential_id !== "string" || typeof value.authenticatorData !== "string"
+    || typeof value.clientDataJSON !== "string" || typeof value.signature !== "string") return undefined;
+  return { credentialId: value.credential_id, authenticatorData: value.authenticatorData, clientDataJSON: value.clientDataJSON, signature: value.signature };
 }
 
 /** Supplies paired-device labels and path-redacted audit writes after core session authorization. */

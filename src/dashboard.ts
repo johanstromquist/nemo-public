@@ -411,27 +411,31 @@ export class NemoDashboard {
         if (url.pathname === "/api/remote/pair/approve/challenge" || url.pathname === "/api/remote/pair/approve") {
           if (request.headers["x-nemo-remote-session"] !== "true") { this.fail(response, 403, "This route requires a paired remote device."); return; }
           const approvingDeviceId = request.headers["x-nemo-remote-device-id"];
-          if (typeof approvingDeviceId !== "string" || typeof body.newDeviceId !== "string") { this.fail(response, 400, "Approving and new device IDs are required."); return; }
+          const newDeviceId = body.new_device_id;
+          if (typeof approvingDeviceId !== "string" || typeof newDeviceId !== "string") { this.fail(response, 400, "Approving and new device IDs are required."); return; }
           const pendingResponse = await this.runner.callPluginLocalApi("tailscale", "pair/pending");
           const requests = pendingResponse?.body && typeof pendingResponse.body === "object" && Array.isArray((pendingResponse.body as { requests?: unknown }).requests)
             ? (pendingResponse.body as { requests: Array<{ deviceId?: unknown; ownerSub?: unknown }> }).requests : [];
-          const pending = requests.find(item => item.deviceId === body.newDeviceId);
+          const pending = requests.find(item => item.deviceId === newDeviceId);
           if (!pending || typeof pending.ownerSub !== "string") { this.fail(response, 404, "The pending device request was not found."); return; }
           const approver = this.runner.store.getRemoteDevice(approvingDeviceId);
           if (!approver || approver.ownerSub !== pending.ownerSub) { this.fail(response, 403, "The pending device belongs to a different owner."); return; }
           if (url.pathname.endsWith("/challenge")) {
-            const result = this.remoteListener?.issuePairApprovalChallenge(approvingDeviceId, body.newDeviceId, pending.ownerSub);
+            const result = this.remoteListener?.issuePairApprovalChallenge(approvingDeviceId, newDeviceId, pending.ownerSub);
             if (!result) { this.fail(response, 503, "Remote session approval is unavailable."); return; }
             if (!result.ok) { this.fail(response, result.status, result.reason); return; }
             this.runner.store.recordRemoteAudit({ deviceId: approvingDeviceId, ownerSub: approver.ownerSub, eventType: "device-approval-challenge", method: "POST", pathname: url.pathname, outcome: "success" });
-            this.json(response, 200, { challenge: result.challenge, expiresAt: result.expiresAt }); return;
+            const rpId = new URL(await this.hubOriginProvider()).hostname;
+            this.json(response, 200, { challengeId: result.challengeId, publicKey: { challenge: result.challenge, rpId,
+              userVerification: "required", allowCredentials: [{ type: "public-key", id: result.credentialId }] } }); return;
           }
-          if (!body.assertion || typeof body.assertion !== "object" || Array.isArray(body.assertion)) { this.fail(response, 400, "A WebAuthn assertion is required."); return; }
-          const verified = await this.remoteListener?.approvePairedDevice(approvingDeviceId, body.newDeviceId, pending.ownerSub,
-            body.assertion as WebAuthnAssertion & { challenge: unknown });
+          if (typeof body.challengeId !== "string" || typeof body.credential_id !== "string" || typeof body.authenticatorData !== "string"
+            || typeof body.clientDataJSON !== "string" || typeof body.signature !== "string") { this.fail(response, 400, "A WebAuthn assertion is required."); return; }
+          const assertion: WebAuthnAssertion = { credentialId: body.credential_id, authenticatorData: body.authenticatorData, clientDataJSON: body.clientDataJSON, signature: body.signature };
+          const verified = await this.remoteListener?.approvePairedDevice(approvingDeviceId, newDeviceId, pending.ownerSub, body.challengeId, assertion);
           if (!verified) { this.fail(response, 503, "Remote session approval is unavailable."); return; }
           if (!verified.ok) { this.fail(response, verified.status, verified.reason); return; }
-          const approved = await this.runner.callPluginLocalApi("tailscale", "pair/approve", { deviceId: body.newDeviceId });
+          const approved = await this.runner.callPluginLocalApi("tailscale", "pair/approve", { deviceId: newDeviceId });
           this.runner.store.recordRemoteAudit({ deviceId: approvingDeviceId, ownerSub: approver.ownerSub, eventType: "device-approved", method: "POST", pathname: url.pathname, outcome: approved?.status === 200 ? "success" : "failure" });
           this.json(response, approved?.status ?? 404, approved?.body ?? { error: "Tailscale plugin is unavailable." }); return;
         }

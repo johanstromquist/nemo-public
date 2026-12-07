@@ -63,6 +63,16 @@ export class AgentStore {
     return row as { deviceId: string; ownerSub: string; publicKey: string; credentialId: string; signCount: number; label: string } | undefined;
   }
 
+  getRemoteDeviceByCredential(ownerSub: string, credentialId: string): { deviceId: string; ownerSub: string; publicKey: string; credentialId: string; signCount: number; label: string } | undefined {
+    const row = this.db.prepare("SELECT device_id AS deviceId, owner_sub AS ownerSub, device_public_key AS publicKey, credential_id AS credentialId, sign_count AS signCount, label FROM remote_devices WHERE owner_sub = ? AND credential_id = ? ORDER BY created_at, device_id LIMIT 1").get(ownerSub, credentialId);
+    return row as { deviceId: string; ownerSub: string; publicKey: string; credentialId: string; signCount: number; label: string } | undefined;
+  }
+
+  getRemoteDeviceByCredentialId(credentialId: string): { deviceId: string; ownerSub: string; publicKey: string; credentialId: string; signCount: number; label: string } | undefined {
+    const row = this.db.prepare("SELECT device_id AS deviceId, owner_sub AS ownerSub, device_public_key AS publicKey, credential_id AS credentialId, sign_count AS signCount, label FROM remote_devices WHERE credential_id = ? ORDER BY created_at, device_id LIMIT 1").get(credentialId);
+    return row as { deviceId: string; ownerSub: string; publicKey: string; credentialId: string; signCount: number; label: string } | undefined;
+  }
+
   listRemoteDevices(): Array<{ deviceId: string; ownerSub: string; publicKey: string; label: string; createdAt: string }> {
     return this.db.prepare("SELECT device_id AS deviceId, owner_sub AS ownerSub, device_public_key AS publicKey, label, created_at AS createdAt FROM remote_devices ORDER BY created_at, device_id").all() as Array<{ deviceId: string; ownerSub: string; publicKey: string; label: string; createdAt: string }>;
   }
