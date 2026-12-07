@@ -36,6 +36,7 @@ test("invalid signature is rejected without consuming a nonce", async t => {
   const decision = await f.security().authorize(f.request("nonce-invalid-signature", false));
   assert.deepEqual(decision, { ok: false, status: 401, reason: "invalid-signature" });
   assert.equal(f.store.countLiveRemoteNonces(now), 0);
+  assert.equal(f.store.listRemoteAudit().length, 0);
 });
 
 test("authenticated nonce survives store restart and rejects replay", async t => {
@@ -58,6 +59,17 @@ test("owner subject mismatch is forbidden before signature or nonce storage", as
   const f = await fixture(t);
   assert.deepEqual(await f.security().authorize(f.request("nonce-principal-mismatch", true, "other-owner")), { ok: false, status: 403, reason: "principal-mismatch" });
   assert.equal(f.store.countLiveRemoteNonces(now), 0);
+  assert.equal(f.store.listRemoteAudit().length, 0);
+});
+
+test("bridge-token and unknown-device rejections perform no SQLite writes", async t => {
+  const f = await fixture(t);
+  const invalidBridge = f.request(); invalidBridge.headers["X-Nemo-Bridge-Token"] = "wrong";
+  assert.equal((await f.security().authorize(invalidBridge)).ok, false);
+  const unknownDevice = f.request(); unknownDevice.headers["X-Nemo-Device-Id"] = "unknown-device";
+  assert.equal((await f.security().authorize(unknownDevice)).ok, false);
+  assert.equal(f.store.countLiveRemoteNonces(now), 0);
+  assert.equal(f.store.listRemoteAudit().length, 0);
 });
 
 test("remote audit stores only pathname and fixed details, never query secrets", async t => {
