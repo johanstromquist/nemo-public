@@ -1,3 +1,4 @@
+import { isIP } from "node:net";
 import postgres, { type Sql } from "postgres";
 import type { OidcTransaction, PairedNemo, WebSession, WebShellStore } from "./types.js";
 
@@ -96,6 +97,22 @@ export class PostgresStore implements WebShellStore {
 
 /** Production connections require TLS unless the database URL explicitly selects a private container-only connection. */
 export function resolvePostgresSsl(databaseUrl: string, nodeEnv: string | undefined): false | "require" | undefined {
-  if (new URL(databaseUrl).searchParams.get("sslmode") === "disable") return false;
+  const url = new URL(databaseUrl);
+  if (url.searchParams.get("sslmode") === "disable") {
+    if (nodeEnv === "production" && !isPrivatePostgresHost(url.hostname)) {
+      throw new Error("sslmode=disable is allowed in production only for private PostgreSQL hosts");
+    }
+    return false;
+  }
   return nodeEnv === "production" ? "require" : undefined;
+}
+
+function isPrivatePostgresHost(hostname: string): boolean {
+  const host = hostname.replace(/^\[|\]$/g, "").toLowerCase();
+  if (host === "localhost" || host === "::1" || (/^127(?:\.\d{1,3}){3}$/.test(host) && isIP(host) === 4)) return true;
+  if (isIP(host) === 4) {
+    const [first, second] = host.split(".").map(Number);
+    return first === 10 || (first === 172 && second! >= 16 && second! <= 31) || (first === 192 && second === 168);
+  }
+  return isIP(host) === 0 && /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/.test(host);
 }

@@ -64,7 +64,8 @@ const sessionCookie = "nemo_web_session=browser-session";
 
 test("production PostgreSQL TLS can be disabled only for an explicitly private container URL", () => {
   assert.equal(resolvePostgresSsl("postgres://db.example/webshell", "production"), "require");
-  assert.equal(resolvePostgresSsl("postgres://db/webshell?sslmode=disable", "production"), false);
+  assert.throws(() => resolvePostgresSsl("postgres://db.example/webshell?sslmode=disable", "production"), /only for private PostgreSQL hosts/);
+  assert.equal(resolvePostgresSsl("postgres://infra-db-1/webshell?sslmode=disable", "production"), false);
 });
 
 test("Headscale usernames are stable and owner-specific", () => {
