@@ -63,6 +63,23 @@ export class AgentStore {
     return row as { deviceId: string; ownerSub: string; publicKey: string; label: string } | undefined;
   }
 
+  listRemoteDevices(): Array<{ deviceId: string; ownerSub: string; publicKey: string; label: string; createdAt: string }> {
+    return this.db.prepare("SELECT device_id AS deviceId, owner_sub AS ownerSub, device_public_key AS publicKey, label, created_at AS createdAt FROM remote_devices ORDER BY created_at, device_id").all() as Array<{ deviceId: string; ownerSub: string; publicKey: string; label: string; createdAt: string }>;
+  }
+
+  saveRemoteDevice(device: { deviceId: string; ownerSub: string; publicKey: string; label: string }): void {
+    this.db.prepare("INSERT INTO remote_devices (device_id, owner_sub, device_public_key, label) VALUES (?, ?, ?, ?)").run(device.deviceId, device.ownerSub, device.publicKey, device.label);
+  }
+
+  revokeRemoteDevice(deviceId: string): boolean {
+    return this.db.prepare("DELETE FROM remote_devices WHERE device_id = ?").run(deviceId).changes > 0;
+  }
+
+  remoteAccessEnabled(): boolean { return (this.db.prepare("SELECT setting_value FROM app_settings WHERE setting_key = 'remote_access_enabled'").get() as { setting_value: string } | undefined)?.setting_value === "true"; }
+  setRemoteAccessEnabled(enabled: boolean): void {
+    this.db.prepare("INSERT INTO app_settings (setting_key, setting_value) VALUES ('remote_access_enabled', ?) ON CONFLICT(setting_key) DO UPDATE SET setting_value = excluded.setting_value").run(String(enabled));
+  }
+
   /** Admits a signed nonce atomically; expired rows are pruned and live rows are never evicted. */
   admitRemoteNonce(nonce: string, expiresAt: number, now: number): "accepted" | "replay" | "full" {
     return this.db.transaction(() => {
@@ -70,6 +87,14 @@ export class AgentStore {
       if ((this.db.prepare("SELECT COUNT(*) AS count FROM remote_seen_nonces WHERE expires_at > ?").get(now) as { count: number }).count >= 10_000) return "full" as const;
       return this.db.prepare("INSERT OR IGNORE INTO remote_seen_nonces (nonce, expires_at) VALUES (?, ?)").run(nonce, expiresAt).changes ? "accepted" as const : "replay" as const;
     })();
+  }
+
+  countLiveRemoteNonces(now: number): number {
+    return (this.db.prepare("SELECT COUNT(*) AS count FROM remote_seen_nonces WHERE expires_at > ?").get(now) as { count: number }).count;
+  }
+
+  listRemoteAudit(): Array<{ pathname: string; detail: string; outcome: string }> {
+    return this.db.prepare("SELECT pathname, detail, outcome FROM remote_audit_log ORDER BY id").all() as Array<{ pathname: string; detail: string; outcome: string }>;
   }
 
   recordRemoteAudit(event: { deviceId?: string; ownerSub?: string; eventType: string; method: string; pathname: string; outcome: string; detail?: string }): void {
