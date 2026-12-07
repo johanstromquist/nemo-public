@@ -119,8 +119,9 @@ export class NemoDashboard {
       request.headers["x-nemo-session"] = this.sessionToken;
       request.headers["x-nemo-remote-session"] = "true";
       void this.handle(request, response);
-    });
+    }, body => this.runner.handleRemotePairing(body));
     this.remoteListener = listener;
+    this.runner.setRemoteDeviceDisconnect(() => listener.disconnect());
     try {
       const handle = await listener.listen();
       await this.runner.startRemoteIngressPlugins(handle);
@@ -131,6 +132,7 @@ export class NemoDashboard {
   private async stopRemoteIngress(): Promise<void> {
     const listener = this.remoteListener;
     this.remoteListener = null;
+    this.runner.setRemoteDeviceDisconnect(undefined);
     if (listener) await listener.close();
   }
 
@@ -312,6 +314,13 @@ export class NemoDashboard {
         this.json(response, 200, { enabled: this.runner.store.remoteAccessEnabled(), listening: Boolean(this.remoteListener),
           devices: this.runner.store.listRemoteDevices().map(({ publicKey: _key, ...device }) => device), sessions: this.remoteListener?.activeSessions() ?? [] }); return;
       }
+      // GET /api/remote/tailscale* exposes connection settings and approval requests only to the loopback desktop.
+      if (request.method === "GET" && (url.pathname === "/api/remote/tailscale" || url.pathname === "/api/remote/tailscale/pair/pending")) {
+        if (!this.isLocalHost(request.headers.host)) { this.fail(response, 403, "Local dashboard host required."); return; }
+        const action = url.pathname.endsWith("/pending") ? "pair/pending" : "config";
+        const result = await this.runner.callPluginLocalApi("tailscale", action);
+        this.json(response, result?.status ?? 404, result?.body ?? { error: "Tailscale plugin is unavailable." }); return;
+      }
       if (request.method === "GET" && url.pathname === "/api/state") {
         const modelInfo = await this.runner.providerModelDisplayInfo();
         this.json(response, 200, readDashboardState(this.runner.store, modelInfo.defaults, modelInfo.names, this.runner.dashboardLastErrors,
@@ -381,6 +390,17 @@ export class NemoDashboard {
       if (request.method === "POST") {
         if (!this.authorizedMutation(request)) { this.fail(response, 403, "Dashboard session check failed."); return; }
         const body = await readJsonBody(request);
+        // These mutation routes inherit the same-origin session check and remain hidden from signed remote devices.
+        // POST /api/remote/tailscale/config and /pair/* require the local dashboard session.
+        const tailscaleRoutes: Record<string, string> = {
+          "/api/remote/tailscale/config": "configure", "/api/remote/tailscale/pair/start": "pair/start",
+          "/api/remote/tailscale/pair/approve": "pair/approve", "/api/remote/tailscale/pair/reject": "pair/reject",
+        };
+        const tailscaleAction = tailscaleRoutes[url.pathname];
+        if (tailscaleAction) {
+          const result = await this.runner.callPluginLocalApi("tailscale", tailscaleAction, body);
+          this.json(response, result?.status ?? 404, result?.body ?? { error: "Tailscale plugin is unavailable." }); return;
+        }
         if (url.pathname === "/api/remote/enable") {
           this.runner.store.setRemoteAccessEnabled(true);
           try { await this.startRemoteIngress(); } catch (error) { this.runner.store.setRemoteAccessEnabled(false); throw error; }
