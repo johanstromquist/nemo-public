@@ -1,93 +1,86 @@
-import { signedRequestHeaders } from "./browser-client.js";
-
-export interface PairedBrowserDevice { privateKey: CryptoKey; deviceId: string; ownerSub: string; }
+export interface SessionPageClient { postMessage(message: unknown, transfer: MessagePort[]): void; }
 export interface RoutedNemoRequest { target: URL; pathAndQuery: string; }
 
-/** Maps a shell URL to one Nemo path while retaining the exact upstream path used for signing. */
+/** Adds the Nemo prefix to shell API requests while leaving already-scoped page and asset URLs intact. */
 export function routeNemoRequest(requestUrl: string | URL, nemoId: string): RoutedNemoRequest {
   const url = new URL(requestUrl);
   const prefix = `/n/${encodeURIComponent(nemoId)}`;
-  const upstreamPath = url.pathname === prefix ? "/" : url.pathname.startsWith(`${prefix}/`) ? url.pathname.slice(prefix.length) : url.pathname;
+  if (url.pathname === prefix || url.pathname.startsWith(`${prefix}/`)) {
+    const pathAndQuery = `${url.pathname.slice(prefix.length) || "/"}${url.search}`;
+    return { target: url, pathAndQuery };
+  }
+  const pathAndQuery = `${url.pathname}${url.search}`;
   const target = new URL(url);
-  target.pathname = `${prefix}${upstreamPath === "/" ? "/" : upstreamPath}`;
-  return { target, pathAndQuery: `${upstreamPath}${url.search}` };
+  target.pathname = `${prefix}${url.pathname === "/" ? "/" : url.pathname}`;
+  return { target, pathAndQuery };
 }
 
-/** Signs and forwards any dashboard navigation, asset, API, or event-stream request without changing Nemo core authorization. */
-export async function signNemoRequest(request: Request, nemoId: string, device: PairedBrowserDevice, fetcher: typeof fetch = fetch): Promise<Response> {
-  const { target, pathAndQuery } = routeNemoRequest(request.url, nemoId);
-  const body = request.method === "GET" || request.method === "HEAD" ? new Uint8Array() : new Uint8Array(await request.clone().arrayBuffer());
+/** Retrieves the active credential from the controlled page on every request, so worker restarts need no durable state. */
+export function requestPageSessionCredential(client: SessionPageClient, nemoId: string, timeoutMs = 2_000): Promise<string | null> {
+  return new Promise(resolve => {
+    const channel = new MessageChannel();
+    let settled = false;
+    const finish = (credential: string | null): void => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      channel.port1.close();
+      resolve(credential);
+    };
+    const timer = setTimeout(() => finish(null), timeoutMs);
+    channel.port1.onmessage = event => {
+      const credential = (event.data as { credential?: unknown } | null)?.credential;
+      finish(typeof credential === "string" && credential.length > 0 ? credential : null);
+    };
+    try { client.postMessage({ type: "nemo-session-request", nemoId }, [channel.port2]); }
+    catch { finish(null); }
+  });
+}
+
+/** Forwards same-origin Nemo requests with the page-held session credential. */
+export async function forwardNemoRequest(request: Request, workerOrigin: string, nemoId: string,
+  client: SessionPageClient | undefined, fetcher: typeof fetch = fetch): Promise<Response> {
+  const url = new URL(request.url);
+  if (url.origin !== workerOrigin) return fetcher(request);
+  if (!client) return unauthorized();
+  const credential = await requestPageSessionCredential(client, nemoId);
+  if (!credential) return unauthorized();
+  const { target } = routeNemoRequest(request.url, nemoId);
   const headers = new Headers(request.headers);
-  const signed = await signedRequestHeaders({ ...device, method: request.method, pathAndQuery, body,
-    timestamp: String(Date.now()), nonce: randomNonce() });
-  signed.forEach((value, name) => headers.set(name, value));
-  const forwarded = new Request(target, { method: request.method, headers, ...(body.length ? { body } : {}), credentials: request.credentials,
-    cache: request.cache, redirect: request.redirect, referrer: request.referrer, integrity: request.integrity, keepalive: request.keepalive,
-    signal: request.signal, mode: request.mode === "navigate" ? "same-origin" : request.mode });
+  headers.set("X-Nemo-Remote-Session", credential);
+  const forwarded = new Request(target, { method: request.method, headers, body: request.body, credentials: request.credentials,
+    cache: request.cache, redirect: request.redirect, referrer: request.referrer, integrity: request.integrity,
+    keepalive: request.keepalive, signal: request.signal, mode: request.mode === "navigate" ? "same-origin" : request.mode,
+    ...(request.body ? { duplex: "half" } as RequestInit & { duplex: "half" } : {}) });
   return fetcher(forwarded);
 }
 
-/** Forwards requests outside the shell origin without adding device credentials. */
-export async function forwardScopedNemoRequest(request: Request, workerOrigin: string, nemoId: string,
-  device: PairedBrowserDevice, fetcher: typeof fetch = fetch): Promise<Response> {
-  if (new URL(request.url).origin !== workerOrigin) return fetcher(request);
-  return signNemoRequest(request, nemoId, device, fetcher);
-}
-
-function randomNonce(): string {
-  const bytes = crypto.getRandomValues(new Uint8Array(24));
-  let binary = "";
-  for (const byte of bytes) binary += String.fromCharCode(byte);
-  return btoa(binary).replace(/=/g, "").replace(/\+/g, "-").replace(/\//g, "_");
-}
+function unauthorized(): Response { return new Response(JSON.stringify({ error: "Open this Nemo session with your passkey first." }), { status: 401, headers: { "content-type": "application/json" } }); }
 
 function nemoIdFromPath(pathname: string): string | null {
   const match = /^\/n\/([A-Za-z0-9_-]{1,80})(?:\/|$)/.exec(pathname);
   return match?.[1] ? decodeURIComponent(match[1]) : null;
 }
 
-function nemoIdFromClientUrl(url: string): string | null {
-  try { return nemoIdFromPath(new URL(url).pathname); } catch { return null; }
-}
-
-async function loadPairedDevice(nemoId: string): Promise<PairedBrowserDevice | null> {
-  const db = await new Promise<IDBDatabase>((resolve, reject) => {
-    const opening = indexedDB.open("nemo-web-shell", 1);
-    opening.onupgradeneeded = () => opening.result.createObjectStore("device-keys");
-    opening.onsuccess = () => resolve(opening.result);
-    opening.onerror = () => reject(opening.error);
-  });
-  try {
-    return await new Promise<PairedBrowserDevice | null>((resolve, reject) => {
-      const request = db.transaction("device-keys", "readonly").objectStore("device-keys").get(nemoId);
-      request.onsuccess = () => resolve(request.result as PairedBrowserDevice | null);
-      request.onerror = () => reject(request.error);
-    });
-  } finally { db.close(); }
-}
-
 interface FetchEventLike extends Event { request: Request; clientId: string; respondWith(response: Promise<Response>): void; waitUntil?(promise: Promise<unknown>): void; }
-interface WorkerClients { get(id: string): Promise<{ url: string } | undefined>; }
+interface WorkerClients { get(id: string): Promise<SessionPageClient | undefined>; }
 interface WorkerScope { clients: WorkerClients; location: { origin: string }; addEventListener(type: string, listener: (event: FetchEventLike) => void): void; }
 
 const worker = globalThis as typeof globalThis & Partial<WorkerScope>;
 if (worker.clients && worker.addEventListener) {
   const addWorkerListener = worker.addEventListener.bind(worker) as unknown as (type: string, listener: (event: FetchEventLike) => void) => void;
   addWorkerListener("install", event => { event.waitUntil?.(Promise.resolve()); });
-  addWorkerListener("activate", event => {
-    event.waitUntil?.((worker.clients as WorkerClients & { claim?: () => Promise<void> }).claim?.() ?? Promise.resolve());
-  });
+  addWorkerListener("activate", event => { event.waitUntil?.((worker.clients as WorkerClients & { claim?: () => Promise<void> }).claim?.() ?? Promise.resolve()); });
   addWorkerListener("fetch", event => {
     const requestUrl = new URL(event.request.url);
+    // Cross-origin bypass comes before client lookup or session-message handling.
     if (requestUrl.origin !== worker.location?.origin) return;
-    if (requestUrl.pathname === "/sw.js" || requestUrl.pathname === "/nemo-client.js") return;
+    if (requestUrl.pathname === "/sw.js" || requestUrl.pathname === "/app.js" || requestUrl.pathname === "/nemo-client.js") return;
+    const nemoId = nemoIdFromPath(requestUrl.pathname);
+    if (!nemoId) return;
     event.respondWith((async () => {
-      let nemoId = nemoIdFromPath(requestUrl.pathname);
-      if (!nemoId && event.clientId) nemoId = nemoIdFromClientUrl((await worker.clients!.get(event.clientId))?.url ?? "");
-      if (!nemoId) return fetch(event.request);
-      const device = await loadPairedDevice(nemoId);
-      if (!device) return new Response(JSON.stringify({ error: "This browser is not paired with the selected Nemo." }), { status: 401, headers: { "content-type": "application/json" } });
-      return forwardScopedNemoRequest(event.request, worker.location!.origin, nemoId, device);
+      const client = event.clientId ? await worker.clients!.get(event.clientId) : undefined;
+      return forwardNemoRequest(event.request, worker.location!.origin, nemoId, client);
     })());
   });
 }

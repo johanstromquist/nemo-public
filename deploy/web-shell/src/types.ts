@@ -24,6 +24,8 @@ export interface PairedNemo {
   label: string;
   overlayOrigin: string;
   online: boolean;
+  /** Owner-bound passkey credential IDs accepted by this desktop. */
+  credentialIds?: string[];
 }
 
 export interface HeadscaleNode {

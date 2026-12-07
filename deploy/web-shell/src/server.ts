@@ -58,6 +58,8 @@ async function sessionFor(req: IncomingMessage, store: WebShellStore, now: numbe
 }
 
 function escapeHtml(value: string): string { return value.replace(/[&<>"']/g, (char) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", "\"": "&quot;", "'": "&#39;" })[char] ?? char); }
+function safeScriptJson(value: string): string { return JSON.stringify(value).replace(/</g, "\\u003c").replace(/>/g, "\\u003e").replace(/&/g, "\\u0026"); }
+function headerString(value: string | string[] | undefined): string { return Array.isArray(value) ? value[0] ?? "" : value ?? ""; }
 
 function makeDocument(session: WebSession | null, nonce: string): string {
   const auth = session
@@ -67,7 +69,7 @@ function makeDocument(session: WebSession | null, nonce: string): string {
   return `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Nemo remote access</title></head><body><main><h1>Nemo remote access</h1>${auth}${content}</main><script nonce="${nonce}" type="module" src="/app.js"></script></body></html>`;
 }
 
-/** Serves OIDC, owner-scoped Headscale enrollment and direct Nemo pairing, and the paired-Nemo proxy. */
+/** Serves OIDC, passkey pairing/session bootstrap, owner-scoped Headscale enrollment, and the paired-Nemo proxy. */
 export function createWebShellServer(options: { config: Config; store: WebShellStore; oidc?: Pick<OidcService, "beginLogin" | "completeLogin" | "logoutUrl">; headscale?: HeadscaleClient; fetcher?: typeof fetch; now?: () => number }): Server {
   const { config, store } = options;
   const oidc = options.oidc ?? new OidcService(config, store);
@@ -78,7 +80,7 @@ export function createWebShellServer(options: { config: Config; store: WebShellS
     void route(req, res).catch((error: unknown) => {
       // Route names only are logged; URLs, query strings, cookies, headers, and bodies can contain credentials.
       console.error(JSON.stringify({ event: "request_failed", method: req.method, route: routeName(req.url), errorType: error instanceof Error ? error.name : "unknown" }));
-      if (!res.headersSent) json(res, error instanceof Error && error.message === "Request body too large" ? 413 : 400, { error: error instanceof Error ? error.message : "Request failed" });
+      if (!res.headersSent) json(res, error instanceof HttpError ? error.status : error instanceof Error && error.message === "Request body too large" ? 413 : 400, { error: error instanceof Error ? error.message : "Request failed" });
       else res.destroy();
     });
   });
@@ -160,7 +162,9 @@ export function createWebShellServer(options: { config: Config; store: WebShellS
       if (!isSameOrigin(req, config)) return json(res, 403, { error: "Origin is not allowed" });
       if (!options.headscale) return json(res, 503, { error: "Headscale is unavailable" });
       const body = await readJson(req);
-      if (typeof body.nodeId !== "string" || typeof body.pairingCode !== "string" || !/^[A-Z0-9]{8}$/.test(body.pairingCode) || typeof body.deviceLabel !== "string" || body.deviceLabel.trim().length < 1 || body.deviceLabel.length > 80 || !validPublicKey(body.devicePublicKey)) return json(res, 400, { error: "Invalid pairing request" });
+      if (typeof body.nodeId !== "string" || typeof body.pairingCode !== "string" || !/^[A-HJ-NP-Z2-9]{8}$/.test(body.pairingCode)
+        || typeof body.deviceLabel !== "string" || body.deviceLabel.trim().length < 1 || body.deviceLabel.length > 80
+        || !validCredentialId(body.credentialId) || !validCosePublicKey(body.cosePublicKey)) return json(res, 400, { error: "Invalid passkey pairing request" });
       const username = headscaleUser(session.issuer, session.stableSubject);
       await options.headscale.ensureUser(username);
       const node = (await options.headscale.listNodes(username)).find((candidate) => candidate.id === body.nodeId);
@@ -169,14 +173,50 @@ export function createWebShellServer(options: { config: Config; store: WebShellS
       if (!overlayOrigin || !isOverlayOrigin(overlayOrigin)) return json(res, 409, { error: "Enrolled Nemo has no valid overlay address" });
       const paired = await fetcher(new URL("/api/remote/pair", overlayOrigin), {
         method: "POST", headers: { "content-type": "application/json" },
-        body: JSON.stringify({ pairingCode: body.pairingCode, ownerSub: session.stableSubject, deviceLabel: body.deviceLabel.trim(), devicePublicKey: body.devicePublicKey }),
+        body: JSON.stringify({ pairingCode: body.pairingCode, ownerSub: session.stableSubject, deviceLabel: body.deviceLabel.trim(), credentialId: body.credentialId, cosePublicKey: body.cosePublicKey }),
         redirect: "error", signal: AbortSignal.timeout(15_000),
       });
       if (!paired.ok) throw new Error(`Nemo pairing returned HTTP ${paired.status}`);
       const result = await paired.json() as { sas?: unknown; deviceId?: unknown };
       if (typeof result.sas !== "string" || !/^[A-Z0-9]{6}$/.test(result.sas) || typeof result.deviceId !== "string" || !/^[A-Za-z0-9_-]{1,80}$/.test(result.deviceId)) throw new Error("Nemo returned an invalid pairing response");
-      await store.saveNemo({ id: node.id, ownerSub: session.stableSubject, label: body.deviceLabel.trim(), overlayOrigin, online: node.online });
+      const existing = await store.getNemo(node.id);
+      await store.saveNemo({ id: node.id, ownerSub: session.stableSubject, label: body.deviceLabel.trim(), overlayOrigin, online: node.online,
+        credentialIds: [...new Set([...(existing?.credentialIds ?? []), body.credentialId])] });
       return json(res, 201, { nemoId: node.id, deviceId: result.deviceId, ownerSub: session.stableSubject, sas: result.sas });
+    }
+    if (path === "/api/remote/session/challenge" && req.method === "POST") {
+      if (!isSameOrigin(req, config)) return json(res, 403, { error: "Origin is not allowed" });
+      const body = await readJson(req);
+      if (typeof body.nemoId !== "string") return json(res, 400, { error: "Nemo ID is required" });
+      const nemo = await ownedNemo(session, body.nemoId);
+      const credentialIds = nemo.credentialIds ?? [];
+      if (credentialIds.length === 0) return json(res, 403, { error: "No passkey is paired with this Nemo" });
+      const response = await callNemo(nemo, session, "/api/remote/session/challenge", { credential_ids: credentialIds });
+      if (!response.ok) return json(res, response.status, { error: "Nemo refused a session challenge" });
+      const challenge = await response.json() as { challenge?: unknown; challengeId?: unknown; challenge_id?: unknown };
+      const challengeValue = typeof challenge.challenge === "string" ? challenge.challenge : "";
+      const challengeId = typeof challenge.challengeId === "string" ? challenge.challengeId : typeof challenge.challenge_id === "string" ? challenge.challenge_id : "";
+      if (!/^[A-Za-z0-9_-]{32,128}$/.test(challengeValue) || !challengeId || challengeId.length > 200) return json(res, 502, { error: "Nemo returned an invalid session challenge" });
+      return json(res, 200, { challengeId, publicKey: { challenge: challengeValue, rpId: config.publicOrigin.hostname,
+        userVerification: "required", allowCredentials: credentialIds.map(id => ({ type: "public-key", id })) } });
+    }
+    if (path === "/api/remote/session/open" && req.method === "POST") {
+      if (!isSameOrigin(req, config)) return json(res, 403, { error: "Origin is not allowed" });
+      const body = await readJson(req);
+      if (typeof body.nemoId !== "string" || !validCredentialId(body.credential_id) || typeof body.challengeId !== "string"
+        || !validAssertionBytes(body.authenticatorData) || !validAssertionBytes(body.clientDataJSON) || !validAssertionBytes(body.signature)) return json(res, 400, { error: "Invalid passkey assertion" });
+      const nemo = await ownedNemo(session, body.nemoId);
+      if (!nemo.credentialIds?.includes(body.credential_id)) return json(res, 403, { error: "Passkey is not paired with this Nemo" });
+      const response = await callNemo(nemo, session, "/api/remote/session/open", {
+        challengeId: body.challengeId, credential_id: body.credential_id, authenticatorData: body.authenticatorData,
+        clientDataJSON: body.clientDataJSON, signature: body.signature,
+      });
+      if (!response.ok) return json(res, response.status, { error: "Nemo refused the passkey assertion" });
+      const credential = response.headers.get("x-nemo-remote-session") ?? "";
+      if (!/^[A-Za-z0-9_-]{40,64}$/.test(credential)) return json(res, 502, { error: "Nemo returned an invalid remote session credential" });
+      res.setHeader("cache-control", "no-store");
+      res.setHeader("x-nemo-remote-session", credential);
+      return json(res, 200, { ok: true });
     }
     if (path.startsWith("/n/")) return proxyNemo(req, res, session, path);
     return json(res, 404, { error: "Not found" });
@@ -188,6 +228,8 @@ export function createWebShellServer(options: { config: Config; store: WebShellS
     const nemo = await store.getNemo(match[1]);
     if (!nemo || nemo.ownerSub !== session.stableSubject) return json(res, 403, { error: "Nemo is not paired to this account" });
     if (!isOverlayOrigin(nemo.overlayOrigin)) return json(res, 409, { error: "Paired Nemo has no valid overlay address" });
+    const remoteSession = headerString(req.headers["x-nemo-remote-session"]);
+    if (!/^[A-Za-z0-9_-]{40,64}$/.test(remoteSession)) return json(res, 401, { error: "Open this Nemo with its paired passkey first" });
     const target = new URL(nemo.overlayOrigin);
     target.pathname = match[2] || "/";
     target.search = new URL(req.url ?? "/", config.publicOrigin).search;
@@ -204,15 +246,20 @@ export function createWebShellServer(options: { config: Config; store: WebShellS
     if (contentType.includes("text/html") && upstream.body) {
       const source = await upstream.text();
       const nonce = upstream.headers.get("content-security-policy")?.match(/'nonce-([^']+)'/)?.[1];
+      const sessionCredential = headerString(req.headers["x-nemo-remote-session"]);
+      if (!nonce || !sessionCredential) return json(res, 502, { error: "Nemo page is missing its passkey session or script nonce" });
       const prefix = `/n/${encodeURIComponent(nemo.id)}`;
       const bootstrap = `<script${nonce ? ` nonce="${escapeHtml(nonce)}"` : ""} type="module" src="/nemo-client.js?nemo=${encodeURIComponent(nemo.id)}"></script>`;
+      // This nonce-scoped responder runs before module requests so an idle or restarted worker can ask the page for its memory-only credential.
+      const memoryBridge = `<script nonce="${escapeHtml(nonce)}">window.__nemoRemoteNemoId=${safeScriptJson(nemo.id)};window.__nemoRemoteSessionCredential=${safeScriptJson(sessionCredential)};navigator.serviceWorker?.addEventListener('message',e=>{const p=e.ports[0],d=e.data;if(p&&d?.type==='nemo-session-request')p.postMessage({credential:d.nemoId===window.__nemoRemoteNemoId?window.__nemoRemoteSessionCredential:null})});</script>`;
       let rewritten = source.replace(/\b(src|href|action)=(['"])\/(?!\/)/gi, (_match, attribute: string, quote: string) => `${attribute}=${quote}${prefix}/`);
       const importMap = /<script\b(?=[^>]*type=["']importmap["'])[^>]*>[\s\S]*?<\/script>/i;
       rewritten = importMap.test(rewritten)
-        ? rewritten.replace(importMap, matched => `${matched}${bootstrap}`)
-        : rewritten.replace(/<head(?:\s[^>]*)?>/i, head => `${head}${bootstrap}`);
+        ? rewritten.replace(importMap, matched => `${matched}${memoryBridge}${bootstrap}`)
+        : rewritten.replace(/<head(?:\s[^>]*)?>/i, head => `${head}${memoryBridge}${bootstrap}`);
       const responseHeaders: Record<string, string> = {};
       upstream.headers.forEach((value, name) => { if (!hopByHop.has(name.toLowerCase()) && name.toLowerCase() !== "content-length") responseHeaders[name] = value; });
+      responseHeaders["cache-control"] = "no-store";
       res.writeHead(upstream.status, responseHeaders);
       res.end(rewritten);
       return;
@@ -225,7 +272,22 @@ export function createWebShellServer(options: { config: Config; store: WebShellS
     // Streaming the body directly preserves SSE events; no response body or query string is logged.
     Readable.fromWeb(upstream.body as import("node:stream/web").ReadableStream).pipe(res);
   }
+
+  async function ownedNemo(session: WebSession, nemoId: string): Promise<import("./types.js").PairedNemo> {
+    const nemo = await store.getNemo(nemoId);
+    if (!nemo || nemo.ownerSub !== session.stableSubject) throw new HttpError(403, "Nemo is not paired to this account");
+    if (!isOverlayOrigin(nemo.overlayOrigin)) throw new HttpError(409, "Paired Nemo has no valid overlay address");
+    return nemo;
+  }
+
+  async function callNemo(nemo: import("./types.js").PairedNemo, session: WebSession, pathname: string, body: unknown, remoteSession?: string): Promise<Response> {
+    const headers: Record<string, string> = { "content-type": "application/json", "x-nemo-owner-sub": session.stableSubject };
+    if (remoteSession) headers["x-nemo-remote-session"] = remoteSession;
+    return fetcher(new URL(pathname, nemo.overlayOrigin), { method: "POST", headers, body: JSON.stringify(body), redirect: "error", signal: AbortSignal.timeout(15_000) });
+  }
 }
+
+class HttpError extends Error { constructor(readonly status: number, message: string) { super(message); } }
 
 function routeName(url = "/"): string {
   const path = new URL(url, "https://web-shell.invalid").pathname;
@@ -234,11 +296,9 @@ function routeName(url = "/"): string {
   return path;
 }
 
-function validPublicKey(value: unknown): value is JsonWebKey {
-  if (!value || typeof value !== "object") return false;
-  const key = value as JsonWebKey;
-  return key.kty === "EC" && key.crv === "P-256" && typeof key.x === "string" && typeof key.y === "string" && key.d === undefined;
-}
+function validCredentialId(value: unknown): value is string { return typeof value === "string" && /^[A-Za-z0-9_-]{16,1024}$/.test(value); }
+function validCosePublicKey(value: unknown): value is string { return typeof value === "string" && /^[A-Za-z0-9_-]{16,4096}$/.test(value); }
+function validAssertionBytes(value: unknown): value is string { return typeof value === "string" && /^[A-Za-z0-9_-]{8,8192}$/.test(value); }
 
 function serveClient(res: ServerResponse): void {
   res.writeHead(200, { "content-type": "text/javascript; charset=utf-8", "cache-control": "no-cache", "x-content-type-options": "nosniff" });
@@ -264,25 +324,32 @@ async function serveServiceWorker(res: ServerResponse): Promise<void> {
 }
 
 const clientScript = `
+import { openPasskeySession, registerPasskey } from '/browser-client.js';
 const status = document.querySelector('#pair-status');
 const enrollmentStatus = document.querySelector('#enroll-status');
 const serviceWorkerReady = (async () => {
   if (!('serviceWorker' in navigator)) throw new Error('This browser does not support secure Nemo pairing.');
   await navigator.serviceWorker.register('/sw.js', { scope: '/', type: 'module' });
   await navigator.serviceWorker.ready;
+  if (!navigator.serviceWorker.controller) await new Promise(resolve => navigator.serviceWorker.addEventListener('controllerchange', resolve, { once: true }));
 })();
-const db = await new Promise((resolve, reject) => {
-  const request = indexedDB.open('nemo-web-shell', 1);
-  request.onupgradeneeded = () => request.result.createObjectStore('device-keys');
-  request.onsuccess = () => resolve(request.result);
-  request.onerror = () => reject(request.error);
-});
-const putKey = (id, key) => new Promise((resolve, reject) => { const tx = db.transaction('device-keys', 'readwrite'); tx.objectStore('device-keys').put(key, id); tx.oncomplete = resolve; tx.onerror = () => reject(tx.error); });
 if (location.pathname === '/' && document.querySelector('#nemos')) {
   await serviceWorkerReady;
   fetch('/api/nemos').then(r => r.ok ? r.json() : null).then(data => {
     if (!data) return;
-    for (const nemo of data.nemos) { const li = document.createElement('li'); const a = document.createElement('a'); a.href = '/n/' + encodeURIComponent(nemo.id) + '/'; a.textContent = nemo.label + (nemo.online ? ' (online)' : ' (offline)'); li.append(a); document.querySelector('#nemos').append(li); }
+    for (const nemo of data.nemos) {
+      const li = document.createElement('li'); const button = document.createElement('button');
+      button.type = 'button'; button.textContent = nemo.label + (nemo.online ? ' (online)' : ' (offline)');
+      const openStatus = document.createElement('span');
+      button.addEventListener('click', async () => {
+        button.disabled = true; openStatus.textContent = ' Verify with your passkey…';
+        try {
+          await openPasskeySession(nemo.id);
+          location.assign('/n/' + encodeURIComponent(nemo.id) + '/');
+        } catch (error) { openStatus.textContent = error instanceof Error ? error.message : 'Could not open this Nemo.'; button.disabled = false; }
+      });
+      li.append(button, openStatus); document.querySelector('#nemos').append(li);
+    }
   }).catch(() => { status.textContent = 'Could not load paired Nemos.'; });
 }
 document.querySelector('#enroll')?.addEventListener('click', async () => {
@@ -300,14 +367,13 @@ if (document.querySelector('#pair')) fetch('/api/enrolled-nemos').then(r => r.ok
 document.querySelector('#pair')?.addEventListener('submit', async event => {
   event.preventDefault(); status.textContent = 'Starting secure pairing…';
   try {
-    const keys = await crypto.subtle.generateKey({ name: 'ECDSA', namedCurve: 'P-256' }, false, ['sign', 'verify']);
-    const publicKey = await crypto.subtle.exportKey('jwk', keys.publicKey);
     const form = new FormData(event.currentTarget);
     const nodeId = form.get('nodeId');
-    const response = await fetch('/api/pairings', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ nodeId, pairingCode: form.get('pairingCode'), deviceLabel: form.get('deviceLabel'), devicePublicKey: publicKey }) });
+    const deviceLabel = String(form.get('deviceLabel') || 'Nemo device');
+    const passkey = await registerPasskey(deviceLabel, location.hostname);
+    const response = await fetch('/api/pairings', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ nodeId, pairingCode: form.get('pairingCode'), deviceLabel, ...passkey }) });
     const result = await response.json(); if (!response.ok) throw new Error(result.error || 'Pairing failed');
-    if (typeof result.deviceId !== 'string' || typeof result.ownerSub !== 'string') throw new Error('Nemo did not return the paired device identity');
-    await putKey(result.nemoId, { privateKey: keys.privateKey, deviceId: result.deviceId, ownerSub: result.ownerSub }); status.textContent = 'Compare this code on desktop Nemo before approving: ' + result.sas;
+    status.textContent = 'Compare this code on desktop Nemo before approving: ' + result.sas;
   } catch (error) { status.textContent = error instanceof Error ? error.message : 'Pairing failed'; }
 });
 `;

@@ -30,6 +30,12 @@ export class PostgresStore implements WebShellStore {
         overlay_origin TEXT NOT NULL, online BOOLEAN NOT NULL DEFAULT FALSE, created_at BIGINT NOT NULL
       )`;
     await this.sql`CREATE INDEX IF NOT EXISTS paired_nemos_owner_idx ON paired_nemos(owner_sub, created_at)`;
+    await this.sql`
+      CREATE TABLE IF NOT EXISTS paired_nemo_credentials (
+        nemo_id TEXT NOT NULL REFERENCES paired_nemos(nemo_id) ON DELETE CASCADE,
+        owner_sub TEXT NOT NULL, credential_id TEXT NOT NULL,
+        PRIMARY KEY (nemo_id, credential_id)
+      )`;
   }
 
   async saveTransaction(stateHash: string, transaction: OidcTransaction): Promise<void> {
@@ -63,12 +69,17 @@ export class PostgresStore implements WebShellStore {
 
   async listNemos(ownerSub: string): Promise<PairedNemo[]> {
     const rows = await this.sql`SELECT nemo_id, owner_sub, label, overlay_origin, online FROM paired_nemos WHERE owner_sub = ${ownerSub} ORDER BY created_at, nemo_id`;
-    return rows.map((row) => ({ id: row.nemo_id, ownerSub: row.owner_sub, label: row.label, overlayOrigin: row.overlay_origin, online: row.online }));
+    const credentials = await this.sql`SELECT nemo_id, credential_id FROM paired_nemo_credentials WHERE owner_sub = ${ownerSub}`;
+    const ids = new Map<string, string[]>();
+    for (const row of credentials) ids.set(row.nemo_id, [...(ids.get(row.nemo_id) ?? []), row.credential_id]);
+    return rows.map((row) => ({ id: row.nemo_id, ownerSub: row.owner_sub, label: row.label, overlayOrigin: row.overlay_origin, online: row.online, credentialIds: ids.get(row.nemo_id) ?? [] }));
   }
 
   async getNemo(id: string): Promise<PairedNemo | null> {
     const [row] = await this.sql`SELECT nemo_id, owner_sub, label, overlay_origin, online FROM paired_nemos WHERE nemo_id = ${id}`;
-    return row ? { id: row.nemo_id, ownerSub: row.owner_sub, label: row.label, overlayOrigin: row.overlay_origin, online: row.online } : null;
+    if (!row) return null;
+    const credentials = await this.sql`SELECT credential_id FROM paired_nemo_credentials WHERE nemo_id = ${id} AND owner_sub = ${row.owner_sub}`;
+    return { id: row.nemo_id, ownerSub: row.owner_sub, label: row.label, overlayOrigin: row.overlay_origin, online: row.online, credentialIds: credentials.map(item => item.credential_id) };
   }
 
   async saveNemo(nemo: PairedNemo): Promise<void> {
@@ -77,5 +88,8 @@ export class PostgresStore implements WebShellStore {
       ON CONFLICT (nemo_id) DO UPDATE SET label = EXCLUDED.label, overlay_origin = EXCLUDED.overlay_origin, online = EXCLUDED.online
       WHERE paired_nemos.owner_sub = EXCLUDED.owner_sub RETURNING nemo_id`;
     if (rows.length === 0) throw new Error("Nemo ID is already paired to another owner");
+    for (const credentialId of nemo.credentialIds ?? []) {
+      await this.sql`INSERT INTO paired_nemo_credentials (nemo_id, owner_sub, credential_id) VALUES (${nemo.id}, ${nemo.ownerSub}, ${credentialId}) ON CONFLICT (nemo_id, credential_id) DO NOTHING`;
+    }
   }
 }
