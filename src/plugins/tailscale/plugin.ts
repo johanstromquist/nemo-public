@@ -10,9 +10,9 @@ import type { NemoPlugin, NemoPluginContext, PluginStatus } from "../types.js";
 import { DesktopPairing, PairingError, type PairingRequest } from "./pairing.js";
 
 const EXPECTED_HELPER_SHA256: Readonly<Record<string, string>> = {
-  "darwin-arm64": "730ee1a7dadbc7a28bf339fcf95b1162eb509e4d1b904af255371ed80a8af9ba",
-  "darwin-amd64": "e1ce645cf0fc90314bc0110d1d4a4c8806d4a161a49ec2d8ccde8bbee156c4b8",
-  "windows-amd64": "dcaa19c6bf7af435fd0f260e18d464b2c6538fdd6564483fa0df3f465ea5febd",
+  "darwin-arm64": "c7f01bac2bea08b6b69cc90f94a157149d070cd2226f3c8396c4053a6d971971",
+  "darwin-amd64": "9c8bae84207d85608108253a482e66697cae83a63609cf53549721772e53aba3",
+  "windows-amd64": "3446834f47dfb2b048931537c3247065865b4c0f68e86efa31360446aea71086",
 };
 const DEFAULT_CONTROL_URL = "https://hs.praxisnow.cc";
 const DEFAULT_HUB_URL = "https://nemo.praxisnow.cc";
