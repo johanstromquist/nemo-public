@@ -75,6 +75,11 @@ export class AgentStore {
     return this.db.prepare("DELETE FROM remote_devices WHERE device_id = ?").run(deviceId).changes > 0;
   }
 
+  /** Revokes every paired device after the configured Headscale control server changes. */
+  revokeAllRemoteDevices(): number {
+    return this.db.prepare("DELETE FROM remote_devices").run().changes;
+  }
+
   remoteAccessEnabled(): boolean { return (this.db.prepare("SELECT setting_value FROM app_settings WHERE setting_key = 'remote_access_enabled'").get() as { setting_value: string } | undefined)?.setting_value === "true"; }
   setRemoteAccessEnabled(enabled: boolean): void {
     this.db.prepare("INSERT INTO app_settings (setting_key, setting_value) VALUES ('remote_access_enabled', ?) ON CONFLICT(setting_key) DO UPDATE SET setting_value = excluded.setting_value").run(String(enabled));

@@ -23,6 +23,8 @@ export interface DashboardRemoteStatus {
   devices: Array<{ deviceId: string; label: string; createdAt: string }>;
   sessions: Array<{ deviceId: string; label: string; active: boolean; lastActivity: number }>;
 }
+interface TailscaleSettings { controlUrl: string; hubUrl: string; stateDir: string; status: { state: string; detail?: string }; }
+interface PendingPairingRequest { deviceId: string; ownerSub: string; label: string; sas: string; createdAt: number; }
 
 export class DashboardSettings {
   private readonly drafts = new Map<string, { value: string; revision: number; preserveEqual: boolean }>();
@@ -32,6 +34,9 @@ export class DashboardSettings {
   private remoteStatus: DashboardRemoteStatus | null = null;
   private remoteLoading = false;
   private remoteStatusLoaded = false;
+  private tailscaleSettings: TailscaleSettings | null = null;
+  private pendingPairings: PendingPairingRequest[] = [];
+  private activePairingCode = "";
 
   constructor(private readonly options: DashboardSettingsOptions) {}
 
@@ -50,6 +55,10 @@ export class DashboardSettings {
     this.remoteLoading = true;
     try { this.remoteStatus = await this.options.request<DashboardRemoteStatus>("/api/remote/status"); }
     catch { this.remoteStatus = null; }
+    try { this.tailscaleSettings = await this.options.request<TailscaleSettings>("/api/remote/tailscale"); }
+    catch { this.tailscaleSettings = null; }
+    try { this.pendingPairings = (await this.options.request<{ requests: PendingPairingRequest[] }>("/api/remote/tailscale/pair/pending")).requests; }
+    catch { this.pendingPairings = []; }
     finally { this.remoteLoading = false; this.remoteStatusLoaded = true; this.options.onRemoteStatus(this.remoteStatus); this.renderRemoteAccess(); }
   }
 
@@ -82,6 +91,54 @@ export class DashboardSettings {
     }
     if (!this.remoteStatus.devices.length) devices.append(this.options.node("p", "No paired devices."));
     section.append(devices);
+    this.renderTailscaleSettings(section);
+  }
+
+  private renderTailscaleSettings(section: HTMLElement): void {
+    section.append(this.options.node("h4", "Tailscale connection"));
+    if (!this.tailscaleSettings) { section.append(this.options.node("p", "Tailscale settings are unavailable.")); return; }
+    section.append(this.options.node("p", `Helper: ${this.tailscaleSettings.status.state}${this.tailscaleSettings.status.detail ? ` · ${this.tailscaleSettings.status.detail}` : ""}`));
+    const form = this.options.node("form"); form.className = "remote-access-actions";
+    const control = this.options.node("input"); control.type = "url"; control.required = true; control.value = this.tailscaleSettings.controlUrl;
+    const controlField = this.options.node("label"); controlField.className = "field"; controlField.append(this.options.node("span", "Control URL"), control);
+    const hub = this.options.node("input"); hub.type = "url"; hub.required = true; hub.value = this.tailscaleSettings.hubUrl;
+    const hubField = this.options.node("label"); hubField.className = "field"; hubField.append(this.options.node("span", "Hub URL"), hub);
+    const save = this.options.node("button", "Save Tailscale settings"); save.type = "submit"; save.className = "button";
+    form.append(controlField, hubField, save);
+    form.addEventListener("submit", async event => {
+      event.preventDefault();
+      const changed = control.value !== this.tailscaleSettings!.controlUrl;
+      if (changed && !window.confirm("Changing the control server clears this installation's Tailscale state and revokes paired devices. Continue?")) return;
+      try {
+        await this.options.request("/api/remote/tailscale/config", { method: "POST", body: JSON.stringify({ controlUrl: control.value, hubUrl: hub.value, confirmControlUrlChange: changed }) });
+        await this.loadRemoteStatus();
+      } catch (error) { this.options.notice(error instanceof Error ? error.message : "Tailscale settings could not be saved."); }
+    });
+    section.append(form);
+    const pair = this.options.node("button", "Start device pairing"); pair.type = "button"; pair.className = "button";
+    pair.addEventListener("click", async () => {
+      try {
+        const result = await this.options.request<{ pairingCode: string; expiresAt: number }>("/api/remote/tailscale/pair/start", { method: "POST", body: "{}" });
+        this.activePairingCode = result.pairingCode;
+        this.options.notice(`Pairing code ${result.pairingCode} expires in five minutes.`);
+        await this.loadRemoteStatus();
+      } catch (error) { this.options.notice(error instanceof Error ? error.message : "Pairing could not be started."); }
+    });
+    section.append(pair);
+    if (this.activePairingCode) section.append(this.options.node("p", `Pairing code: ${this.activePairingCode}`));
+    for (const request of this.pendingPairings) {
+      const row = this.options.node("div"); row.className = "inspector-row";
+      row.append(this.options.node("span", `${request.label} · Confirm code ${request.sas}`));
+      for (const decision of ["approve", "reject"] as const) {
+        const button = this.options.node("button", decision === "approve" ? "Approve" : "Reject"); button.type = "button"; button.className = "button";
+        button.addEventListener("click", async () => {
+          try { await this.options.request(`/api/remote/tailscale/pair/${decision}`, { method: "POST", body: JSON.stringify({ deviceId: request.deviceId }) }); await this.loadRemoteStatus(); }
+          catch (error) { this.options.notice(error instanceof Error ? error.message : "Pairing decision could not be saved."); }
+        });
+        row.append(button);
+      }
+      section.append(row);
+    }
   }
 
   private async runRemoteAction(endpoint: string): Promise<void> {

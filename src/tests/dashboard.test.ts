@@ -16,6 +16,9 @@ import { MAX_MESSAGE_LENGTH } from "../message-limits.js";
 import { parseNemoInboundMessage } from "../message-marker.js";
 import { chronologicalConversationTimeline } from "../conversation-timeline.js";
 import { createHash, generateKeyPairSync, sign } from "node:crypto";
+import { EventEmitter } from "node:events";
+import { PassThrough } from "node:stream";
+import { createTailscalePlugin } from "../plugins/tailscale/plugin.js";
 
 test("remote ingress verifies bridge signatures, blocks admin routes, and revokes devices and listener immediately", async t => {
   const root = await mkdtemp(path.join(os.tmpdir(), "nemo-remote-ingress-api-"));
@@ -55,6 +58,7 @@ test("remote ingress verifies bridge signatures, blocks admin routes, and revoke
     assert.equal((await fetch(route, { headers: badTokenHeaders })).status, 401);
     assert.equal((await fetch(route, { headers: signed("GET", "/api/state", "nonce-valid-route-0001") })).status, 200);
     assert.equal((await fetch(new URL("api/remote/disable", bridge.url), { method: "POST", headers: signed("POST", "/api/remote/disable", "nonce-admin-blocked-001") })).status, 403);
+    assert.equal((await fetch(new URL("api/remote/tailscale", bridge.url), { headers: signed("GET", "/api/remote/tailscale", "nonce-config-blocked-001") })).status, 403);
 
     const eventHeaders = signed("GET", "/events", "nonce-active-sse-000001");
     const events = await fetch(new URL("events", ingress.url), { headers: eventHeaders });
@@ -84,6 +88,60 @@ test("remote ingress verifies bridge signatures, blocks admin routes, and revoke
     assert.ok(runner.store.listRemoteAudit().some(row => row.pathname === "/api/remote/kill" && row.outcome === "success"));
     assert.equal((await fetch(new URL("api/remote/status", dashboard.url), { headers: { "X-Nemo-Session": session } })).status, 200);
   } finally { await dashboard.close(); await runner.close(); await rm(root, { recursive: true, force: true }); }
+});
+
+test("desktop pairing API limits redemption and persists a device only after local approval", async t => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "nemo-tailscale-pair-api-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  let helperConfig: Record<string, unknown> | undefined;
+  const plugin = createTailscalePlugin({ helperPath: path.join(root, "helper"), expectedSha256: "c".repeat(64), verify: async () => undefined,
+    spawn: () => {
+      const child = Object.assign(new EventEmitter(), { pid: 44, stdin: new PassThrough(), stdout: new PassThrough(), stderr: new PassThrough(), exitCode: null, signalCode: null }) as unknown as import("node:child_process").ChildProcess;
+      child.stdin?.on("data", chunk => { const line = String(chunk).trim(); if (line) helperConfig = JSON.parse(line) as Record<string, unknown>; });
+      return child;
+    }, stop: async () => undefined });
+  const runner = new NemoRunner({ dataDirectory: root, plugins: [plugin], runtimes: { antigravity: fakeRuntime("antigravity"), claude: fakeRuntime("claude"), codex: fakeRuntime("codex") } });
+  runner.store.setRemoteAccessEnabled(true);
+  const dashboard = new NemoDashboard(runner);
+  try {
+    await runner.start(); await dashboard.start();
+    const html = await (await fetch(dashboard.url)).text();
+    const session = /name="nemo-session" content="([^"]+)"/.exec(html)?.[1]; assert.ok(session);
+    const localHeaders = { "X-Nemo-Session": session, Origin: new URL(dashboard.url).origin, "Content-Type": "application/json" };
+    const configResponse = await fetch(new URL("api/remote/tailscale", dashboard.url));
+    assert.equal(configResponse.status, 200);
+    const config = await configResponse.json() as { controlUrl: string; hubUrl: string };
+    assert.deepEqual(config, { controlUrl: "https://hs.praxisnow.cc", hubUrl: "https://nemo.praxisnow.cc", stateDir: path.join(root, "plugins", "tailscale", "tsnet-state"), status: { state: "starting" } });
+    assert.equal(JSON.stringify(config).match(/read-only|mode/gi), null);
+    assert.ok(helperConfig);
+    const startResponse = await fetch(new URL("api/remote/tailscale/pair/start", dashboard.url), { method: "POST", headers: localHeaders, body: "{}" });
+    assert.equal(startResponse.status, 200);
+    const started = await startResponse.json() as { pairingCode: string; expiresAt: number };
+    assert.match(started.pairingCode, /^[A-HJ-NP-Z2-9]{8}$/);
+    const pendingResponse = await fetch(new URL("api/remote/tailscale/pair/pending", dashboard.url));
+    assert.deepEqual(await pendingResponse.json(), { requests: [] });
+    const device = generateKeyPairSync("ec", { namedCurve: "prime256v1" });
+    const body = JSON.stringify({ pairingCode: started.pairingCode, ownerSub: "owner-1", deviceLabel: "Phone", devicePublicKey: device.publicKey.export({ format: "jwk" }) });
+    // The local API is responsible for issuing codes and confirming requests; the authenticated hub submits redemption over its bridge.
+    const bridgeToken = String(helperConfig.bridgeToken);
+    const bridgeUrl = String(helperConfig.bridgeUrl);
+    const accepted = await fetch(new URL("/api/remote/pair", bridgeUrl), { method: "POST", headers: { "X-Nemo-Bridge-Token": bridgeToken, "Content-Type": "application/json" }, body });
+    assert.equal(accepted.status, 202);
+    const invalidBody = JSON.stringify({ pairingCode: "ZZZZZZZZ", ownerSub: "rate-limit-owner", deviceLabel: "Phone", devicePublicKey: device.publicKey.export({ format: "jwk" }) });
+    for (let attempt = 0; attempt < 10; attempt++) {
+      assert.equal((await fetch(new URL("/api/remote/pair", bridgeUrl), { method: "POST", headers: { "X-Nemo-Bridge-Token": bridgeToken, "Content-Type": "application/json" }, body: invalidBody })).status, 404);
+    }
+    assert.equal((await fetch(new URL("/api/remote/pair", bridgeUrl), { method: "POST", headers: { "X-Nemo-Bridge-Token": bridgeToken, "Content-Type": "application/json" }, body: invalidBody })).status, 429);
+    const pending = await (await fetch(new URL("api/remote/tailscale/pair/pending", dashboard.url))).json() as { requests: Array<{ deviceId: string; sas: string; label: string }> };
+    assert.equal(pending.requests.length, 1);
+    assert.equal(pending.requests[0]?.label, "Phone");
+    assert.match(pending.requests[0]?.sas ?? "", /^[A-F0-9]{6}$/);
+    assert.equal(runner.store.listRemoteDevices().length, 0, "redemption cannot auto-approve a device");
+    const approved = await fetch(new URL("api/remote/tailscale/pair/approve", dashboard.url), { method: "POST", headers: localHeaders,
+      body: JSON.stringify({ deviceId: pending.requests[0]!.deviceId }) });
+    assert.equal(approved.status, 200);
+    assert.equal(runner.store.listRemoteDevices().length, 1);
+  } finally { await dashboard.close(); await runner.close(); }
 });
 
 test("runner close closes remote ingress before waiting for a plugin stop", async t => {

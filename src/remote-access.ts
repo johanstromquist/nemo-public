@@ -20,7 +20,8 @@ export class RemoteIngressListener {
   readonly bridgeToken = randomBytes(32).toString("base64url");
   private readonly security: RemoteAccessSecurity;
   constructor(store: AgentStore,
-    private readonly dispatch: (request: IncomingMessage, response: ServerResponse, principal: Extract<RemoteDecision, { ok: true }>, body: Buffer) => void) {
+    private readonly dispatch: (request: IncomingMessage, response: ServerResponse, principal: Extract<RemoteDecision, { ok: true }>, body: Buffer) => void,
+    private readonly pairDispatch?: (body: unknown) => { status: number; body: unknown } | undefined) {
     this.security = new RemoteAccessSecurity(store, this.bridgeToken);
     this.server = createServer((request, response) => { void this.handleRequest(request, response); });
     this.server.on("connection", socket => { this.sockets.set(socket, ""); socket.once("close", () => {
@@ -51,6 +52,17 @@ export class RemoteIngressListener {
       for await (const chunk of request) { const bytes = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk); size += bytes.length; if (size > 256 * 1024) { response.writeHead(413).end(); return; } chunks.push(bytes); }
       const body = Buffer.concat(chunks);
       const headers = Object.fromEntries(Object.entries(request.headers).map(([key, value]) => [key, Array.isArray(value) ? value[0] : value]));
+      // The overlay hub may submit an enrollment request using only the per-run bridge token.
+      // Keep this exception exact and separate from signed requests for already paired devices.
+      if (request.method === "POST" && request.url === "/api/remote/pair" && headers["x-nemo-bridge-token"] === this.bridgeToken) {
+        if (body.length > 16 * 1024) { response.writeHead(413).end(); return; }
+        let payload: unknown;
+        try { payload = JSON.parse(body.toString("utf8")) as unknown; } catch { response.writeHead(400).end(); return; }
+        const result = this.pairDispatch?.(payload);
+        if (!result) { response.writeHead(404).end(); return; }
+        response.writeHead(result.status, { "content-type": "application/json" }).end(JSON.stringify(result.body));
+        return;
+      }
       const result = await this.security.authorize({ method: request.method ?? "GET", pathAndQuery: request.url ?? "/", body, headers });
       if (!result.ok) { response.writeHead(result.status, { "content-type": "application/json" }).end(JSON.stringify({ error: result.reason })); return; }
       this.lastActivity.set(result.deviceId, Date.now());

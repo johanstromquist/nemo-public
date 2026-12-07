@@ -108,6 +108,7 @@ export class NemoRunner {
   private readonly teamIdleMonitor: TeamIdleMonitor;
   private readonly pluginManager: PluginManager;
   private remoteIngressShutdown?: () => Promise<void>;
+  private remoteDeviceDisconnect: (() => void) | undefined;
   private readonly usageByProvider: Record<Provider, TokenUsage | null> = Object.fromEntries(RUNTIME_PROVIDER_IDS.map(provider => [provider, null])) as Record<Provider, TokenUsage | null>;
   private readonly plansByProvider: Record<Provider, ProviderPlanStatus> = Object.fromEntries(RUNTIME_PROVIDER_IDS.map(provider =>
     [provider, unavailablePlan(providerMetadata(provider)?.usageUnavailableMessage ?? "Provider usage and plan status have not been reported in this run.")])) as Record<Provider, ProviderPlanStatus>;
@@ -123,7 +124,7 @@ export class NemoRunner {
     this.onError = options.onError;
     this.prepareConfig = options.prepareRuntimeConfig ?? prepareRuntimeConfig;
     this.store = new AgentStore(path.join(this.data, "nemo.sqlite"));
-    this.pluginManager = new PluginManager(this.data, options.plugins ?? [], { audit: (_pluginId, eventType, outcome, detail) => {
+    this.pluginManager = new PluginManager(this.data, options.plugins ?? [], { store: this.store, disconnectRemoteDevices: () => this.remoteDeviceDisconnect?.(), audit: (_pluginId, eventType, outcome, detail) => {
       this.store.recordRemoteAudit({ eventType, method: "PLUGIN", pathname: "/api/remote/plugins", outcome, ...(detail ? { detail } : {}) });
     } });
     const agentIds = new Set(this.store.listAgents().map(agent => agent.id));
@@ -160,11 +161,17 @@ export class NemoRunner {
 
   get hasRemoteIngressPlugin(): boolean { return this.pluginManager.hasCapability("remote_ingress"); }
   get remoteIngressPluginIds(): string[] { return this.pluginManager.remoteIngressPluginIds; }
+  get remoteSettingsPanels(): ReturnType<PluginManager["getSettingsPanels"]> { return this.pluginManager.getSettingsPanels(); }
+  /** Dispatches the one bridge-only pairing request to a started first-party plugin. */
+  handleRemotePairing(body: unknown): { status: number; body: unknown } | undefined { return this.pluginManager.handleRemotePair(body); }
+  /** Dispatches a fixed local Settings action without exposing plugin modules to dashboard code. */
+  callPluginLocalApi(pluginId: string, action: string, body?: unknown): Promise<{ status: number; body: unknown } | undefined> { return this.pluginManager.callLocalApi(pluginId, action, body); }
   setRemoteIngressShutdown(shutdown: () => Promise<void>): void { this.remoteIngressShutdown = shutdown; }
+  setRemoteDeviceDisconnect(disconnect?: () => void): void { this.remoteDeviceDisconnect = disconnect; }
   async startRemoteIngressPlugins(handle: import("./remote-access.js").RemoteIngressHandle): Promise<void> {
     if (this.store.remoteAccessEnabled()) await this.pluginManager.startEnabled(this.remoteIngressPluginIds, handle);
   }
-  async stopRemoteIngressPlugins(): Promise<void> { await this.pluginManager.stopAll(); }
+  async stopRemoteIngressPlugins(): Promise<void> { await this.pluginManager.stopRemoteIngress(); }
 
   /** Recovers interrupted archive rotations, restores working sessions, and starts saved seats. */
   async start(): Promise<void> {
@@ -179,6 +186,7 @@ export class NemoRunner {
       return runtime.transcriptPath(session.agentId, session.sessionId, session.workspace);
     });
     await this.ipc.start();
+    await this.pluginManager.startAll();
     this.started = true;
     this.teamIdleMonitor.start();
     for (const agent of this.store.listAgents()) {

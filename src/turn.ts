@@ -1,6 +1,7 @@
 import path from "node:path";
 import { NemoRunner } from "./runner.js";
 import { NemoDashboard } from "./dashboard.js";
+import { createTailscalePlugin } from "./plugins/tailscale/plugin.js";
 
 const args = process.argv.slice(2);
 const resumeMode = args[0] === "--resume";
@@ -16,6 +17,7 @@ if ((resumeMode && !args[1]) || ["claude", "codex"].includes(args[0] ?? "")) {
   process.exitCode = 2;
 } else {
   const runner = new NemoRunner({
+    plugins: [createTailscalePlugin()],
     onTurn: (agent, result) => process.stdout.write(`${JSON.stringify({ agentId: agent.id, conversationId: result.conversationId, turnId: result.turnId,
       text: result.text, usage: result.usage, plan: result.plan, guardEvidence: result.guardEvidence,
       ...(result.guardLaunchDiagnostics ? { guardLaunchDiagnostics: result.guardLaunchDiagnostics } : {}) })}\n`),
