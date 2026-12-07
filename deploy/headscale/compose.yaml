@@ -1,0 +1,59 @@
+name: nemo-headscale
+
+services:
+  headscale:
+    image: ghcr.io/johanstromquist/nemo-headscale:${NEMO_HEADSCALE_TAG:?Set NEMO_HEADSCALE_TAG in .env}
+    restart: unless-stopped
+    read_only: true
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,size=16m
+      - /var/run/headscale:rw,noexec,nosuid,size=1m
+    ports:
+      - "${HEADSCALE_HTTPS_BIND:-0.0.0.0:443}:8080/tcp"
+      - "${HEADSCALE_STUN_BIND:-0.0.0.0:3478}:3478/udp"
+    volumes:
+      - headscale_data:/var/lib/headscale
+      - ./acl.hujson:/etc/headscale/acl.hujson:ro
+    secrets:
+      - noise_private_key
+      - postgres_password
+    environment:
+      HEADSCALE_SERVER_URL: ${HEADSCALE_SERVER_URL:?Set HEADSCALE_SERVER_URL in .env}
+      HEADSCALE_TLS_MODE: ${HEADSCALE_TLS_MODE:-acme}
+      HEADSCALE_TLS_LETSENCRYPT_HOSTNAME: ${HEADSCALE_TLS_LETSENCRYPT_HOSTNAME:-}
+      HEADSCALE_DERP_PUBLIC_IPV4: ${HEADSCALE_DERP_PUBLIC_IPV4:-}
+      HEADSCALE_DERP_PUBLIC_IPV6: ${HEADSCALE_DERP_PUBLIC_IPV6:-}
+      HEADSCALE_DATABASE_TYPE: ${HEADSCALE_DATABASE_TYPE:-sqlite}
+      HEADSCALE_DATABASE_POSTGRES_HOST: ${HEADSCALE_DATABASE_POSTGRES_HOST:-postgres}
+      HEADSCALE_DATABASE_POSTGRES_PORT: ${HEADSCALE_DATABASE_POSTGRES_PORT:-5432}
+      HEADSCALE_DATABASE_POSTGRES_NAME: ${HEADSCALE_DATABASE_POSTGRES_NAME:-headscale}
+      HEADSCALE_DATABASE_POSTGRES_USER: ${HEADSCALE_DATABASE_POSTGRES_USER:-headscale}
+      HEADSCALE_DATABASE_POSTGRES_SSL: ${HEADSCALE_DATABASE_POSTGRES_SSL:-false}
+
+  postgres:
+    image: postgres:18.7-alpine3.24
+    profiles: [postgres]
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: ${HEADSCALE_DATABASE_POSTGRES_NAME:-headscale}
+      POSTGRES_USER: ${HEADSCALE_DATABASE_POSTGRES_USER:-headscale}
+      POSTGRES_PASSWORD_FILE: /run/secrets/postgres_password
+    secrets:
+      - postgres_password
+    volumes:
+      - postgres_data:/var/lib/postgresql
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U \"$${POSTGRES_USER}\" -d \"$${POSTGRES_DB}\""]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+volumes:
+  headscale_data:
+  postgres_data:
+
+secrets:
+  noise_private_key:
+    file: ${HEADSCALE_NOISE_PRIVATE_KEY_FILE:?Set HEADSCALE_NOISE_PRIVATE_KEY_FILE in .env}
+  postgres_password:
+    file: ${HEADSCALE_POSTGRES_PASSWORD_FILE:-/dev/null}
