@@ -45,8 +45,8 @@ Run the build on a self-hosted builder with Docker Buildx and authenticated acce
 Use the requested host directory with Colima and Docker Compose:
 
 ```sh
-sudo mkdir -p /Users/pebble/srv/containers/headscale/secrets
-cd /Users/pebble/srv/containers/headscale
+mkdir -p "$HOME/srv/containers/headscale/secrets"
+cd "$HOME/srv/containers/headscale"
 cp /path/to/deploy/headscale/compose.yaml .
 cp /path/to/deploy/headscale/acl.hujson .
 cp /path/to/deploy/headscale/.env.example .env
@@ -70,9 +70,16 @@ For SQLite, stop Headscale before copying the named volume so the database and W
 
 ```sh
 docker compose stop headscale
-# For SQLite, export the stopped named volume. For PostgreSQL, replace this with the pg_dump command below.
-docker run --rm -v nemo-headscale_headscale_data:/volume:ro -v "$PWD:/backup" alpine:3.22 sh -c 'tar -C /volume -czf /backup/headscale-state-backup.tar.gz .'
-tar -czf - .env compose.yaml acl.hujson secrets headscale-state-backup.tar.gz | age -r '<backup-recipient-public-key>' -o headscale-backup.tar.gz.age
+# SQLite: stream the stopped database volume and deployment files directly into age.
+docker run --rm -v nemo-headscale_headscale_data:/volume:ro -v "$PWD:/backup:ro" debian:bookworm-slim \
+  sh -c 'tar -czf - -C /volume . -C /backup .env compose.yaml acl.hujson secrets' \
+  | age -r '<backup-recipient-public-key>' -o headscale-sqlite-backup.tar.gz.age
+
+# PostgreSQL alternative: encrypt the database dump and deployment files as separate streams.
+docker compose exec -T postgres pg_dump -U headscale headscale \
+  | age -r '<backup-recipient-public-key>' -o headscale-postgres-backup.sql.age
+tar -czf - .env compose.yaml acl.hujson secrets \
+  | age -r '<backup-recipient-public-key>' -o headscale-config-and-secrets.tar.gz.age
 ```
 
-For PostgreSQL, create `headscale-state-backup.tar.gz` from `docker compose exec -T postgres pg_dump -U headscale headscale` output instead of exporting the SQLite volume. Verify the encrypted archive can be decrypted and restored in an isolated test before relying on it. Keep the database dump, secret key and matching package/config tag in the same backup set.
+The SQLite command streams the database volume, config and Noise key into one encrypted file without staging plaintext. The PostgreSQL commands stream the database dump and config/Noise key into separate encrypted files. Verify the encrypted backup set can be decrypted and restored in an isolated test before relying on it.
