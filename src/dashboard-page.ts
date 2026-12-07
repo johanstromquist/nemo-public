@@ -45,6 +45,7 @@ body[data-theme="light"] .tree-avatar.master,body[data-theme="light"] .agent-ava
 <symbol id="i-file" viewBox="0 0 24 24"><path d="M13 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V9zM13 2v7h7M8 13h8M8 17h8"/></symbol>
 <symbol id="i-download" viewBox="0 0 24 24"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4M7 10l5 5 5-5M12 15V3"/></symbol>
 <symbol id="i-close" viewBox="0 0 24 24"><path d="m18 6-12 12M6 6l12 12"/></symbol>
+<symbol id="i-menu" viewBox="0 0 24 24"><path d="M4 6h16M4 12h16M4 18h16"/></symbol>
 <symbol id="i-settings" viewBox="0 0 24 24"><circle cx="12" cy="12" r="3"/><path d="m19.4 15 .1.1a1.7 1.7 0 1 1-2.4 2.4l-.1-.1a1.7 1.7 0 0 0-2.9 1.2v.2a1.7 1.7 0 1 1-3.4 0v-.2a1.7 1.7 0 0 0-2.9-1.2l-.1.1a1.7 1.7 0 1 1-2.4-2.4l.1-.1a1.7 1.7 0 0 0-1.2-2.9H4a1.7 1.7 0 1 1 0-3.4h.2a1.7 1.7 0 0 0 1.2-2.9l-.1-.1a1.7 1.7 0 1 1 2.4-2.4l.1.1a1.7 1.7 0 0 0 2.9-1.2V2a1.7 1.7 0 1 1 3.4 0v.2a1.7 1.7 0 0 0 2.9 1.2l.1-.1a1.7 1.7 0 1 1 2.4 2.4l-.1.1a1.7 1.7 0 0 0 1.2 2.9h.2a1.7 1.7 0 1 1 0 3.4h-.2a1.7 1.7 0 0 0-1.2 2.9Z"/></symbol>
 <symbol id="i-workspace" viewBox="0 0 24 24"><path d="M3 7.5 5 4h5l2 2h7a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/><path d="M3 9h18"/></symbol>
 </svg>
@@ -55,9 +56,12 @@ body[data-theme="light"] .tree-avatar.master,body[data-theme="light"] .agent-ava
     <nav id="agent-tree" class="tree" aria-label="Agents"></nav>
     <div class="sidebar-actions"><button class="side-action" id="new-agent"><svg class="icon"><use href="#i-plus"/></svg><span>New agent</span></button><button class="side-action" id="new-team"><svg class="icon"><use href="#i-team"/></svg><span>New team</span></button></div>
   </aside>
+  <button class="mobile-backdrop" id="mobile-backdrop" type="button" aria-label="Close navigation and inspector" hidden></button>
   <main class="main">
     <header class="topbar">
+      <button class="icon-button menu-toggle" id="menu-toggle" type="button" aria-label="Open conversations" title="Open conversations"><svg class="icon"><use href="#i-menu"/></svg></button>
       <div class="identity"><div class="agent-avatar master" id="active-avatar">N</div><div class="identity-copy"><div class="identity-title"><h1 id="active-name">Nemo</h1><span class="status-dot idle" id="active-dot"></span></div><div class="identity-meta"><span id="active-role">Master</span><span class="separator-dot">·</span><span class="activity-line" id="active-activity">Ready when you are</span><span class="separator-dot" id="active-model-separator">·</span><span class="activity-line" id="active-model"></span></div></div></div>
+      <span class="remote-session-pill" id="remote-session-pill" hidden>Remote session</span>
       <div id="remote-session-banner" class="remote-session-banner" hidden><strong>Remote session active</strong><span id="remote-session-device"></span><button class="button" id="remote-session-disconnect" type="button">Disconnect</button></div>
       <div class="header-actions"><button class="icon-button" id="theme-toggle" aria-label="Switch appearance" title="Switch appearance"><svg class="icon"><use href="#i-sun"/></svg></button><button class="icon-button" id="inspector-toggle" aria-label="Open workspace inspector" title="Workspace inspector"><svg class="icon"><use href="#i-panel"/></svg></button></div>
     </header>
