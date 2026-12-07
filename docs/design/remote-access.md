@@ -10,7 +10,7 @@ Enable a Nemo user to reach their local Nemo dashboard from a phone browser with
 
 The system has four parts:
 
-1. **Headscale control plane**: a self-hosted Tailscale-compatible coordination server (one hosted instance operated for Nemo users, plus a container deployment package so organisations such as SSI can run their own instance on Azure or another container platform).
+1. **Headscale control plane**: a self-hosted Tailscale-compatible coordination server (one hosted instance operated for Nemo users, plus a container deployment package so an organisation can run its own instance on Azure or another container platform).
 2. **Nemo plugin infrastructure**: a minimal, least-privilege extension surface in Nemo core that isolates optional capabilities from core runtime logic.
 3. **Configurable Tailscale plugin**: a bundled Go helper built on `tsnet` (macOS and Windows) managed by Nemo. It joins the configured Headscale control plane (defaulting to our hosted Headscale server; configurable to an organisation's Headscale server or `https://controlplane.tailscale.com`) and bridges authenticated remote requests into Nemo core.
 4. **Hosted web shell and pluggable OIDC sign-in**: a web proxy (for example `nemo.praxisnow.cc` on our hosted instance, or an organisation-hosted URL) that authenticates users via Porter (Authentik at `auth.praxisnow.cc`) or Microsoft Entra ID, lists their paired Nemo installs, and proxies HTTP and Server-Sent Events (SSE) traffic over the private Tailscale mesh to each paired Nemo node.
@@ -103,7 +103,7 @@ All remote-access safety controls are enforced in Nemo core on the desktop, neve
 
 ### 1.6 Organisational self-hosting trust boundary and instance separation
 
-Organisations such as SSI can deploy the Headscale service and web shell as a self-contained container package on their own infrastructure (for example Azure Container Apps, AKS, or a managed Linux VM).
+An organisation can deploy the Headscale service and web shell as a self-contained container package on its own infrastructure (for example Azure Container Apps, AKS, or a managed Linux VM).
 
 | Security property | Requirement |
 | --- | --- |
@@ -159,7 +159,7 @@ Every request arriving on the remote-ingress listener is tagged `source: "remote
 | Setting | Default | Override / self-hosting behavior |
 | --- | --- | --- |
 | `enabled` | `false` | Must be explicitly enabled on desktop |
-| `controlUrl` | Hosted Headscale URL (for example `https://hs.praxisnow.cc`) | Configurable in Settings or via `NEMO_TAILSCALE_CONTROL_URL` to an organisation's Headscale server (for example `https://hs.nemo.ssi.example`) or `https://controlplane.tailscale.com` |
+| `controlUrl` | Hosted Headscale URL (for example `https://hs.praxisnow.cc`) | Configurable in Settings or via `NEMO_TAILSCALE_CONTROL_URL` to an organisation's Headscale server (for example `https://hs.nemo.<org-domain>`) or `https://controlplane.tailscale.com` |
 | `hubUrl` | Hosted web shell URL (for example `https://nemo.praxisnow.cc`) | Configurable to the organisation's web shell URL; displayed during pairing |
 | `stateDir` | `<NEMO_DATA_DIR>/plugins/tailscale/tsnet-state` | Stores encrypted/mode-600 `tsnet` machine identity; wiped automatically if `controlUrl` changes |
 | `defaultDeviceMode` | `read-only` | New paired devices start in `read-only` until explicitly promoted to `interactive` on desktop |
@@ -175,23 +175,23 @@ Every request arriving on the remote-ingress listener is tagged `source: "remote
 
 ### Deploy unit
 
-Both Johan's hosted instance and an organisation-hosted deployment (starting with SSI on Azure) use the same container package:
+Both Johan's hosted instance and an organisation-hosted deployment (for example on Azure) use the same container package:
 
 | Container / component | Image / technology | Persistent state | Exposed ports |
 | --- | --- | --- | --- |
 | `headscale` | Official pinned `headscale/headscale` release | PostgreSQL database + mounted secret Noise private key + generated ACL policy file | Public HTTPS `443` directly (NO Cloudflare Proxy/Tunnel) |
 | `nemo-web-shell` | Node/TypeScript container (`nemo-web-shell`) with embedded `tsnet` client (`tag:nemo-hub`) | PostgreSQL tables (`users`, `paired_nemos`, `web_sessions`) + `tsnet` hub state volume | Public HTTPS `443` (behind reverse proxy, Azure Ingress, or Cloudflare Tunnel) |
-| `postgres` | Managed PostgreSQL (Azure Database for PostgreSQL Flexible Server on SSI, or container on small VPS) | Encrypted disk + daily encrypted backups | Internal private network only |
-| `reverse-proxy` | Caddy (on VPS/self-hosted) or Azure Container Apps / AKS Ingress (on SSI Azure) | Automatic TLS certs (Let's Encrypt / Azure Managed Certs) | Public HTTPS `443` (and optional UDP `3478` if running self-hosted DERP) |
+| `postgres` | Managed PostgreSQL (Azure Database for PostgreSQL Flexible Server, or container on small VPS) | Encrypted disk + daily encrypted backups | Internal private network only |
+| `reverse-proxy` | Caddy (on VPS/self-hosted) or Azure Container Apps / AKS Ingress | Automatic TLS certs (Let's Encrypt / Azure Managed Certs) | Public HTTPS `443` (and optional UDP `3478` if running self-hosted DERP) |
 
 ### What an organisation configures
 
-| Configuration item | Johan's hosted instance | SSI (Azure) example |
+| Configuration item | Johan's hosted instance | Organisation self-hosted (Azure) example |
 | --- | --- | --- |
-| Public hostnames | `hs.praxisnow.cc` (direct VPS HTTPS/443), `nemo.praxisnow.cc` | `hs.nemo.<ssi-domain>` (direct L4/TLS), `nemo.<ssi-domain>` |
+| Public hostnames | `hs.praxisnow.cc` (direct VPS HTTPS/443), `nemo.praxisnow.cc` | `hs.nemo.<org-domain>` (direct L4/TLS), `nemo.<org-domain>` |
 | OIDC provider | Porter (Authentik at `auth.praxisnow.cc`, slug `nemo`) | Microsoft Entra ID (single-tenant `https://login.microsoftonline.com/<tenant-id>/v2.0`) |
 | Access policy | Invitation-only Porter accounts; MFA enforced on `nemo` flow | Entra security-group allowlist (`NEMO_OIDC_REQUIRED_GROUPS`) + Conditional Access / MFA |
-| DERP policy | Tailscale public DERP (default) | Tailscale public DERP (default) or internal Azure DERP if required by SSI security policy |
+| DERP policy | Tailscale public DERP (default) | Tailscale public DERP (default) or internal Azure DERP if required by organisation security policy |
 | Backup target | Encrypted off-host daily snapshot | Azure-managed PostgreSQL backup + Key Vault backup for Noise key |
 
 ### How an organisation's Nemo installs point at its server
@@ -214,10 +214,10 @@ The web shell implements one standard OIDC adapter interface using Authorization
 - Stores sessions server-side in PostgreSQL referenced by an `HttpOnly`, `Secure`, `SameSite=Lax` cookie with a bounded lifetime (for example 8-hour idle timeout, 24-hour absolute max) and instant server-side revocation. Never stores tokens in `localStorage`.
 - Maps every signed-in user deterministically to a Headscale user namespace: `u-<first-16-hex-of-sha256(issuer + "|" + stable_subject)>`.
 
-| OIDC detail | Porter (Authentik at `auth.praxisnow.cc`) | Microsoft Entra ID (SSI / enterprise) |
+| OIDC detail | Porter (Authentik at `auth.praxisnow.cc`) | Microsoft Entra ID (enterprise / organisation) |
 | --- | --- | --- |
 | Discovery URL | `https://auth.praxisnow.cc/application/o/nemo/.well-known/openid-configuration` | `https://login.microsoftonline.com/<tenant-id>/v2.0/.well-known/openid-configuration` |
-| Client setup | Dedicated Authentik provider/application with slug `nemo`; exact callback `https://nemo.praxisnow.cc/auth/callback`; client secret in KOS | Single-tenant App Registration; exact callback `https://nemo.<org>/auth/callback`; secret or federated credential in Azure Key Vault |
+| Client setup | Dedicated Authentik provider/application with slug `nemo`; exact callback `https://nemo.praxisnow.cc/auth/callback`; client secret in KOS | Single-tenant App Registration; exact callback `https://nemo.<org-domain>/auth/callback`; secret or federated credential in Azure Key Vault |
 | Stable account key | `sub` claim (do not rely on `groups` unless explicitly mapped and verified in the `nemo` provider) | `oid` + `tid` claims; reject any token whose `tid` does not match the configured tenant ID |
 | Group-based access | Optional once a dedicated Authentik group claim is explicitly configured; invitation-only by default | Enforced via `groups` security-group claim against `NEMO_OIDC_REQUIRED_GROUPS`. On group overage (`hasgroups: true` or `_claim_names.groups`), **never follow URLs from `_claim_sources`** (SSRF / legacy AAD Graph risk); instead call a fixed Microsoft Graph endpoint constructed from validated `tid` and `oid` (`https://graph.microsoft.com/v1.0/users/{oid}/transitiveMemberOf/microsoft.graph.group?$select=id` or `checkMemberGroups`), validate Graph tenant/audience, restrict `@odata.nextLink` pagination to `https://graph.microsoft.com/`, and **fail closed** (deny sign-in) if the Graph lookup fails or is unconfigured |
 | MFA enforcement | Must configure MFA enforcement explicitly on the `nemo` Authentik flow before production launch (current Dec 6 snapshot has `not_configured_action=skip`; do not assume MFA is enforced until verified) | Inherited from organisation Conditional Access / Entra MFA policies |
@@ -276,7 +276,7 @@ No separate native mobile app or UI test framework is introduced. Nemo's existin
 
 | Step | Deliverable | Dependencies | Estimated size |
 | --- | --- | --- | --- |
-| **Step 1: Headscale service + container package** | Deploy Headscale on a direct public HTTPS/443 endpoint (`hs.praxisnow.cc`), configure hub-and-spoke default-deny ACLs, automated encrypted backups, and package the Docker Compose / Azure Container Apps deployment unit for SSI | Public DNS + small VPS (direct HTTPS/443, not Cloudflare Tunnel); Azure subscription for SSI when ready | **Medium** (1–2 PRs in infra repo + live verification) |
+| **Step 1: Headscale service + container package** | Deploy Headscale on a direct public HTTPS/443 endpoint (`hs.praxisnow.cc`), configure hub-and-spoke default-deny ACLs, automated encrypted backups, and package the Docker Compose / Azure Container Apps deployment unit for organisation self-hosting | Public DNS + small VPS (direct HTTPS/443, not Cloudflare Tunnel); organisation Azure subscription when deploying self-hosted | **Medium** (1–2 PRs in infra repo + live verification) |
 | **Step 2: Nemo plugin infrastructure** | Add minimal plugin contract (`lifecycle`, `transport.remote_ingress`, `config.namespace`, `ui.settings_panel`, `audit.emit`), loopback remote-ingress listener with per-run bridge token, E2E device signature verification, `remote_devices` + `remote_audit_log` SQLite tables, read-only/desktop-only guards, desktop banner, and instant kill switch | Current Nemo `main` (`dea90199`) | **Medium-Large** (2–3 PRs in `nemo-public` with full unit/API tests) |
 | **Step 3: Configurable Tailscale plugin** | Build Go `tsnet` helper (`darwin/arm64`, `darwin/amd64`, `windows/amd64`) with SHA-256 manifest verification, Node plugin wrapper, configurable `controlUrl`/`hubUrl` (defaulting to our Headscale), pairing code + SAS confirmation UI, and macOS + Windows (Boulder) acceptance | Steps 1 and 2 | **Medium-Large** (2 PRs + Boulder Windows acceptance) |
 | **Step 4: Web shell, pluggable OIDC (Porter + Entra ID), and phone layout** | Build `nemo-web-shell` with pluggable OIDC adapter (Porter `nemo` client with verified MFA enforcement + `default-invalidation-flow`; Entra ID single-tenant + group allowlist), pairing UI with WebCrypto non-extractable device keys, SSE/HTTP proxy over `tsnet`, and responsive phone layout in Nemo's dashboard | Steps 1, 2, and 3; Porter `nemo` client + MFA flow verified with `porter` seat | **Large** (3–4 PRs + end-to-end phone browser acceptance) |
@@ -288,7 +288,7 @@ Actual monthly cost depends on the chosen VPS/cloud provider and region; figures
 | Deployment | Components | Estimated monthly cost | Notes |
 | --- | --- | --- | --- |
 | **Johan's hosted service** | Small public VPS for Headscale (direct HTTPS/443, 1–2 vCPU, 1–2 GB RAM) + encrypted off-host backup storage | ~$5–$12 / month (provider-dependent, e.g. Hetzner / DigitalOcean) | Headscale cannot run behind Cloudflare Tunnel; `nemo.praxisnow.cc` web shell can either co-locate on the same VPS or run behind the existing reverse-proxy/Tunnel setup (incremental server rent may be $0 if co-located on existing hardware, though power, backup, and ops remain unpriced). Tailscale public DERP is $0. |
-| **SSI self-hosted (Azure)** | Azure Container Apps (Headscale + `nemo-web-shell`) or small Linux VM (B1s/B2s) + Azure Database for PostgreSQL Flexible Server (Burstable B1ms) + Key Vault + backups | ~$25–$60 / month | Runs entirely inside SSI's Azure subscription and Entra ID tenant with zero dependency on Johan's infrastructure. Adding a dedicated self-hosted DERP VM (if SSI disables public DERP) adds ~$10–$15 / month. |
+| **Organisation self-hosted (Azure)** | Azure Container Apps (Headscale + `nemo-web-shell`) or small Linux VM (B1s/B2s) + Azure Database for PostgreSQL Flexible Server (Burstable B1ms) + Key Vault + backups | ~$25–$60 / month | Runs entirely inside the organisation's Azure subscription and Entra ID tenant with zero dependency on Johan's infrastructure. Adding a dedicated self-hosted DERP VM (if the organisation disables public DERP) adds ~$10–$15 / month. |
 
 ---
 
@@ -297,4 +297,4 @@ Actual monthly cost depends on the chosen VPS/cloud provider and region; figures
 1. **Hosted Headscale VPS provider and region**: confirm which provider/region to use for the direct HTTPS/443 Headscale endpoint (`hs.praxisnow.cc`).
 2. **Porter MFA policy for `nemo`**: confirm enabling mandatory MFA (WebAuthn passkey or TOTP) on the dedicated `nemo` Authentik provider flow before production launch.
 3. **Default paired-device mode**: confirm whether newly paired devices should default to `read-only` (requiring one desktop click to promote to `interactive`) or let the user pick `read-only` vs `interactive` during desktop pairing approval.
-4. **DERP relay policy**: confirm using Tailscale's public DERP relays by default (WireGuard-encrypted end-to-end, $0 ops) for our hosted service, with self-hosted DERP documented as an enterprise option for SSI.
+4. **DERP relay policy**: confirm using Tailscale's public DERP relays by default (WireGuard-encrypted end-to-end, $0 ops) for our hosted service, with self-hosted DERP documented as an option for organisations that require it.
