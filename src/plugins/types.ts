@@ -8,7 +8,7 @@ export interface NemoPluginContext {
   readonly config: { read(): Promise<unknown>; write(value: unknown): Promise<void>; namespace: { read(): Promise<unknown>; write(value: unknown): Promise<void> } };
   readonly transport: { remote_ingress?: RemoteIngressHandle };
   readonly ui: { settings_panel: { register(panel: SettingsPanelDescriptor): void } };
-  readonly storage: { listRemoteDevices(): ReturnType<import("../store.js").AgentStore["listRemoteDevices"]>; saveRemoteDevice(device: { deviceId: string; ownerSub: string; publicKey: string; label: string }): void; revokeAllRemoteDevices(): number; disconnectRemoteDevices(): void };
+  readonly storage: { listRemoteDevices(): ReturnType<import("../store.js").AgentStore["listRemoteDevices"]>; saveRemoteDevice(device: { deviceId: string; ownerSub: string; publicKey: string; credentialId: string; label: string }): void; revokeAllRemoteDevices(): number; disconnectRemoteDevices(): void };
   readonly dataDirectory: string;
   readonly audit: { emit(event: { eventType: string; outcome: string; detail?: string }): void };
 }

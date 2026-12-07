@@ -58,17 +58,24 @@ export class AgentStore {
     initializeStoreSchema(this.db);
   }
 
-  getRemoteDevice(deviceId: string): { deviceId: string; ownerSub: string; publicKey: string; label: string } | undefined {
-    const row = this.db.prepare("SELECT device_id AS deviceId, owner_sub AS ownerSub, device_public_key AS publicKey, label FROM remote_devices WHERE device_id = ?").get(deviceId);
-    return row as { deviceId: string; ownerSub: string; publicKey: string; label: string } | undefined;
+  getRemoteDevice(deviceId: string): { deviceId: string; ownerSub: string; publicKey: string; credentialId: string; signCount: number; label: string } | undefined {
+    const row = this.db.prepare("SELECT device_id AS deviceId, owner_sub AS ownerSub, device_public_key AS publicKey, credential_id AS credentialId, sign_count AS signCount, label FROM remote_devices WHERE device_id = ?").get(deviceId);
+    return row as { deviceId: string; ownerSub: string; publicKey: string; credentialId: string; signCount: number; label: string } | undefined;
   }
 
   listRemoteDevices(): Array<{ deviceId: string; ownerSub: string; publicKey: string; label: string; createdAt: string }> {
     return this.db.prepare("SELECT device_id AS deviceId, owner_sub AS ownerSub, device_public_key AS publicKey, label, created_at AS createdAt FROM remote_devices ORDER BY created_at, device_id").all() as Array<{ deviceId: string; ownerSub: string; publicKey: string; label: string; createdAt: string }>;
   }
 
-  saveRemoteDevice(device: { deviceId: string; ownerSub: string; publicKey: string; label: string }): void {
-    this.db.prepare("INSERT INTO remote_devices (device_id, owner_sub, device_public_key, label) VALUES (?, ?, ?, ?)").run(device.deviceId, device.ownerSub, device.publicKey, device.label);
+  saveRemoteDevice(device: { deviceId: string; ownerSub: string; publicKey: string; credentialId: string; signCount?: number; label: string }): void {
+    this.db.prepare("INSERT INTO remote_devices (device_id, owner_sub, device_public_key, credential_id, sign_count, label) VALUES (?, ?, ?, ?, ?, ?)")
+      .run(device.deviceId, device.ownerSub, device.publicKey, device.credentialId, device.signCount ?? 0, device.label);
+  }
+
+  updateRemoteDeviceSignCount(deviceId: string, signCount: number): void {
+    if (!Number.isSafeInteger(signCount) || signCount <= 0) return;
+    const changed = this.db.prepare("UPDATE remote_devices SET sign_count = ? WHERE device_id = ? AND (sign_count = 0 OR sign_count < ?)").run(signCount, deviceId, signCount).changes;
+    if (!changed) throw new Error("WebAuthn signature counter did not advance.");
   }
 
   revokeRemoteDevice(deviceId: string): boolean {

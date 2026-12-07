@@ -46,7 +46,7 @@ export function initializeStoreSchema(db: Database.Database): void {
       setting_value TEXT NOT NULL
     );
     CREATE TABLE IF NOT EXISTS remote_devices (
-      device_id TEXT PRIMARY KEY, owner_sub TEXT NOT NULL, device_public_key TEXT NOT NULL, label TEXT NOT NULL, created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+      device_id TEXT PRIMARY KEY, owner_sub TEXT NOT NULL, device_public_key TEXT NOT NULL, credential_id TEXT NOT NULL DEFAULT '', sign_count INTEGER NOT NULL DEFAULT 0, label TEXT NOT NULL, created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
     );
     CREATE TABLE IF NOT EXISTS remote_seen_nonces (nonce TEXT PRIMARY KEY, expires_at INTEGER NOT NULL);
     CREATE INDEX IF NOT EXISTS remote_seen_nonces_expiry_idx ON remote_seen_nonces(expires_at);
@@ -220,6 +220,9 @@ export function initializeStoreSchema(db: Database.Database): void {
   const attachmentColumns = db.prepare("PRAGMA table_info(chat_attachments)").all() as Array<{ name: string }>;
   if (!attachmentColumns.some(column => column.name === "reservation_id")) db.exec("ALTER TABLE chat_attachments ADD COLUMN reservation_id TEXT");
   if (!attachmentColumns.some(column => column.name === "page_count")) db.exec("ALTER TABLE chat_attachments ADD COLUMN page_count INTEGER NOT NULL DEFAULT 0");
+  const remoteDeviceColumns = db.prepare("PRAGMA table_info(remote_devices)").all() as Array<{ name: string }>;
+  if (!remoteDeviceColumns.some(column => column.name === "credential_id")) db.exec("ALTER TABLE remote_devices ADD COLUMN credential_id TEXT NOT NULL DEFAULT ''");
+  if (!remoteDeviceColumns.some(column => column.name === "sign_count")) db.exec("ALTER TABLE remote_devices ADD COLUMN sign_count INTEGER NOT NULL DEFAULT 0");
   const seedRoles = db.transaction(() => {
     const insert = db.prepare(`INSERT OR IGNORE INTO role_definitions (role_key, name, kind, built_in)
       VALUES (@key, @name, @kind, 1)`);
