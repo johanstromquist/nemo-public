@@ -11,6 +11,7 @@ import { HeadscaleRestClient } from "../headscale.js";
 import { sessionIsValid } from "../session.js";
 import { createWebShellServer } from "../server.js";
 import { approvePairedDevice, assertionPayload, coseFromAttestation, openPasskeySession, publicKeyRequestOptions, registerPasskey } from "../browser-client.js";
+import { resolvePostgresSsl } from "../store.js";
 import type { HeadscaleNode, OidcTransaction, PairedNemo, WebSession, WebShellStore } from "../types.js";
 
 const issuer = "https://identity.example/tenant";
@@ -60,6 +61,11 @@ async function serve(handler: Parameters<typeof createWebShellServer>[0]["fetche
 }
 
 const sessionCookie = "nemo_web_session=browser-session";
+
+test("production PostgreSQL TLS can be disabled only for an explicitly private container URL", () => {
+  assert.equal(resolvePostgresSsl("postgres://db.example/webshell", "production"), "require");
+  assert.equal(resolvePostgresSsl("postgres://db/webshell?sslmode=disable", "production"), false);
+});
 
 test("Headscale usernames are stable and owner-specific", () => {
   assert.equal(headscaleUser("https://issuer.example", "account"), headscaleUser("https://issuer.example", "account"));

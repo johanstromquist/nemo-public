@@ -6,7 +6,7 @@ export class PostgresStore implements WebShellStore {
   private constructor(private readonly sql: Sql) {}
 
   static async connect(databaseUrl: string): Promise<PostgresStore> {
-    const store = new PostgresStore(postgres(databaseUrl, { max: 10, idle_timeout: 20, ssl: process.env.NODE_ENV === "production" ? "require" : undefined }));
+    const store = new PostgresStore(postgres(databaseUrl, { max: 10, idle_timeout: 20, ssl: resolvePostgresSsl(databaseUrl, process.env.NODE_ENV) }));
     await store.initialize();
     return store;
   }
@@ -92,4 +92,10 @@ export class PostgresStore implements WebShellStore {
       await this.sql`INSERT INTO paired_nemo_credentials (nemo_id, owner_sub, credential_id) VALUES (${nemo.id}, ${nemo.ownerSub}, ${credentialId}) ON CONFLICT (nemo_id, credential_id) DO NOTHING`;
     }
   }
+}
+
+/** Production connections require TLS unless the database URL explicitly selects a private container-only connection. */
+export function resolvePostgresSsl(databaseUrl: string, nodeEnv: string | undefined): false | "require" | undefined {
+  if (new URL(databaseUrl).searchParams.get("sslmode") === "disable") return false;
+  return nodeEnv === "production" ? "require" : undefined;
 }
