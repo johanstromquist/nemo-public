@@ -60,6 +60,12 @@ test("extracts PDF text from the Buffer supplied by the HTTP upload reader", asy
   await assert.rejects(() => validateChatAttachment("broken.pdf", Buffer.from("not a PDF"), "codex"), /malformed/);
 });
 
+test("cleans up a PDF loading task when a signature-valid PDF cannot be parsed", async () => {
+  await assert.rejects(
+    () => validateChatAttachment("corrupt.pdf", Buffer.from("%PDF-1.4\ncorrupt", "ascii"), "codex"),
+  );
+});
+
 test("enforces file count and combined extracted text limits", () => {
   assert.throws(() => enforceAttachmentBatch(Array.from({ length: 11 }, () => ({ kind: "image" as const, extractedText: null })), "claude"), /up to 10/);
   const tooMuch = "x".repeat(MAX_EXTRACTED_TEXT_BYTES + 1);

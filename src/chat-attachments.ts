@@ -47,8 +47,8 @@ export async function validateChatAttachment(name: string, bytes: Uint8Array, pr
       isEvalSupported: false,
     } as Parameters<typeof getDocument>[0];
     const loadingTask = getDocument(pdfOptions);
-    const document = await loadingTask.promise;
     try {
+      const document = await loadingTask.promise;
       if (document.numPages > MAX_PDF_PAGES) throw new Error("PDFs can have up to 100 pages.");
       if (providerMetadata(provider)?.documents?.nativePdf) return { kind: "document", mediaType: "application/pdf", extractedText: null, pageCount: document.numPages };
       const text: string[] = [];
@@ -69,7 +69,7 @@ export async function validateChatAttachment(name: string, bytes: Uint8Array, pr
       const extractedText = normalizeText(text.join(""));
       if (!extractedText) throw new Error(`Can’t extract text from this PDF for ${providerMetadata(provider)?.displayName ?? provider}. Attach the relevant pages as PNG or JPEG.`);
       return { kind: "document", mediaType: "application/pdf", extractedText, pageCount: document.numPages };
-    } finally { await loadingTask.destroy(); }
+    } finally { await loadingTask.destroy().catch(() => undefined); }
   }
   if (["docx", "txt", "md", "markdown"].includes(extension)) {
     if (bytes.byteLength > MAX_DOCUMENT_BYTES) throw new Error("DOCX, TXT, and Markdown files can be up to 10 MB each.");
