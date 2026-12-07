@@ -21,7 +21,8 @@ import { effortForRole } from "./roles.js";
 import { openExternalUrl } from "./open-browser.js";
 import { pickFolder } from "./pick-folder.js";
 import { CodexGuardUnavailableError } from "./provider/codex-project-guard.js";
-import { RemoteAccessSecurity, RemoteIngressListener } from "./remote-access.js";
+import { RemoteIngressListener, RemoteSessionAuth } from "./remote-access.js";
+import type { WebAuthnAssertion } from "./webauthn.js";
 
 const MAX_REQUEST_BYTES = 256 * 1024;
 const here = path.dirname(fileURLToPath(import.meta.url));
@@ -64,7 +65,8 @@ export class NemoDashboard {
   constructor(private readonly runner: NemoRunner, private readonly portOverride?: number,
     private readonly startup?: { workspace: string; permissionProfile: "command" | "read-only"; prompt: string },
     private readonly externalUrlOpener: (url: string) => Promise<void> = openExternalUrl,
-    private readonly folderPicker: () => Promise<string | null> = pickFolder) {
+    private readonly folderPicker: () => Promise<string | null> = pickFolder,
+    private readonly hubOriginProvider: () => Promise<string> = () => runner.remoteHubOrigin()) {
     this.server = createServer((request, response) => { void this.handle(request, response); });
     this.server.on("connection", socket => {
       this.sockets.add(socket);
@@ -112,6 +114,7 @@ export class NemoDashboard {
   private async startRemoteIngress(): Promise<void> {
     if (this.remoteListener || !this.runner.store.remoteAccessEnabled()) return;
     if (!this.runner.hasRemoteIngressPlugin) throw new DashboardClientError(409, "No remote-ingress transport plugin is available.");
+    const sessions = new RemoteSessionAuth(this.runner.store, this.hubOriginProvider);
     const listener = new RemoteIngressListener(this.runner.store, (request, response) => {
       const host = `127.0.0.1:${this.portValue}`;
       request.headers.host = host;
@@ -119,9 +122,9 @@ export class NemoDashboard {
       request.headers["x-nemo-session"] = this.sessionToken;
       request.headers["x-nemo-remote-session"] = "true";
       void this.handle(request, response);
-    }, body => this.runner.handleRemotePairing(body));
+    }, body => this.runner.handleRemotePairing(body), sessions);
     this.remoteListener = listener;
-    this.runner.setRemoteDeviceDisconnect(() => listener.disconnect());
+    this.runner.setRemoteDeviceDisconnect(() => listener.revokeAllSessions());
     try {
       const handle = await listener.listen();
       await this.runner.startRemoteIngressPlugins(handle);
@@ -390,16 +393,51 @@ export class NemoDashboard {
       if (request.method === "POST") {
         if (!this.authorizedMutation(request)) { this.fail(response, 403, "Dashboard session check failed."); return; }
         const body = await readJsonBody(request);
-        // These mutation routes inherit the same-origin session check and remain hidden from signed remote devices.
+        // These mutation routes inherit the same-origin session check; only the core passkey approval routes are remote exceptions.
         // POST /api/remote/tailscale/config and /pair/* require the local dashboard session.
         const tailscaleRoutes: Record<string, string> = {
           "/api/remote/tailscale/config": "configure", "/api/remote/tailscale/pair/start": "pair/start",
+          "/api/remote/pair/start": "pair/start",
           "/api/remote/tailscale/pair/approve": "pair/approve", "/api/remote/tailscale/pair/reject": "pair/reject",
         };
         const tailscaleAction = tailscaleRoutes[url.pathname];
         if (tailscaleAction) {
           const result = await this.runner.callPluginLocalApi("tailscale", tailscaleAction, body);
+          if (tailscaleAction === "pair/approve" && result?.status === 200) {
+            this.runner.store.recordRemoteAudit({ deviceId: "local-desktop", eventType: "device-approved", method: "POST", pathname: url.pathname, outcome: "success" });
+          }
           this.json(response, result?.status ?? 404, result?.body ?? { error: "Tailscale plugin is unavailable." }); return;
+        }
+        if (url.pathname === "/api/remote/pair/approve/challenge" || url.pathname === "/api/remote/pair/approve") {
+          if (request.headers["x-nemo-remote-session"] !== "true") { this.fail(response, 403, "This route requires a paired remote device."); return; }
+          const approvingDeviceId = request.headers["x-nemo-remote-device-id"];
+          const newDeviceId = body.new_device_id;
+          if (typeof approvingDeviceId !== "string" || typeof newDeviceId !== "string") { this.fail(response, 400, "Approving and new device IDs are required."); return; }
+          const pendingResponse = await this.runner.callPluginLocalApi("tailscale", "pair/pending");
+          const requests = pendingResponse?.body && typeof pendingResponse.body === "object" && Array.isArray((pendingResponse.body as { requests?: unknown }).requests)
+            ? (pendingResponse.body as { requests: Array<{ deviceId?: unknown; ownerSub?: unknown }> }).requests : [];
+          const pending = requests.find(item => item.deviceId === newDeviceId);
+          if (!pending || typeof pending.ownerSub !== "string") { this.fail(response, 404, "The pending device request was not found."); return; }
+          const approver = this.runner.store.getRemoteDevice(approvingDeviceId);
+          if (!approver || approver.ownerSub !== pending.ownerSub) { this.fail(response, 403, "The pending device belongs to a different owner."); return; }
+          if (url.pathname.endsWith("/challenge")) {
+            const result = this.remoteListener?.issuePairApprovalChallenge(approvingDeviceId, newDeviceId, pending.ownerSub);
+            if (!result) { this.fail(response, 503, "Remote session approval is unavailable."); return; }
+            if (!result.ok) { this.fail(response, result.status, result.reason); return; }
+            this.runner.store.recordRemoteAudit({ deviceId: approvingDeviceId, ownerSub: approver.ownerSub, eventType: "device-approval-challenge", method: "POST", pathname: url.pathname, outcome: "success" });
+            const rpId = new URL(await this.hubOriginProvider()).hostname;
+            this.json(response, 200, { challengeId: result.challengeId, publicKey: { challenge: result.challenge, rpId,
+              userVerification: "required", allowCredentials: [{ type: "public-key", id: result.credentialId }] } }); return;
+          }
+          if (typeof body.challengeId !== "string" || typeof body.credential_id !== "string" || typeof body.authenticatorData !== "string"
+            || typeof body.clientDataJSON !== "string" || typeof body.signature !== "string") { this.fail(response, 400, "A WebAuthn assertion is required."); return; }
+          const assertion: WebAuthnAssertion = { credentialId: body.credential_id, authenticatorData: body.authenticatorData, clientDataJSON: body.clientDataJSON, signature: body.signature };
+          const verified = await this.remoteListener?.approvePairedDevice(approvingDeviceId, newDeviceId, pending.ownerSub, body.challengeId, assertion);
+          if (!verified) { this.fail(response, 503, "Remote session approval is unavailable."); return; }
+          if (!verified.ok) { this.fail(response, verified.status, verified.reason); return; }
+          const approved = await this.runner.callPluginLocalApi("tailscale", "pair/approve", { deviceId: newDeviceId });
+          this.runner.store.recordRemoteAudit({ deviceId: approvingDeviceId, ownerSub: approver.ownerSub, eventType: "device-approved", method: "POST", pathname: url.pathname, outcome: approved?.status === 200 ? "success" : "failure" });
+          this.json(response, approved?.status ?? 404, approved?.body ?? { error: "Tailscale plugin is unavailable." }); return;
         }
         if (url.pathname === "/api/remote/enable") {
           this.runner.store.setRemoteAccessEnabled(true);
@@ -630,7 +668,7 @@ export class NemoDashboard {
         if (!this.authorizedMutation(request)) { this.fail(response, 403, "Dashboard session check failed."); return; }
         const deviceId = decodeURIComponent(revokeRemoteDevice[1]!);
         const revoked = this.runner.store.revokeRemoteDevice(deviceId);
-        this.remoteListener?.disconnect(deviceId);
+        this.remoteListener?.revokeSession(deviceId);
         this.runner.store.recordRemoteAudit({ deviceId, eventType: "device-revoke", method: "DELETE", pathname: url.pathname, outcome: revoked ? "success" : "not-found" });
         this.json(response, revoked ? 200 : 404, { revoked }); return;
       }

@@ -164,6 +164,16 @@ export class NemoRunner {
   get remoteSettingsPanels(): ReturnType<PluginManager["getSettingsPanels"]> { return this.pluginManager.getSettingsPanels(); }
   /** Dispatches the one bridge-only pairing request to a started first-party plugin. */
   handleRemotePairing(body: unknown): { status: number; body: unknown } | undefined { return this.pluginManager.handleRemotePair(body); }
+  /** Returns the configured hub origin used as the WebAuthn RP origin. */
+  async remoteHubOrigin(): Promise<string> {
+    const config = await this.pluginManager.callLocalApi("tailscale", "config");
+    const hubUrl = config && typeof config.body === "object" && config.body !== null
+      ? (config.body as Record<string, unknown>).hubUrl : undefined;
+    if (typeof hubUrl !== "string") throw new Error("The remote hub URL is not configured.");
+    const url = new URL(hubUrl);
+    if (url.protocol !== "https:") throw new Error("The remote hub URL must use HTTPS.");
+    return url.origin;
+  }
   /** Dispatches a fixed local Settings action without exposing plugin modules to dashboard code. */
   callPluginLocalApi(pluginId: string, action: string, body?: unknown): Promise<{ status: number; body: unknown } | undefined> { return this.pluginManager.callLocalApi(pluginId, action, body); }
   setRemoteIngressShutdown(shutdown: () => Promise<void>): void { this.remoteIngressShutdown = shutdown; }

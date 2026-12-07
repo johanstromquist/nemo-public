@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import { mkdtemp, rm } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
+import Database from "better-sqlite3";
 import { AgentStore } from "../store.js";
 
 test("stores an agent", async () => {
@@ -16,6 +17,33 @@ test("stores an agent", async () => {
     store.close();
     await rm(root, { recursive: true, force: true });
   }
+});
+
+test("persists WebAuthn credential IDs and monotonic nonzero signature counters", async () => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "nemo-remote-device-store-"));
+  const file = path.join(root, "nemo.sqlite");
+  let store = new AgentStore(file);
+  try {
+    store.saveRemoteDevice({ deviceId: "phone", ownerSub: "owner", publicKey: "{}", credentialId: "credential", label: "Phone" });
+    store.updateRemoteDeviceSignCount("phone", 8);
+    assert.equal(store.getRemoteDevice("phone")?.signCount, 8);
+    assert.throws(() => store.updateRemoteDeviceSignCount("phone", 7), /counter did not advance/);
+    store.close(); store = new AgentStore(file);
+    assert.deepEqual(store.getRemoteDevice("phone"), { deviceId: "phone", ownerSub: "owner", publicKey: "{}", credentialId: "credential", signCount: 8, label: "Phone" });
+  } finally { store.close(); await rm(root, { recursive: true, force: true }); }
+});
+
+test("adds passkey columns to an existing remote device table without dropping devices", async () => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "nemo-remote-device-migration-"));
+  const file = path.join(root, "nemo.sqlite");
+  const old = new Database(file);
+  old.exec("CREATE TABLE remote_devices (device_id TEXT PRIMARY KEY, owner_sub TEXT NOT NULL, device_public_key TEXT NOT NULL, label TEXT NOT NULL, created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)");
+  old.prepare("INSERT INTO remote_devices (device_id, owner_sub, device_public_key, label) VALUES (?, ?, ?, ?)").run("old-phone", "owner", "{}", "Old phone");
+  old.close();
+  const store = new AgentStore(file);
+  try {
+    assert.deepEqual(store.getRemoteDevice("old-phone"), { deviceId: "old-phone", ownerSub: "owner", publicKey: "{}", credentialId: "", signCount: 0, label: "Old phone" });
+  } finally { store.close(); await rm(root, { recursive: true, force: true }); }
 });
 
 test("claims attachments before provider submission and distinguishes release from accepted association", async () => {

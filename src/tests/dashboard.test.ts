@@ -20,20 +20,50 @@ import { EventEmitter } from "node:events";
 import { PassThrough } from "node:stream";
 import { createTailscalePlugin } from "../plugins/tailscale/plugin.js";
 
-test("remote ingress verifies bridge signatures, blocks admin routes, and revokes devices and listener immediately", async t => {
+function cosePublicKey(publicKey: JsonWebKey): string {
+  const x = Buffer.from(publicKey.x!, "base64url"); const y = Buffer.from(publicKey.y!, "base64url");
+  return Buffer.concat([Buffer.from([0xa5, 0x01, 0x02, 0x03, 0x26, 0x20, 0x01, 0x21, 0x58, 0x20]), x, Buffer.from([0x22, 0x58, 0x20]), y]).toString("base64url");
+}
+function assertionFor(keys: ReturnType<typeof generateKeyPairSync>, credentialId: string, challenge: string, count = 1) {
+  const clientData = Buffer.from(JSON.stringify({ type: "webauthn.get", challenge, origin: "https://nemo.praxisnow.cc" }));
+  const authData = Buffer.alloc(37); createHash("sha256").update("nemo.praxisnow.cc").digest().copy(authData, 0); authData[32] = 0x05; authData.writeUInt32BE(count, 33);
+  const signedData = Buffer.concat([authData, createHash("sha256").update(clientData).digest()]);
+  return { challenge, credentialId, clientDataJSON: clientData.toString("base64url"), authenticatorData: authData.toString("base64url"),
+    signature: sign("sha256", signedData, keys.privateKey).toString("base64url") };
+}
+function wireAssertion(keys: ReturnType<typeof generateKeyPairSync>, credentialId: string, challenge: string, count = 1) {
+  const assertion = assertionFor(keys, credentialId, challenge, count);
+  return { credential_id: assertion.credentialId, authenticatorData: assertion.authenticatorData, clientDataJSON: assertion.clientDataJSON, signature: assertion.signature };
+}
+async function openRemoteSession(bridge: { url: string; bridgeToken: string }, keys: ReturnType<typeof generateKeyPairSync>, count = 1, ownerSub = "owner", credentialId = "phone-credential") {
+  const baseHeaders = { "X-Nemo-Bridge-Token": bridge.bridgeToken, "X-Nemo-Owner-Sub": ownerSub, "Content-Type": "application/json" };
+  const challengeResponse = await fetch(new URL("/api/remote/session/challenge", bridge.url), { method: "POST", headers: baseHeaders, body: JSON.stringify({ credential_ids: [credentialId] }) });
+  assert.equal(challengeResponse.status, 200);
+  const challenge = await challengeResponse.json() as { challenge: string; challengeId: string };
+  assert.match(challenge.challengeId, /^[A-Za-z0-9_-]{32}$/);
+  assert.match(challenge.challenge, /^[A-Za-z0-9_-]{43}$/);
+  const opened = await fetch(new URL("/api/remote/session/open", bridge.url), { method: "POST", headers: baseHeaders,
+    body: JSON.stringify({ challengeId: challenge.challengeId, ...wireAssertion(keys, credentialId, challenge.challenge, count) }) });
+  assert.equal(opened.status, 200);
+  assert.equal(opened.headers.get("x-nemo-remote-session"), (await opened.clone().json() as { sessionToken: string }).sessionToken);
+  return (await opened.json() as { sessionToken: string }).sessionToken;
+}
+
+test("dashboard matches the web-shell passkey wire contract for session and paired-device approval", async t => {
   const root = await mkdtemp(path.join(os.tmpdir(), "nemo-remote-ingress-api-"));
   const keys = generateKeyPairSync("ec", { namedCurve: "prime256v1" });
   let bridge: { url: string; bridgeToken: string } | undefined;
   let stops = 0;
   let rejectStop = false;
+  let pickerCalls = 0; let openerCalls = 0;
   const plugin = { id: "test-transport", capabilities: { remote_ingress: true }, lifecycle: {
     start: async (ctx: import("../plugins/types.js").NemoPluginContext) => { bridge = ctx.transport.remote_ingress; },
     stop: async () => { stops++; if (rejectStop) throw new Error("test stop failure"); }, status: () => ({ state: "connected" as const }),
   } };
   const runner = new NemoRunner({ dataDirectory: root, plugins: [plugin], runtimes: { antigravity: fakeRuntime("antigravity"), claude: fakeRuntime("claude"), codex: fakeRuntime("codex") } });
-  runner.store.saveRemoteDevice({ deviceId: "remote-device", ownerSub: "owner", publicKey: JSON.stringify(keys.publicKey.export({ format: "jwk" })), label: "Phone" });
+  runner.store.saveRemoteDevice({ deviceId: "remote-device", ownerSub: "owner", publicKey: JSON.stringify(keys.publicKey.export({ format: "jwk" })), credentialId: "phone-credential", label: "Phone" });
   runner.store.setRemoteAccessEnabled(true);
-  const dashboard = new NemoDashboard(runner);
+  const dashboard = new NemoDashboard(runner, undefined, undefined, async () => { openerCalls++; }, async () => { pickerCalls++; return null; }, async () => "https://nemo.praxisnow.cc");
   try {
     await runner.start(); await dashboard.start();
     assert.ok(bridge);
@@ -42,25 +72,38 @@ test("remote ingress verifies bridge signatures, blocks admin routes, and revoke
     assert.match(html, /name="nemo-remote-session" content="false"/);
     const session = /name="nemo-session" content="([^"]+)"/.exec(html)?.[1];
     assert.ok(session);
-    const signed = (method: string, route: string, nonce: string, body = "") => {
-      const timestamp = String(Date.now());
-      const payload = `${method}\n${route}\n${createHash("sha256").update(body).digest("hex")}\n${timestamp}\n${nonce}\nremote-device\nowner`;
-      const signature = sign("sha256", Buffer.from(payload), { key: keys.privateKey, dsaEncoding: "ieee-p1363" }).toString("base64url");
-      return { "X-Nemo-Bridge-Token": bridge!.bridgeToken, "X-Nemo-Device-Id": "remote-device", "X-Nemo-Owner-Sub": "owner",
-        "X-Nemo-Timestamp": timestamp, "X-Nemo-Nonce": nonce, "X-Nemo-Signature": signature };
-    };
     const ingress = bridge!;
-    const remotePage = await fetch(new URL("/", ingress.url), { headers: signed("GET", "/", "nonce-remote-page-00001") });
+    assert.equal((await fetch(new URL("/api/remote/session/challenge", ingress.url), { method: "POST", headers: { "X-Nemo-Device-Id": "remote-device" }, body: "{}" })).status, 401);
+    assert.equal((await fetch(new URL("/api/remote/session/challenge", ingress.url), { method: "POST", headers: { "X-Nemo-Bridge-Token": ingress.bridgeToken,
+      "X-Nemo-Owner-Sub": "wrong-owner", "Content-Type": "application/json" }, body: JSON.stringify({ credential_ids: ["phone-credential"] }) })).status, 403);
+    const challengeResponse = await fetch(new URL("/api/remote/session/challenge", ingress.url), { method: "POST", headers: { "X-Nemo-Bridge-Token": ingress.bridgeToken, "X-Nemo-Owner-Sub": "owner", "Content-Type": "application/json" }, body: JSON.stringify({ credential_ids: ["phone-credential"] }) });
+    const invalidChallenge = await challengeResponse.json() as { challenge: string; challengeId: string };
+    const invalid = wireAssertion(keys, "phone-credential", invalidChallenge.challenge); invalid.signature = Buffer.alloc(64).toString("base64url");
+    const invalidOpen = await fetch(new URL("/api/remote/session/open", ingress.url), { method: "POST", headers: { "X-Nemo-Bridge-Token": ingress.bridgeToken, "X-Nemo-Owner-Sub": "owner", "Content-Type": "application/json" }, body: JSON.stringify({ challengeId: invalidChallenge.challengeId, ...invalid }) });
+    assert.equal(invalidOpen.status, 401);
+    assert.equal(runner.store.countLiveRemoteNonces(Date.now()), 0);
+    assert.equal(runner.store.listRemoteAudit().length, 0, "invalid assertions cause no SQLite writes");
+    assert.equal(runner.store.getRemoteDevice("remote-device")?.signCount, 0, "invalid assertions do not update credential state");
+    const sessionToken = await openRemoteSession(ingress, keys);
+    assert.equal(runner.store.getRemoteDevice("remote-device")?.signCount, 1);
+    const remoteHeaders = { "X-Nemo-Bridge-Token": ingress.bridgeToken, "X-Nemo-Remote-Session": sessionToken, "X-Nemo-Owner-Sub": "owner" };
+    const remotePage = await fetch(new URL("/", ingress.url), { headers: remoteHeaders });
     assert.equal(remotePage.status, 200);
     assert.match(await remotePage.text(), /name="nemo-remote-session" content="true"/);
     const route = new URL("api/state", ingress.url);
-    const badTokenHeaders = signed("GET", "/api/state", "nonce-bad-bridge-00001"); badTokenHeaders["X-Nemo-Bridge-Token"] = "wrong";
+    assert.equal((await fetch(route, { headers: { "X-Nemo-Bridge-Token": ingress.bridgeToken } })).status, 401);
+    const auditBeforeRejectedToken = runner.store.listRemoteAudit().length;
+    const badTokenHeaders = { ...remoteHeaders, "X-Nemo-Bridge-Token": "wrong" };
     assert.equal((await fetch(route, { headers: badTokenHeaders })).status, 401);
-    assert.equal((await fetch(route, { headers: signed("GET", "/api/state", "nonce-valid-route-0001") })).status, 200);
-    assert.equal((await fetch(new URL("api/remote/disable", bridge.url), { method: "POST", headers: signed("POST", "/api/remote/disable", "nonce-admin-blocked-001") })).status, 403);
-    assert.equal((await fetch(new URL("api/remote/tailscale", bridge.url), { headers: signed("GET", "/api/remote/tailscale", "nonce-config-blocked-001") })).status, 403);
+    assert.equal(runner.store.listRemoteAudit().length, auditBeforeRejectedToken, "invalid session bridge token performs no audit write");
+    assert.equal((await fetch(route, { headers: remoteHeaders })).status, 200);
+    assert.equal((await fetch(new URL("api/remote/disable", bridge.url), { method: "POST", headers: { ...remoteHeaders, Origin: new URL(dashboard.url).origin, "X-Nemo-Session": session } })).status, 403);
+    assert.equal((await fetch(new URL("api/remote/tailscale", bridge.url), { headers: remoteHeaders })).status, 403);
+    assert.equal((await fetch(new URL("api/pick-folder", bridge.url), { method: "POST", headers: { ...remoteHeaders, Origin: new URL(dashboard.url).origin, "X-Nemo-Session": session, "Content-Type": "application/json" }, body: "{}" })).status, 403);
+    assert.equal((await fetch(new URL("api/setup/codex-login", bridge.url), { method: "POST", headers: { ...remoteHeaders, Origin: new URL(dashboard.url).origin, "X-Nemo-Session": session, "Content-Type": "application/json" }, body: "{}" })).status, 403);
+    assert.equal(pickerCalls, 0); assert.equal(openerCalls, 0);
 
-    const eventHeaders = signed("GET", "/events", "nonce-active-sse-000001");
+    const eventHeaders = remoteHeaders;
     const events = await fetch(new URL("events", ingress.url), { headers: eventHeaders });
     assert.equal(events.status, 200);
     const eventReader = events.body!.getReader(); await eventReader.read();
@@ -73,8 +116,9 @@ test("remote ingress verifies bridge signatures, blocks admin routes, and revoke
     const revokeClosed = await Promise.race([eventReader.read().then(() => true).catch(() => true), new Promise<boolean>(resolve => setTimeout(() => resolve(false), 1000))]);
     assert.equal(revokeClosed, true);
 
-    runner.store.saveRemoteDevice({ deviceId: "remote-device", ownerSub: "owner", publicKey: JSON.stringify(keys.publicKey.export({ format: "jwk" })), label: "Phone" });
-    const killEvents = await fetch(new URL("events", ingress.url), { headers: signed("GET", "/events", "nonce-kill-sse-0000001") });
+    runner.store.saveRemoteDevice({ deviceId: "remote-device", ownerSub: "owner", publicKey: JSON.stringify(keys.publicKey.export({ format: "jwk" })), credentialId: "phone-credential", label: "Phone" });
+    const renewedSession = await openRemoteSession(ingress, keys, 2);
+    const killEvents = await fetch(new URL("events", ingress.url), { headers: { ...remoteHeaders, "X-Nemo-Remote-Session": renewedSession } });
     assert.equal(killEvents.status, 200);
     const killReader = killEvents.body!.getReader(); await killReader.read();
     rejectStop = true;
@@ -90,7 +134,7 @@ test("remote ingress verifies bridge signatures, blocks admin routes, and revoke
   } finally { await dashboard.close(); await runner.close(); await rm(root, { recursive: true, force: true }); }
 });
 
-test("desktop pairing API limits redemption and persists a device only after local approval", async t => {
+test("pairing API limits redemption and persists a device only after same-owner passkey approval", async t => {
   const root = await mkdtemp(path.join(os.tmpdir(), "nemo-tailscale-pair-api-"));
   t.after(() => rm(root, { recursive: true, force: true }));
   let helperConfig: Record<string, unknown> | undefined;
@@ -101,6 +145,8 @@ test("desktop pairing API limits redemption and persists a device only after loc
       return child;
     }, stop: async () => undefined });
   const runner = new NemoRunner({ dataDirectory: root, plugins: [plugin], runtimes: { antigravity: fakeRuntime("antigravity"), claude: fakeRuntime("claude"), codex: fakeRuntime("codex") } });
+  const approvingKeys = generateKeyPairSync("ec", { namedCurve: "prime256v1" });
+  runner.store.saveRemoteDevice({ deviceId: "remote-device", ownerSub: "owner-1", publicKey: JSON.stringify(approvingKeys.publicKey.export({ format: "jwk" })), credentialId: "approver-key", label: "Approver" });
   runner.store.setRemoteAccessEnabled(true);
   const dashboard = new NemoDashboard(runner);
   try {
@@ -114,20 +160,22 @@ test("desktop pairing API limits redemption and persists a device only after loc
     assert.deepEqual(config, { controlUrl: "https://hs.praxisnow.cc", hubUrl: "https://nemo.praxisnow.cc", stateDir: path.join(root, "plugins", "tailscale", "tsnet-state"), status: { state: "starting" } });
     assert.equal(JSON.stringify(config).match(/read-only|mode/gi), null);
     assert.ok(helperConfig);
-    const startResponse = await fetch(new URL("api/remote/tailscale/pair/start", dashboard.url), { method: "POST", headers: localHeaders, body: "{}" });
+    const bridgeToken = String(helperConfig.bridgeToken);
+    const bridgeUrl = String(helperConfig.bridgeUrl);
+    const remoteSession = await openRemoteSession({ url: bridgeUrl, bridgeToken }, approvingKeys, 1, "owner-1", "approver-key");
+    const remoteHeaders = { "X-Nemo-Bridge-Token": bridgeToken, "X-Nemo-Remote-Session": remoteSession, "X-Nemo-Owner-Sub": "owner-1", "Content-Type": "application/json" };
+    const startResponse = await fetch(new URL("api/remote/pair/start", bridgeUrl), { method: "POST", headers: remoteHeaders, body: "{}" });
     assert.equal(startResponse.status, 200);
     const started = await startResponse.json() as { pairingCode: string; expiresAt: number };
     assert.match(started.pairingCode, /^[A-HJ-NP-Z2-9]{8}$/);
     const pendingResponse = await fetch(new URL("api/remote/tailscale/pair/pending", dashboard.url));
     assert.deepEqual(await pendingResponse.json(), { requests: [] });
     const device = generateKeyPairSync("ec", { namedCurve: "prime256v1" });
-    const body = JSON.stringify({ pairingCode: started.pairingCode, ownerSub: "owner-1", deviceLabel: "Phone", devicePublicKey: device.publicKey.export({ format: "jwk" }) });
-    // The local API is responsible for issuing codes and confirming requests; the authenticated hub submits redemption over its bridge.
-    const bridgeToken = String(helperConfig.bridgeToken);
-    const bridgeUrl = String(helperConfig.bridgeUrl);
+    const body = JSON.stringify({ pairingCode: started.pairingCode, ownerSub: "owner-1", deviceLabel: "Phone", credentialId: "new-phone-key", cosePublicKey: cosePublicKey(device.publicKey.export({ format: "jwk" }) as JsonWebKey) });
+    // The established tunnel submits the pending credential through the bridge; persistence still waits for approval.
     const accepted = await fetch(new URL("/api/remote/pair", bridgeUrl), { method: "POST", headers: { "X-Nemo-Bridge-Token": bridgeToken, "Content-Type": "application/json" }, body });
     assert.equal(accepted.status, 202);
-    const invalidBody = JSON.stringify({ pairingCode: "ZZZZZZZZ", ownerSub: "rate-limit-owner", deviceLabel: "Phone", devicePublicKey: device.publicKey.export({ format: "jwk" }) });
+    const invalidBody = JSON.stringify({ pairingCode: "ZZZZZZZZ", ownerSub: "rate-limit-owner", deviceLabel: "Phone", credentialId: "new-phone-key", cosePublicKey: cosePublicKey(device.publicKey.export({ format: "jwk" }) as JsonWebKey) });
     for (let attempt = 0; attempt < 10; attempt++) {
       assert.equal((await fetch(new URL("/api/remote/pair", bridgeUrl), { method: "POST", headers: { "X-Nemo-Bridge-Token": bridgeToken, "Content-Type": "application/json" }, body: invalidBody })).status, 404);
     }
@@ -136,11 +184,30 @@ test("desktop pairing API limits redemption and persists a device only after loc
     assert.equal(pending.requests.length, 1);
     assert.equal(pending.requests[0]?.label, "Phone");
     assert.match(pending.requests[0]?.sas ?? "", /^[A-F0-9]{6}$/);
-    assert.equal(runner.store.listRemoteDevices().length, 0, "redemption cannot auto-approve a device");
-    const approved = await fetch(new URL("api/remote/tailscale/pair/approve", dashboard.url), { method: "POST", headers: localHeaders,
-      body: JSON.stringify({ deviceId: pending.requests[0]!.deviceId }) });
+    assert.equal(runner.store.listRemoteDevices().length, 1, "redemption cannot auto-approve a device");
+    const challengeResponse = await fetch(new URL("api/remote/pair/approve/challenge", bridgeUrl), { method: "POST", headers: remoteHeaders,
+      body: JSON.stringify({ new_device_id: pending.requests[0]!.deviceId }) });
+    assert.equal(challengeResponse.status, 200);
+    const approvalChallenge = await challengeResponse.json() as { challengeId: string; publicKey: { challenge: string; rpId: string; userVerification: string; allowCredentials: Array<{ type: string; id: string }> } };
+    assert.equal(approvalChallenge.publicKey.rpId, "nemo.praxisnow.cc");
+    assert.equal(approvalChallenge.publicKey.userVerification, "required");
+    assert.deepEqual(approvalChallenge.publicKey.allowCredentials, [{ type: "public-key", id: "approver-key" }]);
+    const approved = await fetch(new URL("api/remote/pair/approve", bridgeUrl), { method: "POST", headers: remoteHeaders,
+      body: JSON.stringify({ new_device_id: pending.requests[0]!.deviceId, challengeId: approvalChallenge.challengeId,
+        ...wireAssertion(approvingKeys, "approver-key", approvalChallenge.publicKey.challenge, 2) }) });
     assert.equal(approved.status, 200);
-    assert.equal(runner.store.listRemoteDevices().length, 1);
+    assert.equal(runner.store.listRemoteDevices().length, 2);
+    assert.ok(runner.store.listRemoteAudit().some(row => row.pathname === "/api/remote/pair/approve" && row.outcome === "success"));
+    const otherCodeResponse = await fetch(new URL("api/remote/tailscale/pair/start", dashboard.url), { method: "POST", headers: localHeaders, body: "{}" });
+    const otherCode = (await otherCodeResponse.json() as { pairingCode: string }).pairingCode;
+    const otherKey = generateKeyPairSync("ec", { namedCurve: "prime256v1" });
+    const otherEnrollment = JSON.stringify({ pairingCode: otherCode, ownerSub: "owner-2", deviceLabel: "Other owner", credentialId: "other-owner-key",
+      cosePublicKey: cosePublicKey(otherKey.publicKey.export({ format: "jwk" }) as JsonWebKey) });
+    assert.equal((await fetch(new URL("/api/remote/pair", bridgeUrl), { method: "POST", headers: { "X-Nemo-Bridge-Token": bridgeToken, "Content-Type": "application/json" }, body: otherEnrollment })).status, 202);
+    const otherPending = (await (await fetch(new URL("api/remote/tailscale/pair/pending", dashboard.url))).json() as { requests: Array<{ deviceId: string }> }).requests[0]!;
+    assert.equal((await fetch(new URL("api/remote/pair/approve/challenge", bridgeUrl), { method: "POST", headers: remoteHeaders,
+      body: JSON.stringify({ new_device_id: otherPending.deviceId }) })).status, 403);
+    assert.equal(runner.store.listRemoteDevices().length, 2, "different-owner approval is refused before device persistence");
   } finally { await dashboard.close(); await runner.close(); }
 });
 

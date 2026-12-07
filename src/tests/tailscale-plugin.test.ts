@@ -11,6 +11,14 @@ import { createTailscalePlugin } from "../plugins/tailscale/plugin.js";
 import { DesktopPairing } from "../plugins/tailscale/pairing.js";
 
 const testKey = (): JsonWebKey => generateKeyPairSync("ec", { namedCurve: "prime256v1" }).publicKey.export({ format: "jwk" }) as JsonWebKey;
+function testCosePublicKey(): string {
+  const key = testKey();
+  const x = Buffer.from(key.x!, "base64url"); const y = Buffer.from(key.y!, "base64url");
+  const bytes = Buffer.concat([Buffer.from([0xa5, 0x01, 0x02, 0x03, 0x26, 0x20, 0x01, 0x21, 0x58, 0x20]), x,
+    Buffer.from([0x22, 0x58, 0x20]), y]);
+  return bytes.toString("base64url");
+}
+const pairingInput = (pairingCode: string) => ({ pairingCode, ownerSub: "owner", deviceLabel: "Phone", credentialId: "phone-key", cosePublicKey: testCosePublicKey() });
 
 test("pairing codes use the injected OS randomInt source and are eight characters", () => {
   let calls = 0;
@@ -27,7 +35,7 @@ test("pairing redemption is single-use and requires desktop approval before devi
   const saved: unknown[] = [];
   const pairing = new DesktopPairing("install-id", device => saved.push(device), () => now);
   const { pairingCode } = pairing.start();
-  const input = { pairingCode, ownerSub: "owner", deviceLabel: "Phone", devicePublicKey: testKey() };
+  const input = pairingInput(pairingCode);
   const accepted = pairing.redeem(input);
   assert.equal(accepted.status, 202);
   assert.equal(JSON.stringify(accepted.body).match(/\bread-only\b|\bmode\b/i), null, "pairing contract contains no access-mode fields");
@@ -47,10 +55,10 @@ test("pairing codes expire after five minutes and pending approvals expire with 
   const { pairingCode, expiresAt } = pairing.start();
   assert.equal(expiresAt - now, 5 * 60_000);
   now = expiresAt;
-  assert.equal(pairing.redeem({ pairingCode, ownerSub: "owner", deviceLabel: "Phone", devicePublicKey: testKey() }).status, 404);
+  assert.equal(pairing.redeem(pairingInput(pairingCode)).status, 404);
   assert.equal(pairing.listPending().length, 0);
   const secondCode = pairing.start().pairingCode;
-  const pending = pairing.redeem({ pairingCode: secondCode, ownerSub: "owner", deviceLabel: "Phone", devicePublicKey: testKey() });
+  const pending = pairing.redeem(pairingInput(secondCode));
   assert.equal(pending.status, 202);
   const deviceId = (pending.body as { deviceId: string }).deviceId;
   now += 5 * 60_000;
@@ -62,7 +70,7 @@ test("desktop rejection removes a pending request without persisting the device"
   const saved: unknown[] = [];
   const pairing = new DesktopPairing("install-id", device => saved.push(device), () => 200_000);
   const code = pairing.start().pairingCode;
-  const pending = pairing.redeem({ pairingCode: code, ownerSub: "owner", deviceLabel: "Phone", devicePublicKey: testKey() });
+  const pending = pairing.redeem(pairingInput(code));
   const deviceId = (pending.body as { deviceId: string }).deviceId;
   assert.equal(pairing.reject(deviceId), true);
   assert.equal(pairing.approve(deviceId), false);
@@ -72,9 +80,9 @@ test("desktop rejection removes a pending request without persisting the device"
 test("pair redemption rate limit fails closed with 429 after bounded bad attempts", () => {
   const pairing = new DesktopPairing("install-id", () => undefined, () => 100_000);
   for (let attempt = 0; attempt < 10; attempt++) {
-    assert.equal(pairing.redeem({ pairingCode: "AAAAAAAA", ownerSub: "owner", deviceLabel: "Phone", devicePublicKey: testKey() }).status, 404);
+    assert.equal(pairing.redeem(pairingInput("AAAAAAAA")).status, 404);
   }
-  assert.equal(pairing.redeem({ pairingCode: "AAAAAAAA", ownerSub: "owner", deviceLabel: "Phone", devicePublicKey: testKey() }).status, 429);
+  assert.equal(pairing.redeem(pairingInput("AAAAAAAA")).status, 429);
 });
 
 test("Tailscale plugin verifies helper, sends private startup config, parses status, and stops cleanly", async t => {
