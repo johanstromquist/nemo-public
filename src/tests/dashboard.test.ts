@@ -36,6 +36,7 @@ test("remote ingress verifies bridge signatures, blocks admin routes, and revoke
     assert.ok(bridge);
     const page = await fetch(dashboard.url);
     const html = await page.text();
+    assert.match(html, /name="nemo-remote-session" content="false"/);
     const session = /name="nemo-session" content="([^"]+)"/.exec(html)?.[1];
     assert.ok(session);
     const signed = (method: string, route: string, nonce: string, body = "") => {
@@ -46,6 +47,9 @@ test("remote ingress verifies bridge signatures, blocks admin routes, and revoke
         "X-Nemo-Timestamp": timestamp, "X-Nemo-Nonce": nonce, "X-Nemo-Signature": signature };
     };
     const ingress = bridge!;
+    const remotePage = await fetch(new URL("/", ingress.url), { headers: signed("GET", "/", "nonce-remote-page-00001") });
+    assert.equal(remotePage.status, 200);
+    assert.match(await remotePage.text(), /name="nemo-remote-session" content="true"/);
     const route = new URL("api/state", ingress.url);
     const badTokenHeaders = signed("GET", "/api/state", "nonce-bad-bridge-00001"); badTokenHeaders["X-Nemo-Bridge-Token"] = "wrong";
     assert.equal((await fetch(route, { headers: badTokenHeaders })).status, 401);
@@ -56,6 +60,9 @@ test("remote ingress verifies bridge signatures, blocks admin routes, and revoke
     const events = await fetch(new URL("events", ingress.url), { headers: eventHeaders });
     assert.equal(events.status, 200);
     const eventReader = events.body!.getReader(); await eventReader.read();
+    const activeStatus = await fetch(new URL("api/remote/status", dashboard.url), { headers: { "X-Nemo-Session": session } });
+    const activeStatusJson = await activeStatus.json() as { sessions: Array<{ deviceId: string; active: boolean }> };
+    assert.ok(activeStatusJson.sessions.some(item => item.deviceId === "remote-device" && item.active));
     const localHeaders = { "X-Nemo-Session": session, Origin: new URL(dashboard.url).origin };
     const revoked = await fetch(new URL("api/remote/devices/remote-device", dashboard.url), { method: "DELETE", headers: localHeaders });
     assert.equal(revoked.status, 200);

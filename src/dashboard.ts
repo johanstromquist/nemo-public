@@ -117,6 +117,7 @@ export class NemoDashboard {
       request.headers.host = host;
       request.headers.origin = `http://${host}`;
       request.headers["x-nemo-session"] = this.sessionToken;
+      request.headers["x-nemo-remote-session"] = "true";
       void this.handle(request, response);
     });
     this.remoteListener = listener;
@@ -245,7 +246,7 @@ export class NemoDashboard {
         response.setHeader("Content-Type", "text/html; charset=utf-8");
         response.setHeader("X-Frame-Options", "DENY");
         response.setHeader("Content-Security-Policy", `default-src 'self'; script-src 'self' 'nonce-${this.pageNonce}'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; media-src 'self' blob:; connect-src 'self'; frame-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'`);
-        response.end(dashboardPage(this.sessionToken, this.pageNonce)); return;
+        response.end(dashboardPage(this.sessionToken, this.pageNonce, request.headers["x-nemo-remote-session"] === "true")); return;
       }
       const icon = request.method === "GET" ? dashboardIcons.get(url.pathname) : undefined;
       if (icon) {
@@ -308,7 +309,8 @@ export class NemoDashboard {
       // GET /api/state returns the current agent, role, usage, plan, and diagnostic projection.
       if (request.method === "GET" && url.pathname === "/api/remote/status") {
         if (!this.isLocalHost(request.headers.host)) { this.fail(response, 403, "Local dashboard host required."); return; }
-        this.json(response, 200, { enabled: this.runner.store.remoteAccessEnabled(), listening: Boolean(this.remoteListener), devices: this.runner.store.listRemoteDevices().map(({ publicKey: _key, ...device }) => device) }); return;
+        this.json(response, 200, { enabled: this.runner.store.remoteAccessEnabled(), listening: Boolean(this.remoteListener),
+          devices: this.runner.store.listRemoteDevices().map(({ publicKey: _key, ...device }) => device), sessions: this.remoteListener?.activeSessions() ?? [] }); return;
       }
       if (request.method === "GET" && url.pathname === "/api/state") {
         const modelInfo = await this.runner.providerModelDisplayInfo();

@@ -1,6 +1,6 @@
 import { providerMetadata, RUNTIME_PROVIDER_IDS } from "./provider/metadata.js";
 
-export function dashboardPage(sessionToken: string, nonce: string): string {
+export function dashboardPage(sessionToken: string, nonce: string, remoteSession = false): string {
   const providerOptions = RUNTIME_PROVIDER_IDS.map(provider => `<option value="${provider}">${providerMetadata(provider)?.displayName ?? provider}</option>`).join("");
   return `<!doctype html>
 <html lang="en">
@@ -8,6 +8,7 @@ export function dashboardPage(sessionToken: string, nonce: string): string {
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="nemo-session" content="${sessionToken}">
+<meta name="nemo-remote-session" content="${remoteSession ? "true" : "false"}">
 <meta name="color-scheme" content="dark light">
 <link rel="icon" type="image/png" sizes="16x16" href="/icons/nemo-helmet-16.png">
 <link rel="icon" type="image/png" sizes="32x32" href="/icons/nemo-helmet-32.png">
@@ -23,6 +24,9 @@ body[data-theme="light"] .tree-avatar.master,body[data-theme="light"] .agent-ava
 .entry-text table{display:block;width:max-content;max-width:100%;overflow-x:auto;border-collapse:collapse;font-size:12px}.entry-text th,.entry-text td{padding:6px 10px;border:1px solid var(--line-strong);text-align:left}.entry-text th{background:var(--surface-soft);font-weight:650}
 .harness-chip{display:inline-flex;align-items:center;margin-left:auto;padding:0 5px;border:1px solid var(--line);border-radius:5px;color:var(--quiet);font-size:9px;font-weight:650;letter-spacing:.04em;line-height:16px;flex:none}.agent-role-model{display:none;max-width:82px;overflow:hidden;text-overflow:ellipsis;color:var(--quiet);font-size:9px;flex:none}.tree-sub{display:flex;align-items:center;gap:6px}.tree-sub .tree-status-text{min-width:0;overflow:hidden;text-overflow:ellipsis}.tree-sub .harness-chip{margin-left:auto}.tree-sub .agent-role-model{max-width:none;min-width:0}.tree-row:hover .status-dot,.tree-row:hover .tree-status-text,.tree-row:hover .harness-chip,.tree-row:focus-visible .status-dot,.tree-row:focus-visible .tree-status-text,.tree-row:focus-visible .harness-chip{display:none}.tree-row:hover .agent-role-model,.tree-row:focus-visible .agent-role-model{display:inline-flex;max-width:none}.role-editor{margin:10px 0;padding:11px;border:1px solid var(--line);border-radius:12px;background:var(--surface)}.role-editor-heading,.role-editor-actions{display:flex;align-items:center;justify-content:space-between;gap:8px}.role-editor-heading strong{font-size:12px}.role-editor-heading span{color:var(--quiet);font-size:9px;text-transform:uppercase;letter-spacing:.06em}.role-editor-fields{display:grid;grid-template-columns:1fr 1fr;gap:9px;margin-top:9px}.role-editor-fields .field,.role-add-form .field{min-width:0}.role-instructions{grid-column:1/-1}.role-editor-fields input,.role-editor-fields select,.role-editor-fields textarea,.role-add-form input,.role-add-form select,.role-add-form textarea{width:100%;min-height:32px;padding:7px 8px;border:1px solid var(--line-strong);border-radius:8px;background:var(--page);color:var(--text);font:inherit;font-size:10px}.role-editor-fields textarea,.role-add-form textarea{resize:vertical}.role-editor-actions{justify-content:flex-end;margin-top:8px}.role-add-form{display:grid;gap:8px;margin:12px 0;padding:12px;border:1px dashed var(--line-strong);border-radius:12px}.role-add-form .button{justify-self:end}.role-add-form label input{margin-top:6px}
 .overview-spaced-action{display:block;margin-top:12px}.overview-workspace-row{margin-top:12px}.overview-workspace-controls{display:flex;align-items:center;gap:8px;min-width:0}.overview-workspace-controls .inspector-value{flex:1;max-width:calc(100% - 68px)}.overview-inline-button{flex:none;min-height:29px;padding:4px 9px}
+.remote-session-banner{display:flex;align-items:center;gap:10px;max-width:min(48vw,560px);padding:6px 9px;border:1px solid color-mix(in srgb,var(--amber) 45%,var(--line));border-radius:11px;background:color-mix(in srgb,var(--amber) 12%,var(--surface));font-size:11px}.remote-session-banner strong{white-space:nowrap;color:var(--text)}.remote-session-banner span{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:var(--muted)}.remote-session-banner .button{min-height:29px;padding:4px 9px;white-space:nowrap}
+.remote-access-actions{display:flex;flex-wrap:wrap;gap:8px;margin:9px 0}.remote-access-actions .button{min-height:31px}
+@media(max-width:760px){.remote-session-banner{position:fixed;z-index:8;top:66px;left:8px;right:8px;max-width:none;justify-content:space-between;box-shadow:var(--shadow)}}
 </style>
 <script type="module" src="/dashboard.js"></script>
 </head>
@@ -54,6 +58,7 @@ body[data-theme="light"] .tree-avatar.master,body[data-theme="light"] .agent-ava
   <main class="main">
     <header class="topbar">
       <div class="identity"><div class="agent-avatar master" id="active-avatar">N</div><div class="identity-copy"><div class="identity-title"><h1 id="active-name">Nemo</h1><span class="status-dot idle" id="active-dot"></span></div><div class="identity-meta"><span id="active-role">Master</span><span class="separator-dot">·</span><span class="activity-line" id="active-activity">Ready when you are</span><span class="separator-dot" id="active-model-separator">·</span><span class="activity-line" id="active-model"></span></div></div></div>
+      <div id="remote-session-banner" class="remote-session-banner" hidden><strong>Remote session active</strong><span id="remote-session-device"></span><button class="button" id="remote-session-disconnect" type="button">Disconnect</button></div>
       <div class="header-actions"><button class="icon-button" id="theme-toggle" aria-label="Switch appearance" title="Switch appearance"><svg class="icon"><use href="#i-sun"/></svg></button><button class="icon-button" id="inspector-toggle" aria-label="Open workspace inspector" title="Workspace inspector"><svg class="icon"><use href="#i-panel"/></svg></button></div>
     </header>
     <section class="conversation-scroll" id="conversation-scroll" aria-label="Conversation"><button class="button history-button" id="load-older" type="button" hidden>Load older history</button><div class="conversation" id="conversation"></div></section>

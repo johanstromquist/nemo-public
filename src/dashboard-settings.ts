@@ -13,6 +13,15 @@ interface DashboardSettingsOptions {
   modelSelect(label: string, provider: Provider, value: string, loadCatalog: boolean): HTMLSelectElement;
   loadModelCatalog(provider: Provider): Promise<ProviderModelCatalog>;
   openSetupWizard(): void;
+  isDesktop(): boolean;
+  onRemoteStatus(status: DashboardRemoteStatus | null): void;
+}
+
+export interface DashboardRemoteStatus {
+  enabled: boolean;
+  listening: boolean;
+  devices: Array<{ deviceId: string; label: string; createdAt: string }>;
+  sessions: Array<{ deviceId: string; label: string; active: boolean; lastActivity: number }>;
 }
 
 export class DashboardSettings {
@@ -20,6 +29,9 @@ export class DashboardSettings {
   private readonly savingForms = new Set<string>();
   private draftRevision = 0;
   private signature = "";
+  private remoteStatus: DashboardRemoteStatus | null = null;
+  private remoteLoading = false;
+  private remoteStatusLoaded = false;
 
   constructor(private readonly options: DashboardSettingsOptions) {}
 
@@ -29,6 +41,52 @@ export class DashboardSettings {
     if (this.signature === signature || root.contains(document.activeElement)) return;
     this.renderSettings();
     this.signature = signature;
+  }
+
+  refreshRemoteAccess(): void { void this.loadRemoteStatus(); }
+
+  private async loadRemoteStatus(): Promise<void> {
+    if (!this.options.isDesktop() || this.remoteLoading) return;
+    this.remoteLoading = true;
+    try { this.remoteStatus = await this.options.request<DashboardRemoteStatus>("/api/remote/status"); }
+    catch { this.remoteStatus = null; }
+    finally { this.remoteLoading = false; this.remoteStatusLoaded = true; this.options.onRemoteStatus(this.remoteStatus); this.renderRemoteAccess(); }
+  }
+
+  private renderRemoteAccess(): void {
+    if (!this.options.isDesktop()) return;
+    const root = this.options.byId("settings");
+    let section = root.querySelector<HTMLElement>("#remote-access-settings");
+    if (!section) { section = this.options.node("section"); section.id = "remote-access-settings"; root.append(section); }
+    section.replaceChildren(this.options.node("h3", "Remote access"));
+    if (!this.remoteStatus) {
+      section.append(this.options.node("p", this.remoteStatusLoaded ? "Remote access status is unavailable." : "Checking remote access status…"));
+      if (!this.remoteStatusLoaded && !this.remoteLoading) void this.loadRemoteStatus();
+      return;
+    }
+    section.append(this.options.node("p", this.remoteStatus.enabled
+      ? `Remote access is on${this.remoteStatus.listening ? " and listening" : " (not listening)"}`
+      : "Remote access is off"));
+    const toggle = this.options.node("button", this.remoteStatus.enabled ? "Disable remote access" : "Enable remote access"); toggle.type = "button"; toggle.className = "button";
+    toggle.addEventListener("click", () => { void this.runRemoteAction(this.remoteStatus!.enabled ? "/api/remote/disable" : "/api/remote/enable"); });
+    const kill = this.options.node("button", "Kill remote access"); kill.type = "button"; kill.className = "button settings-danger";
+    kill.addEventListener("click", () => { void this.runRemoteAction("/api/remote/kill"); });
+    const actions = this.options.node("div"); actions.className = "remote-access-actions"; actions.append(toggle, kill); section.append(actions);
+    const devices = this.options.node("div");
+    for (const device of this.remoteStatus.devices) {
+      const row = this.options.node("div"); row.className = "inspector-row";
+      row.append(this.options.node("span", `${device.label} · ${new Date(device.createdAt).toLocaleString()}`));
+      const revoke = this.options.node("button", "Revoke"); revoke.type = "button"; revoke.className = "button";
+      revoke.addEventListener("click", async () => { try { await this.options.request(`/api/remote/devices/${encodeURIComponent(device.deviceId)}`, { method: "DELETE" }); await this.loadRemoteStatus(); } catch (error) { this.options.notice(error instanceof Error ? error.message : "Device could not be revoked."); } });
+      row.append(revoke); devices.append(row);
+    }
+    if (!this.remoteStatus.devices.length) devices.append(this.options.node("p", "No paired devices."));
+    section.append(devices);
+  }
+
+  private async runRemoteAction(endpoint: string): Promise<void> {
+    try { await this.options.request(endpoint, { method: "POST", body: "{}" }); await this.loadRemoteStatus(); }
+    catch (error) { this.options.notice(error instanceof Error ? error.message : "Remote access could not be updated."); }
   }
 
   private bindDraft(control: HTMLInputElement | HTMLSelectElement | HTMLTextAreaElement, key: string, savedValue: string, saveContext: string): void {
@@ -247,5 +305,6 @@ export class DashboardSettings {
     });
     root.append(add);
     if (state) this.signature = JSON.stringify([state.roles, state.providerDefaults, state.providerModelNames]);
+    this.renderRemoteAccess();
   }
 }
