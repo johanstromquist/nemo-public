@@ -28,10 +28,16 @@ function minimalPdf(text: string): Buffer {
 
 test("validates image signatures and reads their dimensions", async () => {
   const png = await sharp({ create: { width: 4, height: 3, channels: 3, background: { r: 12, g: 34, b: 56 } } }).png().toBuffer();
+  const jpeg = await sharp({ create: { width: 5, height: 2, channels: 3, background: { r: 56, g: 34, b: 12 } } }).jpeg().toBuffer();
   assert.deepEqual(await validateChatAttachment("picture.png", png, "codex"), {
     kind: "image", mediaType: "image/png", extractedText: null, width: 4, height: 3,
   });
+  assert.deepEqual(await validateChatAttachment("picture.jpg", jpeg, "codex"), {
+    kind: "image", mediaType: "image/jpeg", extractedText: null, width: 5, height: 2,
+  });
   await assert.rejects(() => validateChatAttachment("broken.png", Buffer.alloc(24), "claude"), /malformed/);
+  await assert.rejects(() => validateChatAttachment("vector.svg", Buffer.from("<svg/>"), "claude"), /Choose a PNG, JPEG, PDF, DOCX, TXT, or Markdown/);
+  await assert.rejects(() => validateChatAttachment("photo.heic", Buffer.from("ftypheic"), "claude"), /Choose a PNG, JPEG, PDF, DOCX, TXT, or Markdown/);
 });
 
 test("extracts bounded DOCX and UTF-8 text, rejecting malformed packages", async () => {
@@ -51,6 +57,7 @@ test("extracts PDF text from the Buffer supplied by the HTTP upload reader", asy
   assert.equal(Buffer.isBuffer(bytes), true);
   const result = await validateChatAttachment("notes.pdf", bytes, "codex");
   assert.equal(result.extractedText, "Buffer input works");
+  await assert.rejects(() => validateChatAttachment("broken.pdf", Buffer.from("not a PDF"), "codex"), /malformed/);
 });
 
 test("enforces file count and combined extracted text limits", () => {

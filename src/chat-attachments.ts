@@ -37,7 +37,17 @@ export async function validateChatAttachment(name: string, bytes: Uint8Array, pr
   if (extension === "pdf") {
     if (bytes.byteLength > MAX_PDF_BYTES) throw new Error("PDFs can be up to 32 MB.");
     if (!startsWith(bytes, "%PDF-")) throw new Error("The PDF file is malformed.");
-    const document = await getDocument({ data: Uint8Array.from(bytes), useSystemFonts: true }).promise;
+    // Keep PDF actions and XFA disabled. PDF.js 6 removed isEvalSupported from
+    // DocumentInitParameters, but retain the false value for compatibility with
+    // versions that still consume it. The dashboard CSP also blocks eval.
+    const pdfOptions = {
+      data: Uint8Array.from(bytes),
+      useSystemFonts: true,
+      enableXfa: false,
+      isEvalSupported: false,
+    } as Parameters<typeof getDocument>[0];
+    const loadingTask = getDocument(pdfOptions);
+    const document = await loadingTask.promise;
     try {
       if (document.numPages > MAX_PDF_PAGES) throw new Error("PDFs can have up to 100 pages.");
       if (providerMetadata(provider)?.documents?.nativePdf) return { kind: "document", mediaType: "application/pdf", extractedText: null, pageCount: document.numPages };
@@ -59,7 +69,7 @@ export async function validateChatAttachment(name: string, bytes: Uint8Array, pr
       const extractedText = normalizeText(text.join(""));
       if (!extractedText) throw new Error(`Can’t extract text from this PDF for ${providerMetadata(provider)?.displayName ?? provider}. Attach the relevant pages as PNG or JPEG.`);
       return { kind: "document", mediaType: "application/pdf", extractedText, pageCount: document.numPages };
-    } finally { await document.destroy(); }
+    } finally { await loadingTask.destroy(); }
   }
   if (["docx", "txt", "md", "markdown"].includes(extension)) {
     if (bytes.byteLength > MAX_DOCUMENT_BYTES) throw new Error("DOCX, TXT, and Markdown files can be up to 10 MB each.");
