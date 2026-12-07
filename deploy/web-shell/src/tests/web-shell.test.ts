@@ -66,13 +66,16 @@ test("Headscale usernames are stable and owner-specific", () => {
   assert.notEqual(headscaleUser("https://issuer.example", "account"), headscaleUser("https://issuer.example", "other"));
 });
 
-test("overlay origins accept only tailnet addresses or tailnet DNS names on port 443", () => {
+test("overlay origins accept only literal Tailscale overlay addresses on port 443", () => {
   assert.equal(isOverlayOrigin("https://100.100.1.2"), true);
   assert.equal(isOverlayOrigin("http://100.100.1.2:443"), true);
   assert.equal(isOverlayOrigin("https://[fd7a:115c:a1e0::1]"), true);
-  assert.equal(isOverlayOrigin("https://nemo.example.ts.net"), true);
+  assert.equal(isOverlayOrigin("https://nemo.example.ts.net"), false);
   assert.equal(isOverlayOrigin("http://100.100.1.2"), false);
   assert.equal(isOverlayOrigin("https://127.0.0.1"), false);
+  assert.equal(isOverlayOrigin("https://evil.ts.net"), false);
+  assert.equal(isOverlayOrigin("https://169.254.169.254"), false);
+  assert.equal(isOverlayOrigin("https://192.168.1.1"), false);
   assert.equal(isOverlayOrigin("https://attacker.example"), false);
 });
 
@@ -88,6 +91,7 @@ test("Headscale REST client ensures a user, mints a tagged five-minute key, and 
     if (url.pathname === "/api/v1/preauthkey") return Response.json({ preAuthKey: { key: "one-time-enrollment-key", reusable: false, aclTags: ["tag:nemo-node"] } });
     if (url.pathname === "/api/v1/node") return Response.json({ nodes: [
       { id: 17, givenName: "desktop", online: true, user: { name: "tagged-devices" }, tags: ["tag:nemo-node"], preAuthKey: { user: { name: "u-0123456789abcdef" }, aclTags: ["tag:nemo-node"] }, ipAddresses: ["100.100.10.2"] },
+      { id: 20, givenName: "dns-target", online: true, user: { name: "tagged-devices" }, tags: ["tag:nemo-node"], preAuthKey: { user: { name: "u-0123456789abcdef" }, aclTags: ["tag:nemo-node"] }, ipAddresses: ["evil.ts.net"] },
       { id: 18, givenName: "foreign", online: true, user: { name: "tagged-devices" }, tags: ["tag:nemo-node"], preAuthKey: { user: { name: "u-other" }, aclTags: ["tag:nemo-node"] }, ipAddresses: ["100.100.10.3"] },
       { id: 19, givenName: "untagged", online: true, user: { name: "u-0123456789abcdef" }, tags: [], preAuthKey: { user: { name: "u-0123456789abcdef" }, aclTags: [] }, ipAddresses: ["100.100.10.4"] },
     ] });
@@ -239,6 +243,25 @@ test("landing page uses a restrictive CSP and owner-scoped Nemo list", async () 
   } finally { app.server.close(); }
 });
 
+test("paired dashboard injects its signer before app scripts and serves the browser module", async () => {
+  const app = await serve(async () => new Response("<!doctype html><html><head><script src=\"/dashboard-client.js\"></script></head><body></body></html>", {
+    headers: { "content-type": "text/html; charset=utf-8", "content-security-policy": "default-src 'self'; script-src 'self' 'nonce-abc123'" },
+  }));
+  app.store.nemos.set("mine", { id: "mine", ownerSub: "account-1", label: "Mine", overlayOrigin: "https://100.100.1.2", online: true });
+  try {
+    const response = await fetch(`${app.origin}/n/mine/`, { headers: { cookie: sessionCookie } });
+    const html = await response.text();
+    assert.equal(response.status, 200);
+    assert.ok(html.indexOf("/nemo-client.js?nemo=mine") < html.indexOf("/n/mine/dashboard-client.js"));
+    assert.match(html, /nonce="abc123"/);
+    const script = await fetch(`${app.origin}/nemo-client.js`);
+    const javascript = await script.text();
+    assert.equal(script.status, 200);
+    assert.match(javascript, /X-Nemo-Signature/);
+    assert.match(javascript, /parseSseStream/);
+  } finally { app.server.close(); }
+});
+
 test("enrollment and pairing use the account namespace and call the selected overlay node", async () => {
   const app = await serve();
   const node: HeadscaleNode = { id: "17", name: "desktop-one", online: true, ipAddresses: ["100.100.1.2"] };
@@ -248,7 +271,7 @@ test("enrollment and pairing use the account namespace and call the selected ove
   app.server.close();
   const server = createWebShellServer({ config, store: app.store, headscale, fetcher: async (input, init) => {
     pairedUrl = String(input); pairedBody = JSON.parse(String(init?.body)) as Record<string, unknown>;
-    return Response.json({ sas: "ABC123" });
+    return Response.json({ sas: "ABC123", deviceId: "device-9" });
   }, now: () => 1_000 });
   server.listen(0, "127.0.0.1"); await once(server, "listening");
   const address = server.address(); assert(address && typeof address !== "string");
@@ -263,7 +286,7 @@ test("enrollment and pairing use the account namespace and call the selected ove
     assert.equal(unowned.status, 404);
     const response = await fetch(`http://127.0.0.1:${address.port}/api/pairings`, { method: "POST", headers: { cookie: sessionCookie, origin: config.publicOrigin.origin, "content-type": "application/json" }, body: JSON.stringify({ nodeId: "17", pairingCode: "ABC12345", deviceLabel: "Phone", devicePublicKey: { kty: "EC", crv: "P-256", x: "x", y: "y" } }) });
     assert.equal(response.status, 201);
-    assert.deepEqual(await response.json(), { nemoId: "17", sas: "ABC123" });
+    assert.deepEqual(await response.json(), { nemoId: "17", deviceId: "device-9", ownerSub: "account-1", sas: "ABC123" });
     assert.equal(pairedUrl, "http://100.100.1.2:443/api/remote/pair");
     assert.deepEqual(pairedBody, { pairingCode: "ABC12345", ownerSub: "account-1", deviceLabel: "Phone", devicePublicKey: { kty: "EC", crv: "P-256", x: "x", y: "y" } });
     assert.equal((await app.store.listNemos("account-1")).length, 1);
@@ -290,6 +313,17 @@ test("proxy returns 403 for another owner's Nemo and streams same-owner SSE with
     assert.equal(forwarded?.get("x-nemo-owner-sub"), "account-1");
     assert.equal(forwarded?.get("x-nemo-bridge-token"), null);
     assert.equal(forwarded?.get("cookie"), null);
+  } finally { app.server.close(); }
+});
+
+test("proxy refuses stored non-overlay targets before making an upstream request", async () => {
+  let requests = 0;
+  const app = await serve(async () => { requests++; return new Response("unexpected"); });
+  app.store.nemos.set("evil", { id: "evil", ownerSub: "account-1", label: "Evil", overlayOrigin: "https://evil.ts.net", online: true });
+  try {
+    const response = await fetch(`${app.origin}/n/evil/`, { headers: { cookie: sessionCookie } });
+    assert.equal(response.status, 409);
+    assert.equal(requests, 0);
   } finally { app.server.close(); }
 });
 

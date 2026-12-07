@@ -87,6 +87,7 @@ export function createWebShellServer(options: { config: Config; store: WebShellS
     const path = new URL(req.url ?? "/", config.publicOrigin).pathname;
     if (path === "/healthz" && req.method === "GET") return json(res, 200, { ok: true });
     if (path === "/app.js" && req.method === "GET") return serveClient(res);
+    if (path === "/nemo-client.js" && req.method === "GET") return serveNemoClient(res);
     if (path === "/auth/login" && req.method === "GET") {
       const login = await oidc.beginLogin();
       res.writeHead(302, { location: login.location, "set-cookie": cookie(login.state, stateCookie, 600), "cache-control": "no-store" });
@@ -170,10 +171,10 @@ export function createWebShellServer(options: { config: Config; store: WebShellS
         redirect: "error", signal: AbortSignal.timeout(15_000),
       });
       if (!paired.ok) throw new Error(`Nemo pairing returned HTTP ${paired.status}`);
-      const result = await paired.json() as { sas?: unknown };
-      if (typeof result.sas !== "string" || !/^[A-Z0-9]{6}$/.test(result.sas)) throw new Error("Nemo returned an invalid pairing response");
+      const result = await paired.json() as { sas?: unknown; deviceId?: unknown };
+      if (typeof result.sas !== "string" || !/^[A-Z0-9]{6}$/.test(result.sas) || typeof result.deviceId !== "string" || !/^[A-Za-z0-9_-]{1,80}$/.test(result.deviceId)) throw new Error("Nemo returned an invalid pairing response");
       await store.saveNemo({ id: node.id, ownerSub: session.stableSubject, label: body.deviceLabel.trim(), overlayOrigin, online: node.online });
-      return json(res, 201, { nemoId: node.id, sas: result.sas });
+      return json(res, 201, { nemoId: node.id, deviceId: result.deviceId, ownerSub: session.stableSubject, sas: result.sas });
     }
     if (path.startsWith("/n/")) return proxyNemo(req, res, session, path);
     return json(res, 404, { error: "Not found" });
@@ -184,6 +185,7 @@ export function createWebShellServer(options: { config: Config; store: WebShellS
     if (!match) return json(res, 404, { error: "Nemo not found" });
     const nemo = await store.getNemo(match[1]);
     if (!nemo || nemo.ownerSub !== session.stableSubject) return json(res, 403, { error: "Nemo is not paired to this account" });
+    if (!isOverlayOrigin(nemo.overlayOrigin)) return json(res, 409, { error: "Paired Nemo has no valid overlay address" });
     const target = new URL(nemo.overlayOrigin);
     target.pathname = match[2] || "/";
     target.search = new URL(req.url ?? "/", config.publicOrigin).search;
@@ -196,6 +198,20 @@ export function createWebShellServer(options: { config: Config; store: WebShellS
     const init: RequestInit & { duplex?: "half" } = { method: req.method, headers, redirect: "manual" };
     if (req.method !== "GET" && req.method !== "HEAD") { init.body = Readable.toWeb(req) as ReadableStream; init.duplex = "half"; }
     const upstream = await fetcher(target, init);
+    const contentType = upstream.headers.get("content-type")?.toLowerCase() ?? "";
+    if (contentType.includes("text/html") && upstream.body) {
+      const source = await upstream.text();
+      const nonce = upstream.headers.get("content-security-policy")?.match(/'nonce-([^']+)'/)?.[1];
+      const prefix = `/n/${encodeURIComponent(nemo.id)}`;
+      const rewritten = source
+        .replace(/\b(src|href|action)=(['"])\/(?!\/)/gi, (_match, attribute: string, quote: string) => `${attribute}=${quote}${prefix}/`)
+        .replace(/<head(?:\s[^>]*)?>/i, (head) => `${head}<script${nonce ? ` nonce="${escapeHtml(nonce)}"` : ""} type="module" src="/nemo-client.js?nemo=${encodeURIComponent(nemo.id)}"></script>`);
+      const responseHeaders: Record<string, string> = {};
+      upstream.headers.forEach((value, name) => { if (!hopByHop.has(name.toLowerCase()) && name.toLowerCase() !== "content-length") responseHeaders[name] = value; });
+      res.writeHead(upstream.status, responseHeaders);
+      res.end(rewritten);
+      return;
+    }
     const responseHeaders: Record<string, string> = {};
     upstream.headers.forEach((value, name) => { if (!hopByHop.has(name.toLowerCase())) responseHeaders[name] = value; });
     if (upstream.headers.get("content-type")?.toLowerCase().startsWith("text/event-stream")) responseHeaders["x-accel-buffering"] = "no";
@@ -222,6 +238,13 @@ function validPublicKey(value: unknown): value is JsonWebKey {
 function serveClient(res: ServerResponse): void {
   res.writeHead(200, { "content-type": "text/javascript; charset=utf-8", "cache-control": "no-cache", "x-content-type-options": "nosniff" });
   res.end(clientScript);
+}
+
+async function serveNemoClient(res: ServerResponse): Promise<void> {
+  const { readFile } = await import("node:fs/promises");
+  const source = await readFile(new URL("./browser-client.js", import.meta.url));
+  res.writeHead(200, { "content-type": "text/javascript; charset=utf-8", "cache-control": "no-cache", "x-content-type-options": "nosniff" });
+  res.end(source);
 }
 
 const clientScript = `
@@ -261,7 +284,8 @@ document.querySelector('#pair')?.addEventListener('submit', async event => {
     const nodeId = form.get('nodeId');
     const response = await fetch('/api/pairings', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ nodeId, pairingCode: form.get('pairingCode'), deviceLabel: form.get('deviceLabel'), devicePublicKey: publicKey }) });
     const result = await response.json(); if (!response.ok) throw new Error(result.error || 'Pairing failed');
-    await putKey(result.nemoId, keys.privateKey); status.textContent = 'Compare this code on desktop Nemo before approving: ' + result.sas;
+    if (typeof result.deviceId !== 'string' || typeof result.ownerSub !== 'string') throw new Error('Nemo did not return the paired device identity');
+    await putKey(result.nemoId, { privateKey: keys.privateKey, deviceId: result.deviceId, ownerSub: result.ownerSub }); status.textContent = 'Compare this code on desktop Nemo before approving: ' + result.sas;
   } catch (error) { status.textContent = error instanceof Error ? error.message : 'Pairing failed'; }
 });
 `;

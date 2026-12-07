@@ -1,5 +1,6 @@
 import type { Config } from "./config.js";
 import type { HeadscaleClient, HeadscaleNode } from "./types.js";
+import { isOverlayOrigin } from "./pairing.js";
 
 type JsonObject = Record<string, unknown>;
 
@@ -62,7 +63,9 @@ export class HeadscaleRestClient implements HeadscaleClient {
       const tags = Array.isArray(node.tags) ? node.tags : Array.isArray(preAuthKey?.aclTags) ? preAuthKey.aclTags : [];
       if (owner !== userName || !tags.includes("tag:nemo-node")) return null;
       if (!id || !name || ips.some((ip) => typeof ip !== "string")) return null;
-      return { id, name, online: node.online === true, ipAddresses: ips as string[] };
+      const overlayIps = (ips as string[]).filter((ip) => isOverlayOrigin(`https://${ip.includes(":") ? `[${ip}]` : ip}`));
+      if (!overlayIps.length) return null;
+      return { id, name, online: node.online === true, ipAddresses: overlayIps };
     }).filter((node): node is HeadscaleNode => node !== null);
   }
 
