@@ -27,6 +27,13 @@ export async function signNemoRequest(request: Request, nemoId: string, device: 
   return fetcher(forwarded);
 }
 
+/** Forwards requests outside the shell origin without adding device credentials. */
+export async function forwardScopedNemoRequest(request: Request, workerOrigin: string, nemoId: string,
+  device: PairedBrowserDevice, fetcher: typeof fetch = fetch): Promise<Response> {
+  if (new URL(request.url).origin !== workerOrigin) return fetcher(request);
+  return signNemoRequest(request, nemoId, device, fetcher);
+}
+
 function randomNonce(): string {
   const bytes = crypto.getRandomValues(new Uint8Array(24));
   let binary = "";
@@ -61,7 +68,7 @@ async function loadPairedDevice(nemoId: string): Promise<PairedBrowserDevice | n
 
 interface FetchEventLike extends Event { request: Request; clientId: string; respondWith(response: Promise<Response>): void; waitUntil?(promise: Promise<unknown>): void; }
 interface WorkerClients { get(id: string): Promise<{ url: string } | undefined>; }
-interface WorkerScope { clients: WorkerClients; addEventListener(type: string, listener: (event: FetchEventLike) => void): void; }
+interface WorkerScope { clients: WorkerClients; location: { origin: string }; addEventListener(type: string, listener: (event: FetchEventLike) => void): void; }
 
 const worker = globalThis as typeof globalThis & Partial<WorkerScope>;
 if (worker.clients && worker.addEventListener) {
@@ -72,6 +79,7 @@ if (worker.clients && worker.addEventListener) {
   });
   addWorkerListener("fetch", event => {
     const requestUrl = new URL(event.request.url);
+    if (requestUrl.origin !== worker.location?.origin) return;
     if (requestUrl.pathname === "/sw.js" || requestUrl.pathname === "/nemo-client.js") return;
     event.respondWith((async () => {
       let nemoId = nemoIdFromPath(requestUrl.pathname);
@@ -79,7 +87,7 @@ if (worker.clients && worker.addEventListener) {
       if (!nemoId) return fetch(event.request);
       const device = await loadPairedDevice(nemoId);
       if (!device) return new Response(JSON.stringify({ error: "This browser is not paired with the selected Nemo." }), { status: 401, headers: { "content-type": "application/json" } });
-      return signNemoRequest(event.request, nemoId, device);
+      return forwardScopedNemoRequest(event.request, worker.location!.origin, nemoId, device);
     })());
   });
 }
