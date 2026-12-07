@@ -88,6 +88,8 @@ export function createWebShellServer(options: { config: Config; store: WebShellS
     if (path === "/healthz" && req.method === "GET") return json(res, 200, { ok: true });
     if (path === "/app.js" && req.method === "GET") return serveClient(res);
     if (path === "/nemo-client.js" && req.method === "GET") return serveNemoClient(res);
+    if (path === "/browser-client.js" && req.method === "GET") return serveBrowserClient(res);
+    if (path === "/sw.js" && req.method === "GET") return serveServiceWorker(res);
     if (path === "/auth/login" && req.method === "GET") {
       const login = await oidc.beginLogin();
       res.writeHead(302, { location: login.location, "set-cookie": cookie(login.state, stateCookie, 600), "cache-control": "no-store" });
@@ -203,9 +205,12 @@ export function createWebShellServer(options: { config: Config; store: WebShellS
       const source = await upstream.text();
       const nonce = upstream.headers.get("content-security-policy")?.match(/'nonce-([^']+)'/)?.[1];
       const prefix = `/n/${encodeURIComponent(nemo.id)}`;
-      const rewritten = source
-        .replace(/\b(src|href|action)=(['"])\/(?!\/)/gi, (_match, attribute: string, quote: string) => `${attribute}=${quote}${prefix}/`)
-        .replace(/<head(?:\s[^>]*)?>/i, (head) => `${head}<script${nonce ? ` nonce="${escapeHtml(nonce)}"` : ""} type="module" src="/nemo-client.js?nemo=${encodeURIComponent(nemo.id)}"></script>`);
+      const bootstrap = `<script${nonce ? ` nonce="${escapeHtml(nonce)}"` : ""} type="module" src="/nemo-client.js?nemo=${encodeURIComponent(nemo.id)}"></script>`;
+      let rewritten = source.replace(/\b(src|href|action)=(['"])\/(?!\/)/gi, (_match, attribute: string, quote: string) => `${attribute}=${quote}${prefix}/`);
+      const importMap = /<script\b(?=[^>]*type=["']importmap["'])[^>]*>[\s\S]*?<\/script>/i;
+      rewritten = importMap.test(rewritten)
+        ? rewritten.replace(importMap, matched => `${matched}${bootstrap}`)
+        : rewritten.replace(/<head(?:\s[^>]*)?>/i, head => `${head}${bootstrap}`);
       const responseHeaders: Record<string, string> = {};
       upstream.headers.forEach((value, name) => { if (!hopByHop.has(name.toLowerCase()) && name.toLowerCase() !== "content-length") responseHeaders[name] = value; });
       res.writeHead(upstream.status, responseHeaders);
@@ -241,15 +246,31 @@ function serveClient(res: ServerResponse): void {
 }
 
 async function serveNemoClient(res: ServerResponse): Promise<void> {
+  return serveBrowserClient(res);
+}
+
+async function serveBrowserClient(res: ServerResponse): Promise<void> {
   const { readFile } = await import("node:fs/promises");
   const source = await readFile(new URL("./browser-client.js", import.meta.url));
   res.writeHead(200, { "content-type": "text/javascript; charset=utf-8", "cache-control": "no-cache", "x-content-type-options": "nosniff" });
   res.end(source);
 }
 
+async function serveServiceWorker(res: ServerResponse): Promise<void> {
+  const { readFile } = await import("node:fs/promises");
+  const source = await readFile(new URL("./service-worker.js", import.meta.url));
+  res.writeHead(200, { "content-type": "text/javascript; charset=utf-8", "cache-control": "no-cache", "x-content-type-options": "nosniff", "service-worker-allowed": "/" });
+  res.end(source);
+}
+
 const clientScript = `
 const status = document.querySelector('#pair-status');
 const enrollmentStatus = document.querySelector('#enroll-status');
+const serviceWorkerReady = (async () => {
+  if (!('serviceWorker' in navigator)) throw new Error('This browser does not support secure Nemo pairing.');
+  await navigator.serviceWorker.register('/sw.js', { scope: '/', type: 'module' });
+  await navigator.serviceWorker.ready;
+})();
 const db = await new Promise((resolve, reject) => {
   const request = indexedDB.open('nemo-web-shell', 1);
   request.onupgradeneeded = () => request.result.createObjectStore('device-keys');
@@ -258,6 +279,7 @@ const db = await new Promise((resolve, reject) => {
 });
 const putKey = (id, key) => new Promise((resolve, reject) => { const tx = db.transaction('device-keys', 'readwrite'); tx.objectStore('device-keys').put(key, id); tx.oncomplete = resolve; tx.onerror = () => reject(tx.error); });
 if (location.pathname === '/' && document.querySelector('#nemos')) {
+  await serviceWorkerReady;
   fetch('/api/nemos').then(r => r.ok ? r.json() : null).then(data => {
     if (!data) return;
     for (const nemo of data.nemos) { const li = document.createElement('li'); const a = document.createElement('a'); a.href = '/n/' + encodeURIComponent(nemo.id) + '/'; a.textContent = nemo.label + (nemo.online ? ' (online)' : ' (offline)'); li.append(a); document.querySelector('#nemos').append(li); }

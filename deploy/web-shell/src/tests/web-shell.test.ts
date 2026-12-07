@@ -239,7 +239,14 @@ test("landing page uses a restrictive CSP and owner-scoped Nemo list", async () 
     const script = await fetch(`${app.origin}/app.js`);
     const js = await script.text();
     assert.match(js, /indexedDB/);
+    assert.match(js, /serviceWorker\.register\('\/sw\.js'/);
     assert.doesNotMatch(js, /localStorage/);
+    const worker = await fetch(`${app.origin}/sw.js`);
+    assert.equal(worker.status, 200);
+    assert.equal(worker.headers.get("service-worker-allowed"), "/");
+    assert.match(await worker.text(), /signNemoRequest/);
+    const signer = await fetch(`${app.origin}/browser-client.js`);
+    assert.equal(signer.status, 200);
   } finally { app.server.close(); }
 });
 
