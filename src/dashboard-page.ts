@@ -26,7 +26,23 @@ body[data-theme="light"] .tree-avatar.master,body[data-theme="light"] .agent-ava
 .overview-spaced-action{display:block;margin-top:12px}.overview-workspace-row{margin-top:12px}.overview-workspace-controls{display:flex;align-items:center;gap:8px;min-width:0}.overview-workspace-controls .inspector-value{flex:1;max-width:calc(100% - 68px)}.overview-inline-button{flex:none;min-height:29px;padding:4px 9px}
 .remote-session-banner{display:flex;align-items:center;gap:10px;max-width:min(48vw,560px);padding:6px 9px;border:1px solid color-mix(in srgb,var(--amber) 45%,var(--line));border-radius:11px;background:color-mix(in srgb,var(--amber) 12%,var(--surface));font-size:11px}.remote-session-banner strong{white-space:nowrap;color:var(--text)}.remote-session-banner span{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:var(--muted)}.remote-session-banner .button{min-height:29px;padding:4px 9px;white-space:nowrap}
 .remote-access-actions{display:flex;flex-wrap:wrap;gap:8px;margin:9px 0}.remote-access-actions .button{min-height:31px}
+.menu-toggle,.remote-session-pill{display:none}
 @media(max-width:760px){.remote-session-banner{position:fixed;z-index:8;top:66px;left:8px;right:8px;max-width:none;justify-content:space-between;box-shadow:var(--shadow)}}
+@media(max-width:768px){
+  body{height:100dvh;min-height:100dvh}
+  .app,.app.inspector-open{display:flex;position:relative;grid-template-columns:none;width:100vw;max-width:100vw;height:100dvh;overflow:hidden}
+  .main{width:100%;min-width:0;min-height:0;flex:1 1 100%;overflow:hidden}
+  .sidebar{position:fixed;z-index:22;inset:0 auto 0 0;width:min(86vw,340px);height:100dvh;padding:18px 14px 14px;transform:translateX(-105%);transition:transform .2s ease;background:var(--surface);box-shadow:18px 0 48px #0006;}
+  .app.sidebar-open .sidebar{transform:translateX(0)}
+  .brand{justify-content:flex-start;padding-inline:7px}.brand-name{display:inline}.workspace-tag{display:inline}.sidebar-head{display:flex}.tree-copy{display:block}.team-row{display:flex}.sidebar-actions .side-action span{display:inline}.tree-row{justify-content:flex-start;padding:7px 10px}.tree-avatar{width:31px;height:31px}.tree-indent,.team-members{margin-left:15px;padding-left:9px;border-left:1px solid var(--line-strong)}.sidebar-actions{grid-template-columns:1fr 1fr;border-top:1px solid var(--line);padding:12px 4px 2px}.side-action{width:auto;height:auto;min-height:44px;margin:0;padding:6px 8px}
+  .mobile-backdrop{display:none;position:fixed;z-index:20;inset:0;width:100%;height:100%;border:0;background:#05060a73;backdrop-filter:blur(2px)}.mobile-backdrop:not([hidden]){display:block}
+  .topbar{position:sticky;z-index:12;top:0;display:flex;flex:none;gap:6px;width:100%;height:auto;min-height:60px;padding:max(5px,env(safe-area-inset-top)) 8px 6px;background:var(--surface);}
+  .menu-toggle{display:grid;place-items:center;flex:none;width:44px;height:44px;min-width:44px;padding:0}
+  .identity{min-width:0;flex:1;gap:7px}.agent-avatar{width:31px;height:31px;border-radius:10px;font-size:12px}.identity-copy{min-width:0;flex:1}.identity-title{gap:6px}.identity-title h1{max-width:42vw;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:14px}.identity-meta{display:flex;min-width:0;margin-top:1px;font-size:10px}#active-role,#active-activity,#active-model-separator{display:none!important}#active-model{display:block;max-width:46vw;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:10px}
+  .header-actions{gap:3px;flex:none}.icon-button,#inspector-toggle,#inspector-close,#theme-toggle{width:44px;height:44px;min-width:44px;min-height:44px}.remote-session-pill{display:inline-flex;align-items:center;flex:none;padding:5px 8px;border:1px solid var(--line-strong);border-radius:999px;background:var(--surface-soft);color:var(--muted);font-size:10px;white-space:nowrap}.remote-session-banner{display:none!important}
+  .conversation-scroll{flex:1 1 auto;min-width:0;min-height:0;overflow-x:hidden;overflow-y:auto;padding:17px 12px 10px;overscroll-behavior:contain}.conversation{min-width:0}.entry-text{overflow-wrap:anywhere}.composer-wrap{position:sticky;z-index:8;bottom:0;flex:none;width:100%;margin-top:auto;padding:8px 9px max(12px,env(safe-area-inset-bottom));background:linear-gradient(180deg,transparent,var(--page) 10%);}.composer{width:100%;max-width:none}.composer textarea{min-height:44px;max-height:28dvh;padding:11px 12px 7px}.composer-foot{gap:6px}.attach-button{min-height:44px;padding-inline:11px}.send-button{width:44px;height:44px;min-width:44px;min-height:44px}.composer-hint{display:none}
+  .inspector{position:fixed;z-index:23;inset:0 0 0 auto;width:min(100vw,440px);height:100dvh;max-height:100dvh;transform:translateX(102%);opacity:1;visibility:hidden;transition:transform .2s ease,visibility .2s;background:var(--surface);box-shadow:-20px 0 60px #0007}.inspector-open .inspector{transform:translateX(0);opacity:1;visibility:visible}.inspector-head{height:auto;min-height:60px;padding:8px 12px}.inspector-tabs{gap:4px;margin:10px 10px 7px}.inspector-tab{min-height:44px;padding:8px 4px;font-size:11px}.inspector-body{padding:6px 13px max(18px,env(safe-area-inset-bottom))}.inspector-row{min-height:44px}
+}
 </style>
 <script type="module" src="/dashboard.js"></script>
 </head>
@@ -45,6 +61,7 @@ body[data-theme="light"] .tree-avatar.master,body[data-theme="light"] .agent-ava
 <symbol id="i-file" viewBox="0 0 24 24"><path d="M13 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V9zM13 2v7h7M8 13h8M8 17h8"/></symbol>
 <symbol id="i-download" viewBox="0 0 24 24"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4M7 10l5 5 5-5M12 15V3"/></symbol>
 <symbol id="i-close" viewBox="0 0 24 24"><path d="m18 6-12 12M6 6l12 12"/></symbol>
+<symbol id="i-menu" viewBox="0 0 24 24"><path d="M4 6h16M4 12h16M4 18h16"/></symbol>
 <symbol id="i-settings" viewBox="0 0 24 24"><circle cx="12" cy="12" r="3"/><path d="m19.4 15 .1.1a1.7 1.7 0 1 1-2.4 2.4l-.1-.1a1.7 1.7 0 0 0-2.9 1.2v.2a1.7 1.7 0 1 1-3.4 0v-.2a1.7 1.7 0 0 0-2.9-1.2l-.1.1a1.7 1.7 0 1 1-2.4-2.4l.1-.1a1.7 1.7 0 0 0-1.2-2.9H4a1.7 1.7 0 1 1 0-3.4h.2a1.7 1.7 0 0 0 1.2-2.9l-.1-.1a1.7 1.7 0 1 1 2.4-2.4l.1.1a1.7 1.7 0 0 0 2.9-1.2V2a1.7 1.7 0 1 1 3.4 0v.2a1.7 1.7 0 0 0 2.9 1.2l.1-.1a1.7 1.7 0 1 1 2.4 2.4l-.1.1a1.7 1.7 0 0 0 1.2 2.9h.2a1.7 1.7 0 1 1 0 3.4h-.2a1.7 1.7 0 0 0-1.2 2.9Z"/></symbol>
 <symbol id="i-workspace" viewBox="0 0 24 24"><path d="M3 7.5 5 4h5l2 2h7a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/><path d="M3 9h18"/></symbol>
 </svg>
@@ -55,9 +72,12 @@ body[data-theme="light"] .tree-avatar.master,body[data-theme="light"] .agent-ava
     <nav id="agent-tree" class="tree" aria-label="Agents"></nav>
     <div class="sidebar-actions"><button class="side-action" id="new-agent"><svg class="icon"><use href="#i-plus"/></svg><span>New agent</span></button><button class="side-action" id="new-team"><svg class="icon"><use href="#i-team"/></svg><span>New team</span></button></div>
   </aside>
+  <button class="mobile-backdrop" id="mobile-backdrop" type="button" aria-label="Close navigation and inspector" hidden></button>
   <main class="main">
     <header class="topbar">
+      <button class="icon-button menu-toggle" id="menu-toggle" type="button" aria-label="Open conversations" title="Open conversations"><svg class="icon"><use href="#i-menu"/></svg></button>
       <div class="identity"><div class="agent-avatar master" id="active-avatar">N</div><div class="identity-copy"><div class="identity-title"><h1 id="active-name">Nemo</h1><span class="status-dot idle" id="active-dot"></span></div><div class="identity-meta"><span id="active-role">Master</span><span class="separator-dot">·</span><span class="activity-line" id="active-activity">Ready when you are</span><span class="separator-dot" id="active-model-separator">·</span><span class="activity-line" id="active-model"></span></div></div></div>
+      <span class="remote-session-pill" id="remote-session-pill" hidden>Remote session</span>
       <div id="remote-session-banner" class="remote-session-banner" hidden><strong>Remote session active</strong><span id="remote-session-device"></span><button class="button" id="remote-session-disconnect" type="button">Disconnect</button></div>
       <div class="header-actions"><button class="icon-button" id="theme-toggle" aria-label="Switch appearance" title="Switch appearance"><svg class="icon"><use href="#i-sun"/></svg></button><button class="icon-button" id="inspector-toggle" aria-label="Open workspace inspector" title="Workspace inspector"><svg class="icon"><use href="#i-panel"/></svg></button></div>
     </header>

@@ -443,6 +443,26 @@ const settingsPanel = new DashboardSettings({
   onRemoteStatus: updateRemoteSessionBanner,
 });
 
+const mobileBackdrop = byId<HTMLButtonElement>("mobile-backdrop");
+function syncMobileBackdrop(): void {
+  const app = byId("app");
+  mobileBackdrop.hidden = !app.classList.contains("sidebar-open") && !app.classList.contains("inspector-open");
+}
+function closeMobileOverlays(): void {
+  byId("app").classList.remove("sidebar-open", "inspector-open");
+  byId("inspector-toggle").classList.remove("active");
+  syncMobileBackdrop();
+}
+byId<HTMLButtonElement>("menu-toggle").addEventListener("click", () => {
+  const app = byId("app");
+  app.classList.remove("inspector-open");
+  byId("inspector-toggle").classList.remove("active");
+  app.classList.toggle("sidebar-open");
+  syncMobileBackdrop();
+});
+mobileBackdrop.addEventListener("click", closeMobileOverlays);
+byId<HTMLElement>("remote-session-pill").hidden = !isRemoteSession;
+
 function updateRemoteSessionBanner(status: DashboardRemoteStatus | null): void {
   const banner = byId("remote-session-banner");
   if (!isDesktopClient() || !status) { banner.hidden = true; return; }
@@ -455,7 +475,7 @@ function makeAgentRow(agent: DashboardAgent, selected: boolean): HTMLButtonEleme
   let button = agentRowNodes.get(agent.id);
   if (!button) {
     button = node("button"); button.type = "button";
-    button.addEventListener("click", () => { selectedAgentId = agent.id; render(state!); void refreshConversation(agent.id); byId<HTMLTextAreaElement>("message-input").focus(); });
+    button.addEventListener("click", () => { selectedAgentId = agent.id; closeMobileOverlays(); render(state!); void refreshConversation(agent.id); byId<HTMLTextAreaElement>("message-input").focus(); });
     agentRowNodes.set(agent.id, button);
   }
   updateAgentRow(button, agent, selected);
@@ -1281,8 +1301,14 @@ byId<HTMLButtonElement>("theme-toggle").addEventListener("click", () => {
   byId("theme-toggle").replaceChildren(icon(light ? "moon" : "sun"));
   byId("theme-toggle").setAttribute("aria-label", `Switch to ${light ? "dark" : "light"} appearance`);
 });
-byId("inspector-toggle").addEventListener("click", () => { byId("app").classList.toggle("inspector-open"); byId("inspector-toggle").classList.toggle("active"); });
-byId("inspector-close").addEventListener("click", () => { byId("app").classList.remove("inspector-open"); byId("inspector-toggle").classList.remove("active"); });
+byId("inspector-toggle").addEventListener("click", () => {
+  const app = byId("app");
+  app.classList.remove("sidebar-open");
+  app.classList.toggle("inspector-open");
+  byId("inspector-toggle").classList.toggle("active", app.classList.contains("inspector-open"));
+  syncMobileBackdrop();
+});
+byId("inspector-close").addEventListener("click", closeMobileOverlays);
 byId<HTMLButtonElement>("remote-session-disconnect").addEventListener("click", async event => {
   const button = event.currentTarget as HTMLButtonElement;
   if (!isDesktopClient()) return;
@@ -1294,8 +1320,10 @@ byId<HTMLButtonElement>("remote-session-disconnect").addEventListener("click", a
 for (const tab of document.querySelectorAll<HTMLButtonElement>(".inspector-tab")) tab.addEventListener("click", () => {
   activePanel = tab.dataset.panel ?? "overview";
   if (!byId("app").classList.contains("inspector-open")) {
+    byId("app").classList.remove("sidebar-open");
     byId("app").classList.add("inspector-open");
     byId("inspector-toggle").classList.add("active");
+    syncMobileBackdrop();
   }
   if (state) render(state);
 });
