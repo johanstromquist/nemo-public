@@ -93,7 +93,7 @@ All remote-access safety controls are enforced in Nemo core on the desktop, neve
 
 | Operational area | Design requirement |
 | --- | --- |
-| Public endpoint requirement | Headscale requires a direct public HTTPS/443 endpoint. It is **not compatible with Cloudflare Proxy or Cloudflare Tunnel** because Headscale's control protocol uses WebSocket/HTTP2 upgrade behavior that Cloudflare does not support. |
+| Public endpoint requirement | Headscale requires a direct public HTTPS/443 endpoint. **Cloudflare's HTTP Proxy (orange cloud) and Cloudflare Tunnel are not supported** because Headscale's control protocol uses WebSocket/HTTP2 upgrade behavior that Cloudflare's proxy layer rejects; **Cloudflare DNS-only (grey cloud) works**. For our hosted instance, `hs.praxisnow.cc` uses a Cloudflare DNS-only `A` record pointing to our fixed public IP, with TCP `443` forwarded on the gateway strictly to the Headscale container on an isolated server VLAN. That forwarded port exposes **only** Headscale on the server VLAN and nothing else (no admin ports, no LAN reachability). The web shell (`nemo.praxisnow.cc`) remains behind Cloudflare Tunnel with zero inbound ports. |
 | Key management | Headscale's Noise private key, database credentials, and OIDC client secrets are stored only in the host's secret store (KOS / cloud Key Vault / container secrets), never in Git or container images. |
 | Backups | Automated daily encrypted backups of Headscale's PostgreSQL/SQLite state and Noise private key (encrypted at rest, stored off-host with 30-day retention). Losing the Noise key forces all Nemo nodes to re-enroll cleanly; losing the web-shell pairing table only requires re-pairing. |
 | Patching | OS security updates applied weekly; Headscale and web-shell container images rebuilt and rolled on upstream security releases. |
@@ -179,16 +179,16 @@ Both Johan's hosted instance and an organisation-hosted deployment (for example 
 
 | Container / component | Image / technology | Persistent state | Exposed ports |
 | --- | --- | --- | --- |
-| `headscale` | Official pinned `headscale/headscale` release | PostgreSQL database + mounted secret Noise private key + generated ACL policy file | Public HTTPS `443` directly (NO Cloudflare Proxy/Tunnel) |
-| `nemo-web-shell` | Node/TypeScript container (`nemo-web-shell`) with embedded `tsnet` client (`tag:nemo-hub`) | PostgreSQL tables (`users`, `paired_nemos`, `web_sessions`) + `tsnet` hub state volume | Public HTTPS `443` (behind reverse proxy, Azure Ingress, or Cloudflare Tunnel) |
-| `postgres` | Managed PostgreSQL (Azure Database for PostgreSQL Flexible Server, or container on small VPS) | Encrypted disk + daily encrypted backups | Internal private network only |
-| `reverse-proxy` | Caddy (on VPS/self-hosted) or Azure Container Apps / AKS Ingress | Automatic TLS certs (Let's Encrypt / Azure Managed Certs) | Public HTTPS `443` (and optional UDP `3478` if running self-hosted DERP) |
+| `headscale` | Official pinned `headscale/headscale` release (matching the host CPU architecture) | PostgreSQL database + mounted secret Noise private key + generated ACL policy file | Public HTTPS `443` directly (DNS-only / L4 TLS; NO Cloudflare Proxy or Tunnel) |
+| `nemo-web-shell` | Node/TypeScript container (`nemo-web-shell`) with embedded `tsnet` client (`tag:nemo-hub`) | PostgreSQL tables (`users`, `paired_nemos`, `web_sessions`) + `tsnet` hub state volume | Public HTTPS `443` (behind Cloudflare Tunnel on our hosted instance, or Azure Ingress / reverse proxy) |
+| `postgres` | Managed PostgreSQL (Azure Database for PostgreSQL Flexible Server, or container on the server-VLAN host) | Encrypted disk + daily encrypted backups | Internal private network only |
+| `reverse-proxy` | Caddy (on self-hosted server-VLAN host) or Azure Container Apps / AKS Ingress | Automatic TLS certs (Let's Encrypt / Azure Managed Certs) | Public HTTPS `443` (and optional UDP `3478` if running self-hosted DERP) |
 
 ### What an organisation configures
 
 | Configuration item | Johan's hosted instance | Organisation self-hosted (Azure) example |
 | --- | --- | --- |
-| Public hostnames | `hs.praxisnow.cc` (direct VPS HTTPS/443), `nemo.praxisnow.cc` | `hs.nemo.<org-domain>` (direct L4/TLS), `nemo.<org-domain>` |
+| Public hostnames | `hs.praxisnow.cc` (Cloudflare DNS-only grey-cloud `A` record to fixed public IP; gateway forwards TCP `443` strictly to Headscale on the server VLAN), `nemo.praxisnow.cc` (behind existing Cloudflare Tunnel) | `hs.nemo.<org-domain>` (direct L4/TLS), `nemo.<org-domain>` |
 | OIDC provider | Porter (Authentik at `auth.praxisnow.cc`, slug `nemo`) | Microsoft Entra ID (single-tenant `https://login.microsoftonline.com/<tenant-id>/v2.0`) |
 | Access policy | Invitation-only Porter accounts; MFA enforced on `nemo` flow | Entra security-group allowlist (`NEMO_OIDC_REQUIRED_GROUPS`) + Conditional Access / MFA |
 | DERP policy | Tailscale public DERP (default) | Tailscale public DERP (default) or internal Azure DERP if required by organisation security policy |
@@ -276,7 +276,7 @@ No separate native mobile app or UI test framework is introduced. Nemo's existin
 
 | Step | Deliverable | Dependencies | Estimated size |
 | --- | --- | --- | --- |
-| **Step 1: Headscale service + container package** | Deploy Headscale on a direct public HTTPS/443 endpoint (`hs.praxisnow.cc`), configure hub-and-spoke default-deny ACLs, automated encrypted backups, and package the Docker Compose / Azure Container Apps deployment unit for organisation self-hosting | Public DNS + small VPS (direct HTTPS/443, not Cloudflare Tunnel); organisation Azure subscription when deploying self-hosted | **Medium** (1–2 PRs in infra repo + live verification) |
+| **Step 1: Headscale service + container package** | Deploy Headscale on a server-VLAN host behind a Cloudflare DNS-only (grey-cloud) `A` record (`hs.praxisnow.cc`) with gateway TCP `443` forwarded strictly to Headscale (verifying the chosen host's CPU architecture has an official Headscale build), configure hub-and-spoke default-deny ACLs and automated encrypted backups, and package the Docker Compose / Azure Container Apps deployment unit for organisation self-hosting | Selected server-VLAN host + Cloudflare DNS-only `A` record + single gateway TCP `443` forward; organisation Azure subscription when deploying self-hosted | **Medium** (1–2 PRs in infra repo + live verification) |
 | **Step 2: Nemo plugin infrastructure** | Add minimal plugin contract (`lifecycle`, `transport.remote_ingress`, `config.namespace`, `ui.settings_panel`, `audit.emit`), loopback remote-ingress listener with per-run bridge token, E2E device signature verification, `remote_devices` + `remote_audit_log` SQLite tables, read-only/desktop-only guards, desktop banner, and instant kill switch | Current Nemo `main` (`dea90199`) | **Medium-Large** (2–3 PRs in `nemo-public` with full unit/API tests) |
 | **Step 3: Configurable Tailscale plugin** | Build Go `tsnet` helper (`darwin/arm64`, `darwin/amd64`, `windows/amd64`) with SHA-256 manifest verification, Node plugin wrapper, configurable `controlUrl`/`hubUrl` (defaulting to our Headscale), pairing code + SAS confirmation UI, and macOS + Windows (Boulder) acceptance | Steps 1 and 2 | **Medium-Large** (2 PRs + Boulder Windows acceptance) |
 | **Step 4: Web shell, pluggable OIDC (Porter + Entra ID), and phone layout** | Build `nemo-web-shell` with pluggable OIDC adapter (Porter `nemo` client with verified MFA enforcement + `default-invalidation-flow`; Entra ID single-tenant + group allowlist), pairing UI with WebCrypto non-extractable device keys, SSE/HTTP proxy over `tsnet`, and responsive phone layout in Nemo's dashboard | Steps 1, 2, and 3; Porter `nemo` client + MFA flow verified with `porter` seat | **Large** (3–4 PRs + end-to-end phone browser acceptance) |
@@ -287,14 +287,14 @@ Actual monthly cost depends on the chosen VPS/cloud provider and region; figures
 
 | Deployment | Components | Estimated monthly cost | Notes |
 | --- | --- | --- | --- |
-| **Johan's hosted service** | Small public VPS for Headscale (direct HTTPS/443, 1–2 vCPU, 1–2 GB RAM) + encrypted off-host backup storage | ~$5–$12 / month (provider-dependent, e.g. Hetzner / DigitalOcean) | Headscale cannot run behind Cloudflare Tunnel; `nemo.praxisnow.cc` web shell can either co-locate on the same VPS or run behind the existing reverse-proxy/Tunnel setup (incremental server rent may be $0 if co-located on existing hardware, though power, backup, and ops remain unpriced). Tailscale public DERP is $0. |
+| **Johan's hosted service** | Existing self-hosted server-VLAN host running Headscale (behind fixed public IP + Cloudflare DNS-only `A` record + single TCP `443` forward) and `nemo.praxisnow.cc` behind existing Cloudflare Tunnel + encrypted off-host backups | **$0 / month** incremental VPS/server rent (electricity, off-host backup storage, and ops unpriced) | No VPS required. Tailscale public DERP is $0. Availability is bounded by home-line uptime. |
 | **Organisation self-hosted (Azure)** | Azure Container Apps (Headscale + `nemo-web-shell`) or small Linux VM (B1s/B2s) + Azure Database for PostgreSQL Flexible Server (Burstable B1ms) + Key Vault + backups | ~$25–$60 / month | Runs entirely inside the organisation's Azure subscription and Entra ID tenant with zero dependency on Johan's infrastructure. Adding a dedicated self-hosted DERP VM (if the organisation disables public DERP) adds ~$10–$15 / month. |
 
 ---
 
 ## Open decisions for Johan before Step 1 build
 
-1. **Hosted Headscale VPS provider and region**: confirm which provider/region to use for the direct HTTPS/443 Headscale endpoint (`hs.praxisnow.cc`).
+1. **Server-VLAN host for Headscale**: confirm which server-VLAN host will run the Headscale container (and verify that its CPU architecture has an official Headscale container build).
 2. **Porter MFA policy for `nemo`**: confirm enabling mandatory MFA (WebAuthn passkey or TOTP) on the dedicated `nemo` Authentik provider flow before production launch.
 3. **Default paired-device mode**: confirm whether newly paired devices should default to `read-only` (requiring one desktop click to promote to `interactive`) or let the user pick `read-only` vs `interactive` during desktop pairing approval.
 4. **DERP relay policy**: confirm using Tailscale's public DERP relays by default (WireGuard-encrypted end-to-end, $0 ops) for our hosted service, with self-hosted DERP documented as an option for organisations that require it.
