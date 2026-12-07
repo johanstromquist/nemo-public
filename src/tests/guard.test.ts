@@ -47,7 +47,7 @@ test("resolves symlinked recursive deletion targets", async () => {
   const workspace = path.join(root, "workspace");
   const outside = path.join(root, "outside");
   await Promise.all([mkdir(workspace), mkdir(outside)]);
-  await symlink(outside, path.join(workspace, "escape"));
+  await symlink(outside, path.join(workspace, "escape"), process.platform === "win32" ? "junction" : "dir");
   try {
     const decision = await checkPreToolUse("Bash", { command: "rm -r escape" }, { workspace, cwd: workspace });
     assert.equal(decision.allowed, false);

@@ -27,7 +27,7 @@ test("Codex resolves an in-root symlink before enforcing the Nemo workspace boun
   const parent = await mkdtemp(path.join(os.tmpdir(), "nemo-codex-workspace-symlink-"));
   const root = path.join(parent, "configured"); const outside = path.join(parent, "outside");
   try {
-    await mkdir(root); await mkdir(outside); await symlink(outside, path.join(root, "linked"));
+    await mkdir(root); await mkdir(outside); await symlink(outside, path.join(root, "linked"), process.platform === "win32" ? "junction" : "dir");
     const resolved = await realpath(outside);
     await assert.rejects(resolveTrustedCodexWorkspace(path.join(root, "linked"), root), error => error instanceof Error && error.message.includes(resolved));
   } finally { await rm(parent, { recursive: true, force: true }); }
