@@ -129,10 +129,16 @@ export class NemoDashboard {
 
   private async stopRemoteIngress(): Promise<void> {
     const listener = this.remoteListener;
-    if (!listener) return;
-    await this.runner.stopRemoteIngressPlugins();
-    await listener.close();
     this.remoteListener = null;
+    if (listener) await listener.close();
+  }
+
+  private stopRemoteIngressPluginsSafely(): void {
+    void Promise.resolve().then(() => this.runner.stopRemoteIngressPlugins()).catch(() => {
+      // Listener teardown and the persisted disabled state must not depend on a plugin's stop hook.
+      this.runner.store.recordRemoteAudit({ eventType: "remote-plugin-stop-failed", method: "POST", pathname: "/api/remote/kill", outcome: "failure", detail: "plugin-stop-failed" });
+      console.error("[nemo] Remote ingress plugin shutdown failed.");
+    });
   }
 
   private subscribeState(listener: (state: DashboardState, changedAgentId?: string) => void): () => void {
@@ -380,8 +386,10 @@ export class NemoDashboard {
           this.json(response, 200, { enabled: true, listening: Boolean(this.remoteListener) }); return;
         }
         if (url.pathname === "/api/remote/disable" || url.pathname === "/api/remote/kill") {
-          await this.stopRemoteIngress(); this.runner.store.setRemoteAccessEnabled(false);
+          this.runner.store.setRemoteAccessEnabled(false);
+          await this.stopRemoteIngress();
           this.runner.store.recordRemoteAudit({ eventType: url.pathname.endsWith("kill") ? "remote-kill" : "remote-disable", method: "POST", pathname: url.pathname, outcome: "success" });
+          this.stopRemoteIngressPluginsSafely();
           this.json(response, 200, { enabled: false }); return;
         }
         // POST /api/pick-folder opens the native picker and returns null when canceled.

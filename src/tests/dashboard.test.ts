@@ -22,9 +22,10 @@ test("remote ingress verifies bridge signatures, blocks admin routes, and revoke
   const keys = generateKeyPairSync("ec", { namedCurve: "prime256v1" });
   let bridge: { url: string; bridgeToken: string } | undefined;
   let stops = 0;
+  let rejectStop = false;
   const plugin = { id: "test-transport", capabilities: { remote_ingress: true }, lifecycle: {
     start: async (ctx: import("../plugins/types.js").NemoPluginContext) => { bridge = ctx.transport.remote_ingress; },
-    stop: async () => { stops++; }, status: () => ({ state: "connected" as const }),
+    stop: async () => { stops++; if (rejectStop) throw new Error("test stop failure"); }, status: () => ({ state: "connected" as const }),
   } };
   const runner = new NemoRunner({ dataDirectory: root, plugins: [plugin], runtimes: { antigravity: fakeRuntime("antigravity"), claude: fakeRuntime("claude"), codex: fakeRuntime("codex") } });
   runner.store.saveRemoteDevice({ deviceId: "remote-device", ownerSub: "owner", publicKey: JSON.stringify(keys.publicKey.export({ format: "jwk" })), label: "Phone" });
@@ -65,6 +66,7 @@ test("remote ingress verifies bridge signatures, blocks admin routes, and revoke
     const killEvents = await fetch(new URL("events", ingress.url), { headers: signed("GET", "/events", "nonce-kill-sse-0000001") });
     assert.equal(killEvents.status, 200);
     const killReader = killEvents.body!.getReader(); await killReader.read();
+    rejectStop = true;
     const enabled = await fetch(new URL("api/remote/kill", dashboard.url), { method: "POST", headers: { ...localHeaders, "Content-Type": "application/json" }, body: "{}" });
     assert.equal(enabled.status, 200);
     assert.equal(runner.store.remoteAccessEnabled(), false);
@@ -72,6 +74,7 @@ test("remote ingress verifies bridge signatures, blocks admin routes, and revoke
     const killClosed = await Promise.race([killReader.read().then(() => true).catch(() => true), new Promise<boolean>(resolve => setTimeout(() => resolve(false), 1000))]);
     assert.equal(killClosed, true);
     await assert.rejects(fetch(new URL("api/state", ingress.url)));
+    assert.ok(runner.store.listRemoteAudit().some(row => row.pathname === "/api/remote/kill" && row.outcome === "success"));
     assert.equal((await fetch(new URL("api/remote/status", dashboard.url), { headers: { "X-Nemo-Session": session } })).status, 200);
   } finally { await dashboard.close(); await runner.close(); await rm(root, { recursive: true, force: true }); }
 });
