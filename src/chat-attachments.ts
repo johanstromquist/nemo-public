@@ -22,7 +22,12 @@ export const MAX_PDF_PAGES = 100;
 export const MAX_EXTRACTED_TEXT_BYTES = 32 * 1024;
 const MAX_DOCX_EXPANDED_BYTES = 20_000_000;
 
-export async function validateChatAttachment(name: string, bytes: Uint8Array, provider: Provider): Promise<ValidatedChatAttachment> {
+export async function validateChatAttachment(
+  name: string,
+  bytes: Uint8Array,
+  provider: Provider,
+  dependencies: { pdfDocumentLoader?: typeof getDocument } = {},
+): Promise<ValidatedChatAttachment> {
   const extension = name.toLowerCase().split(".").pop() ?? "";
   if (!bytes.byteLength) throw new Error("The file is empty.");
   if (extension === "png" || extension === "jpg" || extension === "jpeg") {
@@ -46,7 +51,7 @@ export async function validateChatAttachment(name: string, bytes: Uint8Array, pr
       enableXfa: false,
       isEvalSupported: false,
     } as Parameters<typeof getDocument>[0];
-    const loadingTask = getDocument(pdfOptions);
+    const loadingTask = (dependencies.pdfDocumentLoader ?? getDocument)(pdfOptions);
     try {
       const document = await loadingTask.promise;
       if (document.numPages > MAX_PDF_PAGES) throw new Error("PDFs can have up to 100 pages.");

@@ -60,9 +60,30 @@ test("extracts PDF text from the Buffer supplied by the HTTP upload reader", asy
   await assert.rejects(() => validateChatAttachment("broken.pdf", Buffer.from("not a PDF"), "codex"), /malformed/);
 });
 
-test("cleans up a PDF loading task when a signature-valid PDF cannot be parsed", async () => {
+test("awaits PDF loading-task cleanup and preserves the original load error", async () => {
+  const loadError = new Error("corrupt PDF load");
+  let firstDestroyFinished = false;
+  const firstLoader = (() => ({
+    promise: Promise.reject(loadError),
+    destroy: async () => {
+      await new Promise(resolve => setImmediate(resolve));
+      firstDestroyFinished = true;
+    },
+  })) as unknown as typeof import("pdfjs-dist/legacy/build/pdf.mjs").getDocument;
   await assert.rejects(
-    () => validateChatAttachment("corrupt.pdf", Buffer.from("%PDF-1.4\ncorrupt", "ascii"), "codex"),
+    () => validateChatAttachment("corrupt.pdf", Buffer.from("%PDF-1.4\ncorrupt", "ascii"), "codex", { pdfDocumentLoader: firstLoader }),
+    error => error === loadError,
+  );
+  assert.equal(firstDestroyFinished, true);
+
+  const destroyError = new Error("destroy failed");
+  const secondLoader = (() => ({
+    promise: Promise.reject(loadError),
+    destroy: async () => { throw destroyError; },
+  })) as unknown as typeof import("pdfjs-dist/legacy/build/pdf.mjs").getDocument;
+  await assert.rejects(
+    () => validateChatAttachment("corrupt.pdf", Buffer.from("%PDF-1.4\ncorrupt", "ascii"), "codex", { pdfDocumentLoader: secondLoader }),
+    error => error === loadError,
   );
 });
 
