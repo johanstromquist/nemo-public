@@ -461,7 +461,7 @@ byId<HTMLButtonElement>("menu-toggle").addEventListener("click", () => {
   syncMobileBackdrop();
 });
 mobileBackdrop.addEventListener("click", closeMobileOverlays);
-byId<HTMLMetaElement>("remote-session-pill").hidden = !isRemoteSession;
+byId<HTMLElement>("remote-session-pill").hidden = !isRemoteSession;
 
 function updateRemoteSessionBanner(status: DashboardRemoteStatus | null): void {
   const banner = byId("remote-session-banner");
