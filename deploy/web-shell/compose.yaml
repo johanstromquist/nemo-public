@@ -1,0 +1,71 @@
+services:
+  tailscale:
+    image: tailscale/tailscale:v1.80.3
+    hostname: nemo-web-shell-hub
+    restart: unless-stopped
+    environment:
+      TS_AUTHKEY: file:/run/secrets/headscale_hub_auth_key
+      TS_STATE_DIR: /var/lib/tailscale
+      TS_AUTH_ONCE: "true"
+      TS_USERSPACE: "false"
+      TS_EXTRA_ARGS: --login-server=${HEADSCALE_URL:?Set the Headscale URL} --advertise-tags=tag:nemo-hub --accept-dns=false --accept-routes=false
+    volumes:
+      - tailscale-state:/var/lib/tailscale
+    devices:
+      - /dev/net/tun:/dev/net/tun
+    cap_add:
+      - NET_ADMIN
+    ports:
+      - "${NEMO_WEB_SHELL_BIND:-127.0.0.1}:8080:8080"
+    secrets:
+      - headscale_hub_auth_key
+    healthcheck:
+      test: ["CMD", "tailscale", "ip", "-4"]
+      interval: 20s
+      timeout: 5s
+      retries: 6
+      start_period: 20s
+
+  web-shell:
+    image: ${NEMO_WEB_SHELL_IMAGE:-ghcr.io/johanstromquist/nemo-web-shell:latest}
+    restart: unless-stopped
+    read_only: true
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    network_mode: service:tailscale
+    depends_on:
+      tailscale:
+        condition: service_healthy
+    environment:
+      NODE_ENV: production
+      PORT: "8080"
+      NEMO_WEB_PUBLIC_ORIGIN: ${NEMO_WEB_PUBLIC_ORIGIN:?Set the public HTTPS origin}
+      NEMO_OIDC_PROVIDER: ${NEMO_OIDC_PROVIDER:?Set porter or entra}
+      NEMO_OIDC_ISSUER: ${NEMO_OIDC_ISSUER:?Set the exact OIDC issuer}
+      NEMO_OIDC_CLIENT_ID: ${NEMO_OIDC_CLIENT_ID:?Set the OIDC client ID}
+      NEMO_OIDC_CLIENT_SECRET_FILE: /run/secrets/oidc_client_secret
+      DATABASE_URL_FILE: /run/secrets/database_url
+      NEMO_ENTRA_TENANT_ID: ${NEMO_ENTRA_TENANT_ID:-}
+      NEMO_OIDC_REQUIRED_GROUPS: ${NEMO_OIDC_REQUIRED_GROUPS:-}
+      NEMO_OIDC_BACKCHANNEL_BASE_URL: ${NEMO_OIDC_BACKCHANNEL_BASE_URL:-}
+      HEADSCALE_URL: ${HEADSCALE_URL:?Set the Headscale URL}
+      HEADSCALE_API_KEY_FILE: /run/secrets/headscale_api_key
+    secrets:
+      - oidc_client_secret
+      - database_url
+      - headscale_api_key
+
+secrets:
+  oidc_client_secret:
+    file: ${NEMO_OIDC_CLIENT_SECRET_SOURCE:?Set a protected OIDC client-secret file}
+  database_url:
+    file: ${NEMO_DATABASE_URL_SOURCE:?Set a protected PostgreSQL URL file}
+  headscale_api_key:
+    file: ${HEADSCALE_API_KEY_SOURCE:?Set a protected Headscale API-key file}
+  headscale_hub_auth_key:
+    file: ${HEADSCALE_HUB_AUTH_KEY_SOURCE:?Set a protected tag:nemo-hub pre-auth-key file}
+
+volumes:
+  tailscale-state:
