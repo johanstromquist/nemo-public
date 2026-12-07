@@ -15,6 +15,99 @@ import type { NativeHistoryItem, Provider, RuntimeAdapter, TurnOptions, TurnResu
 import { MAX_MESSAGE_LENGTH } from "../message-limits.js";
 import { parseNemoInboundMessage } from "../message-marker.js";
 import { chronologicalConversationTimeline } from "../conversation-timeline.js";
+import { createHash, generateKeyPairSync, sign } from "node:crypto";
+
+test("remote ingress verifies bridge signatures, blocks admin routes, and revokes devices and listener immediately", async t => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "nemo-remote-ingress-api-"));
+  const keys = generateKeyPairSync("ec", { namedCurve: "prime256v1" });
+  let bridge: { url: string; bridgeToken: string } | undefined;
+  let stops = 0;
+  let rejectStop = false;
+  const plugin = { id: "test-transport", capabilities: { remote_ingress: true }, lifecycle: {
+    start: async (ctx: import("../plugins/types.js").NemoPluginContext) => { bridge = ctx.transport.remote_ingress; },
+    stop: async () => { stops++; if (rejectStop) throw new Error("test stop failure"); }, status: () => ({ state: "connected" as const }),
+  } };
+  const runner = new NemoRunner({ dataDirectory: root, plugins: [plugin], runtimes: { antigravity: fakeRuntime("antigravity"), claude: fakeRuntime("claude"), codex: fakeRuntime("codex") } });
+  runner.store.saveRemoteDevice({ deviceId: "remote-device", ownerSub: "owner", publicKey: JSON.stringify(keys.publicKey.export({ format: "jwk" })), label: "Phone" });
+  runner.store.setRemoteAccessEnabled(true);
+  const dashboard = new NemoDashboard(runner);
+  try {
+    await runner.start(); await dashboard.start();
+    assert.ok(bridge);
+    const page = await fetch(dashboard.url);
+    const html = await page.text();
+    const session = /name="nemo-session" content="([^"]+)"/.exec(html)?.[1];
+    assert.ok(session);
+    const signed = (method: string, route: string, nonce: string, body = "") => {
+      const timestamp = String(Date.now());
+      const payload = `${method}\n${route}\n${createHash("sha256").update(body).digest("hex")}\n${timestamp}\n${nonce}\nremote-device\nowner`;
+      const signature = sign("sha256", Buffer.from(payload), { key: keys.privateKey, dsaEncoding: "ieee-p1363" }).toString("base64url");
+      return { "X-Nemo-Bridge-Token": bridge!.bridgeToken, "X-Nemo-Device-Id": "remote-device", "X-Nemo-Owner-Sub": "owner",
+        "X-Nemo-Timestamp": timestamp, "X-Nemo-Nonce": nonce, "X-Nemo-Signature": signature };
+    };
+    const ingress = bridge!;
+    const route = new URL("api/state", ingress.url);
+    const badTokenHeaders = signed("GET", "/api/state", "nonce-bad-bridge-00001"); badTokenHeaders["X-Nemo-Bridge-Token"] = "wrong";
+    assert.equal((await fetch(route, { headers: badTokenHeaders })).status, 401);
+    assert.equal((await fetch(route, { headers: signed("GET", "/api/state", "nonce-valid-route-0001") })).status, 200);
+    assert.equal((await fetch(new URL("api/remote/disable", bridge.url), { method: "POST", headers: signed("POST", "/api/remote/disable", "nonce-admin-blocked-001") })).status, 403);
+
+    const eventHeaders = signed("GET", "/events", "nonce-active-sse-000001");
+    const events = await fetch(new URL("events", ingress.url), { headers: eventHeaders });
+    assert.equal(events.status, 200);
+    const eventReader = events.body!.getReader(); await eventReader.read();
+    const localHeaders = { "X-Nemo-Session": session, Origin: new URL(dashboard.url).origin };
+    const revoked = await fetch(new URL("api/remote/devices/remote-device", dashboard.url), { method: "DELETE", headers: localHeaders });
+    assert.equal(revoked.status, 200);
+    const revokeClosed = await Promise.race([eventReader.read().then(() => true).catch(() => true), new Promise<boolean>(resolve => setTimeout(() => resolve(false), 1000))]);
+    assert.equal(revokeClosed, true);
+
+    runner.store.saveRemoteDevice({ deviceId: "remote-device", ownerSub: "owner", publicKey: JSON.stringify(keys.publicKey.export({ format: "jwk" })), label: "Phone" });
+    const killEvents = await fetch(new URL("events", ingress.url), { headers: signed("GET", "/events", "nonce-kill-sse-0000001") });
+    assert.equal(killEvents.status, 200);
+    const killReader = killEvents.body!.getReader(); await killReader.read();
+    rejectStop = true;
+    const enabled = await fetch(new URL("api/remote/kill", dashboard.url), { method: "POST", headers: { ...localHeaders, "Content-Type": "application/json" }, body: "{}" });
+    assert.equal(enabled.status, 200);
+    assert.equal(runner.store.remoteAccessEnabled(), false);
+    assert.ok(stops >= 1);
+    const killClosed = await Promise.race([killReader.read().then(() => true).catch(() => true), new Promise<boolean>(resolve => setTimeout(() => resolve(false), 1000))]);
+    assert.equal(killClosed, true);
+    await assert.rejects(fetch(new URL("api/state", ingress.url)));
+    assert.ok(runner.store.listRemoteAudit().some(row => row.pathname === "/api/remote/kill" && row.outcome === "success"));
+    assert.equal((await fetch(new URL("api/remote/status", dashboard.url), { headers: { "X-Nemo-Session": session } })).status, 200);
+  } finally { await dashboard.close(); await runner.close(); await rm(root, { recursive: true, force: true }); }
+});
+
+test("runner close closes remote ingress before waiting for a plugin stop", async t => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "nemo-remote-close-order-"));
+  let bridge: { url: string; bridgeToken: string } | undefined;
+  let stopStarted!: () => void;
+  const stopStartedPromise = new Promise<void>(resolve => { stopStarted = resolve; });
+  let finishStop!: () => void;
+  const pendingStop = new Promise<void>(resolve => { finishStop = resolve; });
+  const plugin = { id: "pending-transport", capabilities: { remote_ingress: true }, lifecycle: {
+    start: async (ctx: import("../plugins/types.js").NemoPluginContext) => { bridge = ctx.transport.remote_ingress; },
+    stop: () => { stopStarted(); return pendingStop; }, status: () => ({ state: "connected" as const }),
+  } };
+  const runner = new NemoRunner({ dataDirectory: root, plugins: [plugin], runtimes: { antigravity: fakeRuntime("antigravity"), claude: fakeRuntime("claude"), codex: fakeRuntime("codex") } });
+  runner.store.setRemoteAccessEnabled(true);
+  const dashboard = new NemoDashboard(runner);
+  try {
+    await runner.start(); await dashboard.start();
+    assert.ok(bridge);
+    const closing = runner.close();
+    await stopStartedPromise;
+    await assert.rejects(fetch(new URL("api/state", bridge.url)));
+    finishStop();
+    await closing;
+  } finally {
+    finishStop();
+    await dashboard.close();
+    await runner.close().catch(() => undefined);
+    await rm(root, { recursive: true, force: true });
+  }
+});
 
 test("dashboard honors NEMO_PORT and fails clearly when that port is occupied", async () => {
   const reservation = createServer();
