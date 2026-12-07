@@ -7,7 +7,7 @@ export class PostgresStore implements WebShellStore {
   private constructor(private readonly sql: Sql) {}
 
   static async connect(databaseUrl: string): Promise<PostgresStore> {
-    const store = new PostgresStore(postgres(databaseUrl, { max: 10, idle_timeout: 20, ssl: resolvePostgresSsl(databaseUrl, process.env.NODE_ENV) }));
+    const store = new PostgresStore(postgres(databaseUrl, { max: 10, idle_timeout: 20, ssl: resolvePostgresSsl(databaseUrl, process.env.NODE_ENV, process.env) }));
     await store.initialize();
     return store;
   }
@@ -96,11 +96,12 @@ export class PostgresStore implements WebShellStore {
 }
 
 /** Production connections require TLS unless the database URL explicitly selects a private container-only connection. */
-export function resolvePostgresSsl(databaseUrl: string, nodeEnv: string | undefined): false | "require" | undefined {
+export function resolvePostgresSsl(databaseUrl: string, nodeEnv: string | undefined,
+  env: Readonly<Record<string, string | undefined>> = process.env): false | "require" | undefined {
   const url = new URL(databaseUrl);
   if (url.searchParams.get("sslmode") === "disable") {
-    if (nodeEnv === "production" && !isPrivatePostgresHost(url.hostname)) {
-      throw new Error("sslmode=disable is allowed in production only for private PostgreSQL hosts");
+    if (nodeEnv === "production" && (env.NEMO_DATABASE_PRIVATE_CONTAINER_NETWORK !== "true" || !isPrivatePostgresHost(url.hostname))) {
+      throw new Error("Production sslmode=disable requires explicit private-container opt-in and a local or single-label PostgreSQL host");
     }
     return false;
   }
@@ -109,10 +110,6 @@ export function resolvePostgresSsl(databaseUrl: string, nodeEnv: string | undefi
 
 function isPrivatePostgresHost(hostname: string): boolean {
   const host = hostname.replace(/^\[|\]$/g, "").toLowerCase();
-  if (host === "localhost" || host === "::1" || (/^127(?:\.\d{1,3}){3}$/.test(host) && isIP(host) === 4)) return true;
-  if (isIP(host) === 4) {
-    const [first, second] = host.split(".").map(Number);
-    return first === 10 || (first === 172 && second! >= 16 && second! <= 31) || (first === 192 && second === 168);
-  }
+  if (host === "localhost" || host === "127.0.0.1" || host === "::1") return true;
   return isIP(host) === 0 && /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/.test(host);
 }

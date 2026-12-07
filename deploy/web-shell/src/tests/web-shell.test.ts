@@ -63,9 +63,13 @@ async function serve(handler: Parameters<typeof createWebShellServer>[0]["fetche
 const sessionCookie = "nemo_web_session=browser-session";
 
 test("production PostgreSQL TLS can be disabled only for an explicitly private container URL", () => {
+  const privateNetwork = { NEMO_DATABASE_PRIVATE_CONTAINER_NETWORK: "true" };
   assert.equal(resolvePostgresSsl("postgres://db.example/webshell", "production"), "require");
-  assert.throws(() => resolvePostgresSsl("postgres://db.example/webshell?sslmode=disable", "production"), /only for private PostgreSQL hosts/);
-  assert.equal(resolvePostgresSsl("postgres://infra-db-1/webshell?sslmode=disable", "production"), false);
+  assert.throws(() => resolvePostgresSsl("postgres://infra-db-1/webshell?sslmode=disable", "production"), /private-container opt-in/);
+  assert.throws(() => resolvePostgresSsl("postgres://192.168.20.10/webshell?sslmode=disable", "production", privateNetwork), /private-container opt-in/);
+  assert.throws(() => resolvePostgresSsl("postgres://db.example/webshell?sslmode=disable", "production", privateNetwork), /private-container opt-in/);
+  assert.equal(resolvePostgresSsl("postgres://infra-db-1/webshell?sslmode=disable", "production", privateNetwork), false);
+  assert.equal(resolvePostgresSsl("postgres://127.0.0.1/webshell?sslmode=disable", "production", privateNetwork), false);
 });
 
 test("Headscale usernames are stable and owner-specific", () => {
