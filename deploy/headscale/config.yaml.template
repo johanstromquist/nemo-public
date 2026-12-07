@@ -1,0 +1,59 @@
+# Rendered at container start. Headscale's only persistent state is mounted at
+# /var/lib/headscale; do not put credentials directly in this template.
+server_url: {{ quote (requiredEnv "HEADSCALE_SERVER_URL") }}
+listen_addr: 0.0.0.0:8080
+metrics_listen_addr: ""
+grpc_listen_addr: ""
+grpc_allow_insecure: false
+noise:
+  private_key_path: /run/secrets/noise_private_key
+prefixes:
+  v4: 100.64.0.0/10
+  v6: fd7a:115c:a1e0::/48
+  allocation: sequential
+derp:
+  server:
+    enabled: true
+    region_id: 999
+    region_code: nemo
+    region_name: Nemo private DERP
+    verify_clients: true
+    stun_listen_addr: 0.0.0.0:3478
+    private_key_path: /var/lib/headscale/derp_server_private.key
+    automatically_add_embedded_derp_region: true
+    ipv4: {{ quote (env "HEADSCALE_DERP_PUBLIC_IPV4" "") }}
+    ipv6: {{ quote (env "HEADSCALE_DERP_PUBLIC_IPV6" "") }}
+  urls: []
+  paths: []
+  auto_update_enabled: false
+database:
+  type: {{ quote (env "HEADSCALE_DATABASE_TYPE" "sqlite") }}
+  debug: false
+  sqlite:
+    path: /var/lib/headscale/db.sqlite
+    write_ahead_log: true
+  postgres:
+    host: {{ quote (env "HEADSCALE_DATABASE_POSTGRES_HOST" "postgres") }}
+    port: {{ env "HEADSCALE_DATABASE_POSTGRES_PORT" "5432" }}
+    name: {{ quote (env "HEADSCALE_DATABASE_POSTGRES_NAME" "headscale") }}
+    user: {{ quote (env "HEADSCALE_DATABASE_POSTGRES_USER" "headscale") }}
+    pass: {{ if eq (env "HEADSCALE_DATABASE_TYPE" "sqlite") "postgres" }}{{ quote (secretFile "/run/secrets/postgres_password") }}{{ else }}""{{ end }}
+    ssl: {{ quote (env "HEADSCALE_DATABASE_POSTGRES_SSL" "false") }}
+dns:
+  magic_dns: false
+  override_local_dns: false
+tls_letsencrypt_hostname: {{ if eq (env "HEADSCALE_TLS_MODE" "acme") "acme" }}{{ quote (env "HEADSCALE_TLS_LETSENCRYPT_HOSTNAME" "") }}{{ else }}""{{ end }}
+tls_letsencrypt_challenge_type: TLS-ALPN-01
+tls_letsencrypt_cache_dir: /var/lib/headscale/cache
+tls_cert_path: ""
+tls_key_path: ""
+log:
+  level: info
+  format: json
+policy:
+  mode: file
+  path: /etc/headscale/acl.hujson
+logtail:
+  enabled: false
+taildrop:
+  enabled: false
