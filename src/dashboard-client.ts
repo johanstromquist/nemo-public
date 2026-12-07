@@ -7,11 +7,13 @@ import { dashboardAgentDisplayName, permissionProfileLabel, providerPlanDisplay,
 import { fullModelId, preselectedModels, setupSelectionsReady, type SetupChoiceConfirmations } from "./setup-wizard.js";
 import { loadProviderModelCatalog, modelCatalogChoices, modelForSelection, type ModelSelectChoice } from "./dashboard-model-options.js";
 import { ComposerDraftState } from "./composer-drafts.js";
-import { DashboardSettings } from "./dashboard-settings.js";
+import { DashboardSettings, type DashboardRemoteStatus } from "./dashboard-settings.js";
 import { rolesAvailableForAgent, modelForRole } from "./roles.js";
 import { providerMetadata, RUNTIME_PROVIDER_IDS, isRuntimeProvider } from "./provider/metadata.js";
 
 const session = document.querySelector<HTMLMetaElement>('meta[name="nemo-session"]')?.content ?? "";
+const isRemoteSession = document.querySelector<HTMLMetaElement>('meta[name="nemo-remote-session"]')?.content === "true";
+const isDesktopClient = (): boolean => !isRemoteSession && ["127.0.0.1", "localhost"].includes(window.location.hostname);
 let modelPreviewActive = false;
 let artifactPreviewRevision = 0;
 let artifactPreviewController: AbortController | null = null;
@@ -437,7 +439,17 @@ const settingsPanel = new DashboardSettings({
   modelSelect,
   loadModelCatalog,
   openSetupWizard: () => { void openSetupWizard(false); },
+  isDesktop: isDesktopClient,
+  onRemoteStatus: updateRemoteSessionBanner,
 });
+
+function updateRemoteSessionBanner(status: DashboardRemoteStatus | null): void {
+  const banner = byId("remote-session-banner");
+  if (!isDesktopClient() || !status) { banner.hidden = true; return; }
+  const recent = status.sessions.filter(item => item.active || Date.now() - item.lastActivity < 60_000);
+  banner.hidden = recent.length === 0;
+  byId("remote-session-device").textContent = recent.map(item => item.label).join(", ");
+}
 
 function makeAgentRow(agent: DashboardAgent, selected: boolean): HTMLButtonElement {
   let button = agentRowNodes.get(agent.id);
@@ -1271,6 +1283,14 @@ byId<HTMLButtonElement>("theme-toggle").addEventListener("click", () => {
 });
 byId("inspector-toggle").addEventListener("click", () => { byId("app").classList.toggle("inspector-open"); byId("inspector-toggle").classList.toggle("active"); });
 byId("inspector-close").addEventListener("click", () => { byId("app").classList.remove("inspector-open"); byId("inspector-toggle").classList.remove("active"); });
+byId<HTMLButtonElement>("remote-session-disconnect").addEventListener("click", async event => {
+  const button = event.currentTarget as HTMLButtonElement;
+  if (!isDesktopClient()) return;
+  button.disabled = true;
+  try { await request("/api/remote/disable", { method: "POST", body: "{}" }); settingsPanel.refreshRemoteAccess(); }
+  catch (error) { notice(error instanceof Error ? error.message : "Remote session could not be disconnected."); }
+  finally { button.disabled = false; }
+});
 for (const tab of document.querySelectorAll<HTMLButtonElement>(".inspector-tab")) tab.addEventListener("click", () => {
   activePanel = tab.dataset.panel ?? "overview";
   if (!byId("app").classList.contains("inspector-open")) {
@@ -1482,6 +1502,10 @@ events.onmessage = event => { try {
   }
 } catch { notice("Workspace update could not be read."); } };
 events.onerror = () => notice("Reconnecting to Nemo…");
+if (isDesktopClient()) {
+  settingsPanel.refreshRemoteAccess();
+  window.setInterval(() => settingsPanel.refreshRemoteAccess(), 5_000);
+}
 void request<SetupStatus>("/api/setup").then(setup => {
   setupStatus = setup;
   if (setup.shouldOpen) void openSetupWizard(true);

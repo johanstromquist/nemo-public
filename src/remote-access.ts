@@ -13,6 +13,9 @@ export type RemoteDecision = { ok: true; deviceId: string; ownerSub: string; lab
 export class RemoteIngressListener {
   private readonly server: Server;
   private readonly sockets = new Map<Socket, string>();
+  private readonly streamDevices = new Map<Socket, string>();
+  private readonly activeStreams = new Map<string, number>();
+  private readonly lastActivity = new Map<string, number>();
   private address: string | null = null;
   readonly bridgeToken = randomBytes(32).toString("base64url");
   private readonly security: RemoteAccessSecurity;
@@ -20,7 +23,11 @@ export class RemoteIngressListener {
     private readonly dispatch: (request: IncomingMessage, response: ServerResponse, principal: Extract<RemoteDecision, { ok: true }>, body: Buffer) => void) {
     this.security = new RemoteAccessSecurity(store, this.bridgeToken);
     this.server = createServer((request, response) => { void this.handleRequest(request, response); });
-    this.server.on("connection", socket => { this.sockets.set(socket, ""); socket.once("close", () => this.sockets.delete(socket)); });
+    this.server.on("connection", socket => { this.sockets.set(socket, ""); socket.once("close", () => {
+      this.sockets.delete(socket);
+      const deviceId = this.streamDevices.get(socket);
+      if (deviceId) { const count = (this.activeStreams.get(deviceId) ?? 1) - 1; if (count > 0) this.activeStreams.set(deviceId, count); else this.activeStreams.delete(deviceId); this.streamDevices.delete(socket); }
+    }); });
   }
   get handle(): RemoteIngressHandle { if (!this.address) throw new Error("Remote ingress is not listening."); return { url: this.address, bridgeToken: this.bridgeToken }; }
   async listen(): Promise<RemoteIngressHandle> {
@@ -30,6 +37,13 @@ export class RemoteIngressListener {
     this.address = `http://127.0.0.1:${addr.port}`; return this.handle;
   }
   disconnect(deviceId?: string): void { for (const [socket, id] of this.sockets) if (!deviceId || id === deviceId) socket.destroy(); }
+  activeSessions(): Array<{ deviceId: string; label: string; active: boolean; lastActivity: number }> {
+    const now = Date.now();
+    return [...this.lastActivity.entries()].filter(([deviceId, last]) => now - last < 60_000 || (this.activeStreams.get(deviceId) ?? 0) > 0).map(([deviceId, lastActivity]) => {
+      const device = this.security.device(deviceId);
+      return { deviceId, label: device?.label ?? "Remote device", active: (this.activeStreams.get(deviceId) ?? 0) > 0, lastActivity };
+    });
+  }
   async close(): Promise<void> { this.disconnect(); if (!this.server.listening) return; await new Promise<void>(resolve => this.server.close(() => resolve())); this.address = null; }
   private async handleRequest(request: IncomingMessage, response: ServerResponse): Promise<void> {
     const chunks: Buffer[] = []; let size = 0;
@@ -39,6 +53,11 @@ export class RemoteIngressListener {
       const headers = Object.fromEntries(Object.entries(request.headers).map(([key, value]) => [key, Array.isArray(value) ? value[0] : value]));
       const result = await this.security.authorize({ method: request.method ?? "GET", pathAndQuery: request.url ?? "/", body, headers });
       if (!result.ok) { response.writeHead(result.status, { "content-type": "application/json" }).end(JSON.stringify({ error: result.reason })); return; }
+      this.lastActivity.set(result.deviceId, Date.now());
+      if (new URL(request.url ?? "/", "http://localhost").pathname === "/events") {
+        this.streamDevices.set(request.socket, result.deviceId);
+        this.activeStreams.set(result.deviceId, (this.activeStreams.get(result.deviceId) ?? 0) + 1);
+      }
       for (const [socket, id] of this.sockets) if (socket === request.socket) this.sockets.set(socket, result.deviceId);
       const replay = Object.assign(Readable.from([body]), { method: request.method, url: request.url, headers: request.headers }) as IncomingMessage;
       replay.headers.host = "remote-ingress";
@@ -51,6 +70,7 @@ export class RemoteIngressListener {
 export class RemoteAccessSecurity {
   private readonly attempts = new Map<string, { started: number; count: number }>();
   constructor(private readonly store: AgentStore, private readonly bridgeToken: string, private readonly clock: () => number = Date.now) {}
+  device(deviceId: string): { label: string } | undefined { const device = this.store.getRemoteDevice(deviceId); return device ? { label: device.label } : undefined; }
 
   async authorize(request: RemoteRequest): Promise<RemoteDecision> {
     const h = Object.fromEntries(Object.entries(request.headers).map(([k, v]) => [k.toLowerCase(), v]));
