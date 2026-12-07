@@ -45,6 +45,14 @@ export function initializeStoreSchema(db: Database.Database): void {
       setting_key TEXT PRIMARY KEY,
       setting_value TEXT NOT NULL
     );
+    CREATE TABLE IF NOT EXISTS remote_devices (
+      device_id TEXT PRIMARY KEY, owner_sub TEXT NOT NULL, device_public_key TEXT NOT NULL, label TEXT NOT NULL, created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+    );
+    CREATE TABLE IF NOT EXISTS remote_seen_nonces (nonce TEXT PRIMARY KEY, expires_at INTEGER NOT NULL);
+    CREATE INDEX IF NOT EXISTS remote_seen_nonces_expiry_idx ON remote_seen_nonces(expires_at);
+    CREATE TABLE IF NOT EXISTS remote_audit_log (
+      id INTEGER PRIMARY KEY AUTOINCREMENT, occurred_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP, device_id TEXT, owner_sub TEXT, event_type TEXT NOT NULL, method TEXT NOT NULL, pathname TEXT NOT NULL, outcome TEXT NOT NULL, detail TEXT NOT NULL DEFAULT ''
+    );
     CREATE TABLE IF NOT EXISTS usage (
       id INTEGER PRIMARY KEY AUTOINCREMENT,
       agent_id TEXT NOT NULL REFERENCES agents(id) ON DELETE CASCADE,

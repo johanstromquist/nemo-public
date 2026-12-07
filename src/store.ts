@@ -58,6 +58,25 @@ export class AgentStore {
     initializeStoreSchema(this.db);
   }
 
+  getRemoteDevice(deviceId: string): { deviceId: string; ownerSub: string; publicKey: string; label: string } | undefined {
+    const row = this.db.prepare("SELECT device_id AS deviceId, owner_sub AS ownerSub, device_public_key AS publicKey, label FROM remote_devices WHERE device_id = ?").get(deviceId);
+    return row as { deviceId: string; ownerSub: string; publicKey: string; label: string } | undefined;
+  }
+
+  /** Admits a signed nonce atomically; expired rows are pruned and live rows are never evicted. */
+  admitRemoteNonce(nonce: string, expiresAt: number, now: number): "accepted" | "replay" | "full" {
+    return this.db.transaction(() => {
+      this.db.prepare("DELETE FROM remote_seen_nonces WHERE expires_at <= ?").run(now);
+      if ((this.db.prepare("SELECT COUNT(*) AS count FROM remote_seen_nonces WHERE expires_at > ?").get(now) as { count: number }).count >= 10_000) return "full" as const;
+      return this.db.prepare("INSERT OR IGNORE INTO remote_seen_nonces (nonce, expires_at) VALUES (?, ?)").run(nonce, expiresAt).changes ? "accepted" as const : "replay" as const;
+    })();
+  }
+
+  recordRemoteAudit(event: { deviceId?: string; ownerSub?: string; eventType: string; method: string; pathname: string; outcome: string; detail?: string }): void {
+    this.db.prepare("INSERT INTO remote_audit_log (device_id, owner_sub, event_type, method, pathname, outcome, detail) VALUES (?, ?, ?, ?, ?, ?, ?)")
+      .run(event.deviceId ?? null, event.ownerSub ?? null, event.eventType, event.method, new URL(event.pathname, "http://localhost").pathname, event.outcome, event.detail ?? "");
+  }
+
   /** Subscribes to committed writes. Notifications include an agent ID when scoped and omit it for global changes. */
   subscribe(listener: (changedAgentId?: string) => void): () => void {
     this.listeners.add(listener);
