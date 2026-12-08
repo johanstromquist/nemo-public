@@ -392,7 +392,7 @@ export class NemoDashboard {
       // Every POST requires the same-origin dashboard session token before parsing its body.
       if (request.method === "POST") {
         if (!this.authorizedMutation(request)) { this.fail(response, 403, "Dashboard session check failed."); return; }
-        const body = await readJsonBody(request);
+        const body = await readJsonBody(request, url.pathname === "/api/remote/pair/start");
         // These mutation routes inherit the same-origin session check; only the core passkey approval routes are remote exceptions.
         // POST /api/remote/tailscale/config and /pair/* require the local dashboard session.
         const tailscaleRoutes: Record<string, string> = {
@@ -843,7 +843,7 @@ function dashboardPortFromEnvironment(): number {
   return port;
 }
 
-async function readJsonBody(request: IncomingMessage): Promise<Record<string, unknown>> {
+async function readJsonBody(request: IncomingMessage, allowEmpty = false): Promise<Record<string, unknown>> {
   const chunks: Buffer[] = []; let size = 0;
   for await (const chunk of request) {
     const bytes = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
@@ -851,8 +851,10 @@ async function readJsonBody(request: IncomingMessage): Promise<Record<string, un
     if (size > MAX_REQUEST_BYTES) throw new DashboardClientError(413, "Dashboard request is too large.");
     chunks.push(bytes);
   }
+  const bytes = Buffer.concat(chunks, size);
+  if (allowEmpty && bytes.length === 0) return {};
   let parsed: unknown;
-  try { parsed = JSON.parse(Buffer.concat(chunks).toString("utf8")); }
+  try { parsed = JSON.parse(bytes.toString("utf8")); }
   catch { throw new DashboardClientError(400, "Dashboard request must contain valid JSON."); }
   if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) throw new DashboardClientError(400, "Dashboard request must be a JSON object.");
   return parsed as Record<string, unknown>;

@@ -164,10 +164,14 @@ test("pairing API limits redemption and persists a device only after same-owner 
     const bridgeUrl = String(helperConfig.bridgeUrl);
     const remoteSession = await openRemoteSession({ url: bridgeUrl, bridgeToken }, approvingKeys, 1, "owner-1", "approver-key");
     const remoteHeaders = { "X-Nemo-Bridge-Token": bridgeToken, "X-Nemo-Remote-Session": remoteSession, "X-Nemo-Owner-Sub": "owner-1", "Content-Type": "application/json" };
-    const startResponse = await fetch(new URL("api/remote/pair/start", bridgeUrl), { method: "POST", headers: remoteHeaders, body: "{}" });
+    const desktopStart = await fetch(new URL("api/remote/pair/start", dashboard.url), { method: "POST", headers: localHeaders });
+    assert.equal(desktopStart.status, 200, "desktop pairing accepts an empty JSON body too");
+    const startResponse = await fetch(new URL("api/remote/pair/start", bridgeUrl), { method: "POST", headers: remoteHeaders });
     assert.equal(startResponse.status, 200);
     const started = await startResponse.json() as { pairingCode: string; expiresAt: number };
     assert.match(started.pairingCode, /^[A-HJ-NP-Z2-9]{8}$/);
+    const malformedStart = await fetch(new URL("api/remote/pair/start", bridgeUrl), { method: "POST", headers: remoteHeaders, body: "{" });
+    assert.equal(malformedStart.status, 400, "non-empty malformed JSON remains rejected");
     const pendingResponse = await fetch(new URL("api/remote/tailscale/pair/pending", dashboard.url));
     assert.deepEqual(await pendingResponse.json(), { requests: [] });
     const device = generateKeyPairSync("ec", { namedCurve: "prime256v1" });
