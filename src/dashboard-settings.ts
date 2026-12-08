@@ -4,6 +4,8 @@ import { modelForSelection } from "./dashboard-model-options.js";
 import { providerMetadata, RUNTIME_PROVIDER_IDS } from "./provider/metadata.js";
 import { ACCENTS, DEFAULT_ACCENT, isAccent } from "./accent.js";
 import { applyHelmetIcon } from "./helmet-mark.js";
+import { AUTO_EFFORT } from "./roles.js";
+import { EFFORT_LEVELS } from "./effort-levels.js";
 
 interface DashboardSettingsOptions {
   getState(): DashboardState | null;
@@ -43,7 +45,7 @@ export class DashboardSettings {
   constructor(private readonly options: DashboardSettingsOptions) {}
 
   render(current: DashboardState): void {
-    const signature = JSON.stringify([current.roles, current.providerDefaults, current.providerModelNames]);
+    const signature = JSON.stringify([current.roles, current.providerDefaults, current.providerModelNames, current.globalEffortCap]);
     const root = this.options.byId("settings");
     if (this.signature === signature || root.contains(document.activeElement)) return;
     this.renderSettings();
@@ -259,8 +261,8 @@ export class DashboardSettings {
         const levels = model?.supportedEffortLevels ?? [];
         field.hidden = levels.length === 0;
         if (!levels.length) { select.replaceChildren(); this.drafts.delete(key); return; }
-        const choices = [{ value: "", label: "Use model default" }, ...levels.map(level => ({ value: level, label: level }))];
-        if (value && !levels.includes(value)) choices.push({ value, label: `${value} (saved)` });
+        const choices = [{ value: "", label: "Use model default" }, { value: AUTO_EFFORT, label: "Auto (agent decides)" }, ...levels.map(level => ({ value: level, label: level }))];
+        if (value && value !== AUTO_EFFORT && !levels.includes(value)) choices.push({ value, label: `${value} (saved)` });
         select.replaceChildren(...choices.map(choice => { const option = this.options.node("option", choice.label); option.value = choice.value; return option; }));
         select.value = this.drafts.get(key)?.value ?? value;
       } catch { field.hidden = true; }
@@ -271,6 +273,34 @@ export class DashboardSettings {
     field.append(select);
     if (this.options.isActive()) void render();
     return field;
+  }
+
+  /** A select of the effort ladder with a "No cap" choice, shared by the installation-wide and per-role cap settings. */
+  private capSelect(label: string, value: string): HTMLSelectElement {
+    const select = this.options.node("select"); select.setAttribute("aria-label", label);
+    for (const level of ["", ...EFFORT_LEVELS]) { const option = this.options.node("option", level || "No cap"); option.value = level; select.append(option); }
+    select.value = value;
+    return select;
+  }
+
+  private globalCapSection(state: DashboardState | null): HTMLElement {
+    const section = this.options.node("section"); section.className = "role-editor";
+    section.append(this.options.node("h3", "Effort cap"));
+    section.append(this.options.node("p", "Limits the effort that agents choose for themselves (Auto mode, set_effort, send_message and spawn_agent). The stricter of this and a role's own cap applies. A level you set yourself is never lowered; it is flagged in Overview instead."));
+    const field = this.options.node("label"); field.className = "field"; field.append(this.options.node("span", "Global maximum agent-selected effort"));
+    const select = this.capSelect("Global maximum agent-selected effort", state?.globalEffortCap ?? "");
+    select.addEventListener("change", async () => {
+      const previous = this.options.getState()?.globalEffortCap ?? "";
+      select.disabled = true;
+      try {
+        const saved = await this.options.request<{ effortCap: string | null }>("/api/settings/effort-cap", { method: "POST", body: JSON.stringify({ effortCap: select.value || null }) });
+        const current = this.options.getState(); if (current) current.globalEffortCap = saved.effortCap;
+        this.options.notice(saved.effortCap ? `Effort capped at ${saved.effortCap}.` : "Effort cap removed.");
+      } catch (error) { select.value = previous; this.options.notice(error instanceof Error ? error.message : "Effort cap could not be saved."); }
+      finally { select.disabled = false; }
+    });
+    field.append(select); section.append(field);
+    return section;
   }
 
   private roleEditor(role: DashboardState["roles"][number]): HTMLElement {
@@ -294,6 +324,11 @@ export class DashboardSettings {
       fields.append(model.parentElement!, effort);
       return { provider, model, effort };
     });
+    const capField = this.options.node("label"); capField.className = "field";
+    capField.append(this.options.node("span", "Maximum agent-selected effort"));
+    const capInput = this.capSelect(`${role.name} maximum agent-selected effort`, role.effortCap ?? "");
+    this.bindDraft(capInput, `role:${role.key}:effortCap`, role.effortCap ?? "", saveContext);
+    capField.append(capInput); fields.append(capField);
     const instructionField = this.options.node("label"); instructionField.className = "field role-instructions"; instructionField.append(this.options.node("span", "Custom instructions"));
     const instructionInput = this.options.node("textarea"); instructionInput.value = role.instructions; instructionInput.rows = 2; instructionInput.maxLength = 20_000; instructionInput.placeholder = "Optional role-specific instructions"; instructionField.append(instructionInput); fields.append(instructionField);
     this.bindDraft(instructionInput, `role:${role.key}:instructions`, role.instructions, saveContext);
@@ -305,19 +340,19 @@ export class DashboardSettings {
       if (this.savingForms.has(saveContext)) return;
       const state = this.options.getState();
       const baseline = state?.roles.find(item => item.key === role.key) ?? role;
-      const submitted = { name: nameInput.value, instructions: instructionInput.value,
+      const submitted = { name: nameInput.value, instructions: instructionInput.value, effortCap: capInput.value || null,
         providerModels: Object.fromEntries(controls.map(({ provider, model }) => [provider, model.value])),
         providerEfforts: Object.fromEntries(controls.map(({ provider, effort }) => [provider, effort.querySelector("select")!.value])) };
-      const submittedDraftRevisions = this.draftRevisions(`role:${role.key}:`, ["name", "instructions", ...controls.flatMap(({ provider }) => [`${provider}Model`, `${provider}Effort`])]);
+      const submittedDraftRevisions = this.draftRevisions(`role:${role.key}:`, ["name", "instructions", "effortCap", ...controls.flatMap(({ provider }) => [`${provider}Model`, `${provider}Effort`])]);
       const submittedRole = { ...baseline, name: submitted.name.trim(), providerModels: submitted.providerModels,
-        providerEfforts: submitted.providerEfforts, instructions: submitted.instructions };
+        providerEfforts: submitted.providerEfforts, instructions: submitted.instructions, effortCap: submitted.effortCap };
       this.savingForms.add(saveContext);
       save.disabled = true; save.setAttribute("aria-busy", "true");
       try {
         const updated = await this.options.request<DashboardState["roles"][number]>(`/api/roles/${encodeURIComponent(role.key)}`, { method: "POST", body: JSON.stringify({ name: submittedRole.name,
-          providerModels: submitted.providerModels, providerEfforts: submitted.providerEfforts, instructions: submitted.instructions }) });
+          providerModels: submitted.providerModels, providerEfforts: submitted.providerEfforts, instructions: submitted.instructions, effortCap: submitted.effortCap }) });
         this.clearUnchangedDrafts(`role:${role.key}:`, submittedDraftRevisions);
-        this.clearDraftsMatchingValues(`role:${role.key}:`, { name: updated.name, instructions: updated.instructions,
+        this.clearDraftsMatchingValues(`role:${role.key}:`, { name: updated.name, instructions: updated.instructions, effortCap: updated.effortCap ?? "",
           ...Object.fromEntries(controls.flatMap(({ provider }) => [[`${provider}Model`, updated.providerModels?.[provider] ?? ""], [`${provider}Effort`, updated.providerEfforts?.[provider] ?? ""]])) });
         this.mergeSavedRole(updated, baseline, submittedRole);
         this.options.notice(`${role.name} settings saved.`);
@@ -352,6 +387,7 @@ export class DashboardSettings {
     const setupButton = options.node("button", "Open setup wizard"); setupButton.type = "button"; setupButton.className = "button";
     setupButton.addEventListener("click", () => { options.openSetupWizard(); }); root.append(setupButton);
     root.append(options.node("h3", "Appearance"), this.accentPicker());
+    root.append(this.globalCapSection(state));
     root.append(options.node("h3", "Roles")); root.append(options.node("p", "Models are set independently for each supported harness. A blank selection uses the model shown in its selector."));
     const roles = state?.roles ?? [];
     for (const kind of ["nemo-control", "team-lead", "default-worker"] as const) {
@@ -403,7 +439,7 @@ export class DashboardSettings {
       }
     });
     root.append(add);
-    if (state) this.signature = JSON.stringify([state.roles, state.providerDefaults, state.providerModelNames]);
+    if (state) this.signature = JSON.stringify([state.roles, state.providerDefaults, state.providerModelNames, state.globalEffortCap]);
     this.renderRemoteAccess();
   }
 }

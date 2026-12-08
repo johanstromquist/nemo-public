@@ -5,6 +5,7 @@ import os from "node:os";
 import path from "node:path";
 import { callLocalService, LocalIpcServer } from "../ipc.js";
 import { AgentStore } from "../store.js";
+import { readDashboardState } from "../dashboard-state.js";
 
 /** One master, one lead and its worker on Claude with a three-level model catalog; roles and caps are set per test. */
 async function withService(body: (ctx: { store: AgentStore; service: LocalIpcServer; root: string; delivered: string[];
@@ -54,6 +55,9 @@ test("Auto is off by default: no built-in role is Auto, seats keep their effort,
     for (const id of ["master", lead, worker]) assert.deepEqual(effortState(store, id), [null, false, null]);
     const agents = await call(lead, "list_agents") as Array<{ effortMode: string; effortCap: string | null; effortAboveCapByUser: boolean }>;
     assert.ok(agents.every(agent => agent.effortMode === "fixed" && agent.effortCap === null && agent.effortAboveCapByUser === false));
+    const state = readDashboardState(store);
+    assert.equal(state.globalEffortCap, null);
+    assert.ok(state.agents.every(agent => agent.effortMode === "auto" ? false : agent.effortCap === null && !agent.effortAboveCapByUser));
     // A spawn that asks for an effort gives the seat a fixed level; it does not opt the seat into Auto.
     const extra = await call(lead, "spawn_agent", { name: "Asked", role: "worker", teamId: "team", effort: "high" }) as { id: string; effortApplication: { applied: boolean } };
     assert.equal(extra.effortApplication.applied, true);
@@ -161,7 +165,7 @@ test("effort requests are clamped to the effective cap and report the cap and it
   });
 });
 
-test("a user-set level above the cap is flagged in list_agents, not clamped", async () => {
+test("a user-set level above the cap is flagged in list_agents and the dashboard state, not clamped", async () => {
   await withService(async ({ store, call }) => {
     const { lead, worker } = await spawnTeam(call, store);
     store.updateAgentPreferences(worker, { effort: "max" });
@@ -172,6 +176,12 @@ test("a user-set level above the cap is flagged in list_agents, not clamped", as
     assert.deepEqual([workerRow.effort, workerRow.effortCap, workerRow.effortAboveCapByUser, workerRow.effortMode], ["max", "medium", true, "fixed"]);
     assert.equal(agents.find(agent => agent.id === lead)!.effortAboveCapByUser, false);
     assert.deepEqual(effortState(store, worker), ["max", true, null], "the stored level is untouched");
+    const state = readDashboardState(store);
+    const shown = state.agents.find(agent => agent.id === worker)!;
+    assert.deepEqual([shown.effortAboveCapByUser, shown.effectiveEffort, shown.effortCap, state.globalEffortCap], [true, "max", "medium", "medium"]);
+    // Raising the cap clears the flag.
+    store.setGlobalEffortCap(null);
+    assert.equal(readDashboardState(store).agents.find(agent => agent.id === worker)!.effortAboveCapByUser, false);
   });
 });
 
