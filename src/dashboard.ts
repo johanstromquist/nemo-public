@@ -25,6 +25,7 @@ import { RemoteIngressListener, RemoteSessionAuth } from "./remote-access.js";
 import type { WebAuthnAssertion } from "./webauthn.js";
 
 const MAX_REQUEST_BYTES = 256 * 1024;
+const SSE_KEEPALIVE_INTERVAL_MS = 25_000;
 const here = path.dirname(fileURLToPath(import.meta.url));
 const dashboardIcons = new Map([
   ["/icons/nemo-helmet-16.png", "nemo-helmet-16.png"],
@@ -791,13 +792,16 @@ export class NemoDashboard {
     let previous: DashboardState | null = null;
     let closed = response.destroyed;
     let cleaned = false;
+    let keepalive: ReturnType<typeof setInterval> | null = null;
     let unsubscribe = (): void => {};
     const cleanup = (): void => {
       if (cleaned) return;
       cleaned = true;
       closed = true;
+      if (keepalive) clearInterval(keepalive);
       unsubscribe();
     };
+    const onRequestClose = (): void => { if (request.aborted || !request.complete) cleanup(); };
     const publishState = (current: DashboardState, changedAgentId?: string): void => {
       // Ignore changes until the initial snapshot establishes the diff baseline.
       if (closed || !previous) return;
@@ -806,7 +810,15 @@ export class NemoDashboard {
       if (Object.keys(patch).length || changedAgentId) response.write(`data: ${JSON.stringify({ type: "patch", state: patch, ...(changedAgentId ? { changedAgentId } : {}) })}\n\n`);
     };
     response.once("close", cleanup);
+    request.once("close", onRequestClose);
+    request.once("aborted", cleanup);
     if (closed) { cleanup(); return; }
+    // Keep idle SSE streams alive through tunnels that drop connections after roughly 100 seconds without bytes.
+    keepalive = setInterval(() => {
+      if (closed || response.destroyed) { cleanup(); return; }
+      response.write(": keepalive\n\n");
+    }, SSE_KEEPALIVE_INTERVAL_MS);
+    keepalive.unref?.();
     // Subscribe before provider metadata loads so a catalog change cannot be missed at stream startup.
     unsubscribe = this.subscribeState(publishState);
     try {

@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { chronologicalConversationTimeline, ConversationRequestOwner, turnFailureText } from "../conversation-timeline.js";
+import { chronologicalConversationTimeline, ConversationRequestOwner, hideInternalStartupChecks, INTERNAL_STARTUP_CHECK_PROMPT, turnFailureText } from "../conversation-timeline.js";
 import type { ConversationEntry, ConversationTimelineItem, ConversationTimelinePage } from "../types.js";
 
 function entry(id: string, role: ConversationEntry["role"], text: string, options: Partial<ConversationEntry> = {}): ConversationTimelineItem {
@@ -9,6 +9,18 @@ function entry(id: string, role: ConversationEntry["role"], text: string, option
 }
 
 function page(items: ConversationTimelineItem[]): ConversationTimelinePage { return { items, nextCursor: null }; }
+
+test("internal startup check and its READY reply stay out of user-visible history across pages", () => {
+  const prompt = entry("startup-user", "user", INTERNAL_STARTUP_CHECK_PROMPT);
+  const ready = entry("startup-ready", "assistant", "READY");
+  const actual = entry("actual-user", "user", "Please do the real task");
+  const reply = entry("actual-reply", "assistant", "Done");
+  const visible = chronologicalConversationTimeline([page([actual, reply]), page([prompt, ready])]);
+
+  assert.deepEqual(visible.map(item => item.kind === "entry" ? item.entry.text : item.message.text), ["Please do the real task", "Done"]);
+  assert.deepEqual(hideInternalStartupChecks([prompt, ready, actual, reply]).map(item => item.kind === "entry" ? item.entry.text : item.message.text),
+    ["Please do the real task", "Done"]);
+});
 
 test("failed turn appears once at its submitted turn position in the chronological timeline", () => {
   const firstUser = entry("user-1", "user", "first", { nativeClientMessageId: "client-1" });

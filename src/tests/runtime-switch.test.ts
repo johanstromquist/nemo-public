@@ -65,8 +65,7 @@ test("runtime switch previews read-only, preserves identity/history, and does no
     assert.equal(codex.submissions.some(item => item.prompt.includes("prior user work")), false);
 
     const page = await runner.conversationHistoryPage(lead.id);
-    assert.deepEqual(page.items.filter(item => item.kind === "entry").map(item => item.entry.text), ["prior user work", "Claude history",
-      "This is your startup check. Do not start work, call tools, or delegate. Respond with READY and wait for your first instruction."]);
+    assert.deepEqual(page.items.filter(item => item.kind === "entry").map(item => item.entry.text), ["prior user work", "Claude history"]);
     assert.deepEqual(claude.historyReads, ["claude-thread"]);
     assert.deepEqual(codex.historyReads, ["codex-thread-1"]);
     const sentHistory = await callLocalService(runner.endpoint, token, master.id, "list_messages") as { messages: Array<{ text: string }> };

@@ -2,6 +2,8 @@ import type { ConversationEntry, ConversationTimelineItem, ConversationTimelineP
 
 export type ConversationRequestKind = "refresh" | "older";
 
+export const INTERNAL_STARTUP_CHECK_PROMPT = "This is your startup check. Do not start work, call tools, or delegate. Respond with READY and wait for your first instruction.";
+
 interface PendingConversationRequest {
   kind: ConversationRequestKind;
   run(): Promise<void>;
@@ -77,7 +79,26 @@ export class ConversationRequestOwner {
 /** Combines loaded pages oldest-first, places local failures with their input, and suppresses matching persisted error text. */
 export function chronologicalConversationTimeline(pages: readonly ConversationTimelinePage[]): ConversationTimelineItem[] {
   const items = [...pages].reverse().flatMap(page => page.items).map(normalizeStoredFailureEntry);
-  return placeAndDedupeFailedTurns(items);
+  return hideInternalStartupChecks(placeAndDedupeFailedTurns(items));
+}
+
+/** Removes each internal startup check and its assistant/tool output from user-visible history. */
+export function hideInternalStartupChecks(items: readonly ConversationTimelineItem[]): ConversationTimelineItem[] {
+  const visible: ConversationTimelineItem[] = [];
+  let insideStartupTurn = false;
+  for (const item of items) {
+    const entry = item.kind === "entry" ? item.entry : null;
+    if (entry?.role === "user" && entry.kind === "message" && entry.text === INTERNAL_STARTUP_CHECK_PROMPT) {
+      insideStartupTurn = true;
+      continue;
+    }
+    if (!insideStartupTurn) { visible.push(item); continue; }
+    if (entry?.role === "assistant") continue;
+    // A later user input or delivered team message ends the internal turn.
+    if (entry?.role === "user" || item.kind === "message") insideStartupTurn = false;
+    visible.push(item);
+  }
+  return visible;
 }
 
 /** Adds one turn-failure prefix and removes repeated adjacent diagnostic lines. */

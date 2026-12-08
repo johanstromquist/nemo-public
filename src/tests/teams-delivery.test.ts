@@ -294,12 +294,10 @@ test("Antigravity startup and direct USER_INPUT framing reloads once in chronolo
 
     const reloaded = await runner.conversationHistoryPage(agent.id);
     assert.deepEqual(reloaded.items.map(item => item.kind === "entry" ? `${item.entry.role}: ${item.entry.text}` : "delivery"), [
-      "user: This is your startup check. Do not start work, call tools, or delegate. Respond with READY and wait for your first instruction.",
-      "assistant: READY",
       "user: Reply with AGY-NEMO-OK only.",
       "assistant: AGY-NEMO-OK",
     ]);
-    assert.equal(reloaded.items.filter(item => item.kind === "entry" && item.entry.role === "user").length, 2);
+    assert.equal(reloaded.items.filter(item => item.kind === "entry" && item.entry.role === "user").length, 1);
   } finally { await runner.close(); await rm(root, { recursive: true, force: true }); }
 });
 
