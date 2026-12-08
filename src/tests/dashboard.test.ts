@@ -179,6 +179,9 @@ test("pairing API limits redemption and persists a device only after same-owner 
     // The established tunnel submits the pending credential through the bridge; persistence still waits for approval.
     const accepted = await fetch(new URL("/api/remote/pair", bridgeUrl), { method: "POST", headers: { "X-Nemo-Bridge-Token": bridgeToken, "Content-Type": "application/json" }, body });
     assert.equal(accepted.status, 202);
+    const acceptedBody = await accepted.json() as { deviceId: string; sas: string };
+    assert.ok(acceptedBody.deviceId);
+    assert.match(acceptedBody.sas, /^[A-F0-9]{6}$/);
     const invalidBody = JSON.stringify({ pairingCode: "ZZZZZZZZ", ownerSub: "rate-limit-owner", deviceLabel: "Phone", credentialId: "new-phone-key", cosePublicKey: cosePublicKey(device.publicKey.export({ format: "jwk" }) as JsonWebKey) });
     for (let attempt = 0; attempt < 10; attempt++) {
       assert.equal((await fetch(new URL("/api/remote/pair", bridgeUrl), { method: "POST", headers: { "X-Nemo-Bridge-Token": bridgeToken, "Content-Type": "application/json" }, body: invalidBody })).status, 404);
@@ -189,10 +192,27 @@ test("pairing API limits redemption and persists a device only after same-owner 
     assert.equal(pending.requests[0]?.label, "Phone");
     assert.match(pending.requests[0]?.sas ?? "", /^[A-F0-9]{6}$/);
     assert.equal(runner.store.listRemoteDevices().length, 1, "redemption cannot auto-approve a device");
+    const otherCodeResponse = await fetch(new URL("api/remote/tailscale/pair/start", dashboard.url), { method: "POST", headers: localHeaders, body: "{}" });
+    const otherCode = (await otherCodeResponse.json() as { pairingCode: string }).pairingCode;
+    const otherKey = generateKeyPairSync("ec", { namedCurve: "prime256v1" });
+    const otherEnrollment = JSON.stringify({ pairingCode: otherCode, ownerSub: "owner-2", deviceLabel: "Other owner", credentialId: "other-owner-key",
+      cosePublicKey: cosePublicKey(otherKey.publicKey.export({ format: "jwk" }) as JsonWebKey) });
+    assert.equal((await fetch(new URL("/api/remote/pair", bridgeUrl), { method: "POST", headers: { "X-Nemo-Bridge-Token": bridgeToken, "Content-Type": "application/json" }, body: otherEnrollment })).status, 202);
+    const otherPendingResponse = await (await fetch(new URL("api/remote/tailscale/pair/pending", dashboard.url))).json() as { requests: Array<{ deviceId: string; ownerSub?: string }> };
+    const otherPending = otherPendingResponse.requests.find(item => item.ownerSub === "owner-2")!;
+    const remotePendingResponse = await fetch(new URL("api/remote/pair/pending", bridgeUrl), { headers: remoteHeaders });
+    assert.equal(remotePendingResponse.status, 200);
+    const remotePending = await remotePendingResponse.json() as { requests: Array<{ deviceId: string; label: string; sas: string; ownerSub?: string }> };
+    assert.deepEqual(remotePending.requests, [{ deviceId: pending.requests[0]!.deviceId, label: "Phone", sas: pending.requests[0]!.sas }],
+      "paired remote listing returns only this owner's requests without ownerSub or another owner's pending device");
+    assert.equal((await fetch(new URL("api/remote/pair/pending", dashboard.url))).status, 403, "the pending list requires an authenticated remote principal");
+    assert.equal((await fetch(new URL("api/remote/tailscale/pair/pending", bridgeUrl), { headers: remoteHeaders })).status, 403,
+      "the plugin's unfiltered pending list remains desktop-only");
     const challengeResponse = await fetch(new URL("api/remote/pair/approve/challenge", bridgeUrl), { method: "POST", headers: remoteHeaders,
       body: JSON.stringify({ new_device_id: pending.requests[0]!.deviceId }) });
     assert.equal(challengeResponse.status, 200);
     const approvalChallenge = await challengeResponse.json() as { challengeId: string; publicKey: { challenge: string; rpId: string; userVerification: string; allowCredentials: Array<{ type: string; id: string }> } };
+    assert.ok(approvalChallenge.challengeId);
     assert.equal(approvalChallenge.publicKey.rpId, "nemo.praxisnow.cc");
     assert.equal(approvalChallenge.publicKey.userVerification, "required");
     assert.deepEqual(approvalChallenge.publicKey.allowCredentials, [{ type: "public-key", id: "approver-key" }]);
@@ -200,15 +220,9 @@ test("pairing API limits redemption and persists a device only after same-owner 
       body: JSON.stringify({ new_device_id: pending.requests[0]!.deviceId, challengeId: approvalChallenge.challengeId,
         ...wireAssertion(approvingKeys, "approver-key", approvalChallenge.publicKey.challenge, 2) }) });
     assert.equal(approved.status, 200);
+    assert.deepEqual(await approved.json(), { ok: true }, "approval response is JSON for browser-client's response parser");
     assert.equal(runner.store.listRemoteDevices().length, 2);
     assert.ok(runner.store.listRemoteAudit().some(row => row.pathname === "/api/remote/pair/approve" && row.outcome === "success"));
-    const otherCodeResponse = await fetch(new URL("api/remote/tailscale/pair/start", dashboard.url), { method: "POST", headers: localHeaders, body: "{}" });
-    const otherCode = (await otherCodeResponse.json() as { pairingCode: string }).pairingCode;
-    const otherKey = generateKeyPairSync("ec", { namedCurve: "prime256v1" });
-    const otherEnrollment = JSON.stringify({ pairingCode: otherCode, ownerSub: "owner-2", deviceLabel: "Other owner", credentialId: "other-owner-key",
-      cosePublicKey: cosePublicKey(otherKey.publicKey.export({ format: "jwk" }) as JsonWebKey) });
-    assert.equal((await fetch(new URL("/api/remote/pair", bridgeUrl), { method: "POST", headers: { "X-Nemo-Bridge-Token": bridgeToken, "Content-Type": "application/json" }, body: otherEnrollment })).status, 202);
-    const otherPending = (await (await fetch(new URL("api/remote/tailscale/pair/pending", dashboard.url))).json() as { requests: Array<{ deviceId: string }> }).requests[0]!;
     assert.equal((await fetch(new URL("api/remote/pair/approve/challenge", bridgeUrl), { method: "POST", headers: remoteHeaders,
       body: JSON.stringify({ new_device_id: otherPending.deviceId }) })).status, 403);
     assert.equal(runner.store.listRemoteDevices().length, 2, "different-owner approval is refused before device persistence");

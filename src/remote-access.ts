@@ -277,7 +277,8 @@ export class RemoteAccessAudit {
 
 export function isDesktopOnlyRoute(method: string, pathname: string): boolean {
   const verb = method.toUpperCase();
-  // These exact POST routes require an already valid session; all other remote administration stays desktop-only.
+  // Only the owner-filtered pending-pairing list and these exact POST routes are available to paired sessions; other administration stays desktop-only.
+  if (verb === "GET" && pathname === "/api/remote/pair/pending") return false;
   if (verb === "POST" && ["/api/remote/pair/start", "/api/remote/pair/approve/challenge", "/api/remote/pair/approve"].includes(pathname)) return false;
   return /^\/api\/remote(?:\/|$)/.test(pathname) || (verb === "POST" && (/^\/api\/setup\/(?:finish|project-root|codex-login)$/.test(pathname)
     || /^\/api\/pick-folder$/.test(pathname) || /^\/api\/agents\/[^/]+\/workspace$/.test(pathname)));

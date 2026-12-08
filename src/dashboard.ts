@@ -317,6 +317,24 @@ export class NemoDashboard {
         this.json(response, 200, { enabled: this.runner.store.remoteAccessEnabled(), listening: Boolean(this.remoteListener),
           devices: this.runner.store.listRemoteDevices().map(({ publicKey: _key, ...device }) => device), sessions: this.remoteListener?.activeSessions() ?? [] }); return;
       }
+      // Paired devices may poll pending requests only for their own authenticated OIDC owner; all desktop-wide pairing administration remains local-only.
+      if (request.method === "GET" && url.pathname === "/api/remote/pair/pending") {
+        const deviceId = request.headers["x-nemo-remote-device-id"];
+        const ownerSub = request.headers["x-nemo-remote-owner-sub"];
+        const device = typeof deviceId === "string" ? this.runner.store.getRemoteDevice(deviceId) : undefined;
+        if (request.headers["x-nemo-remote-session"] !== "true" || typeof ownerSub !== "string" || !device || device.ownerSub !== ownerSub) {
+          this.fail(response, 403, "This route requires a paired device for the matching owner."); return;
+        }
+        const result = await this.runner.callPluginLocalApi("tailscale", "pair/pending");
+        const resultBody = result?.body && typeof result.body === "object" ? result.body as { requests?: unknown } : undefined;
+        if (result?.status !== 200 || !Array.isArray(resultBody?.requests)) {
+          this.json(response, result?.status ?? 404, resultBody ?? { error: "Tailscale plugin is unavailable." }); return;
+        }
+        const requests = resultBody.requests.filter((item): item is Record<string, unknown> => Boolean(item && typeof item === "object" && !Array.isArray(item)))
+          .filter(item => item.ownerSub === ownerSub && typeof item.deviceId === "string" && typeof item.label === "string" && typeof item.sas === "string")
+          .map(({ deviceId: pendingDeviceId, label, sas }) => ({ deviceId: pendingDeviceId, label, sas }));
+        this.json(response, 200, { requests }); return;
+      }
       // GET /api/remote/tailscale* exposes connection settings and approval requests only to the loopback desktop.
       if (request.method === "GET" && (url.pathname === "/api/remote/tailscale" || url.pathname === "/api/remote/tailscale/pair/pending")) {
         if (!this.isLocalHost(request.headers.host)) { this.fail(response, 403, "Local dashboard host required."); return; }
