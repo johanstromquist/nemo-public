@@ -3,7 +3,7 @@ import { chronologicalConversationTimeline, ConversationRequestOwner } from "./c
 import type { AgentRecord, ArtifactRecord, ChatAttachmentSummary, ConversationTimelineItem, ConversationTimelinePage, Provider, ProviderAccountStatus, ProviderModelCatalog, ProviderPlanStatus, ToolCallRecord } from "./types.js";
 import { renderMarkdown } from "./markdown.js";
 import { harnessChipLabel } from "./harness.js";
-import { dashboardAgentDisplayName, permissionProfileLabel, providerPlanDisplay, resolveDisplayedModel, resolvePendingModel } from "./model-display.js";
+import { dashboardAgentDisplayName, effortBadgeLabel, permissionProfileLabel, providerPlanDisplay, resolveDisplayedModel, resolvePendingModel, seatEffortLevel, shortModelName } from "./model-display.js";
 import { fullModelId, preselectedModels, setupSelectionsReady, type SetupChoiceConfirmations } from "./setup-wizard.js";
 import { loadProviderModelCatalog, modelCatalogChoices, modelForSelection, type ModelSelectChoice } from "./dashboard-model-options.js";
 import { ComposerDraftState } from "./composer-drafts.js";
@@ -194,12 +194,14 @@ function renderSetupWizard(): void {
   if (setupStep > 1) { const back = node("button", "Back"); back.type = "button"; back.className = "button"; back.addEventListener("click", () => { setupStep = setupStep === 3 ? 2 : 1; renderSetupWizard(); }); actions.append(back); }
   if (setupStep < 3) {
     const next = node("button", setupStep === 1 ? "Choose models" : "Review"); next.type = "button"; next.className = "button primary";
+    next.setAttribute("aria-busy", String(setupBusy));
     next.disabled = setupBusy || (setupStep === 1 && !Object.values(setupCatalogs).some(catalog => catalog?.models.length))
       || (setupStep === 1 && !setupProjectRoot.trim())
       || (setupStep === 2 && !setupSelectionsReady(setupSelections, setupStatus!.providers, confirmedSetupModels, confirmedSetupDefaults));
     next.addEventListener("click", () => { if (setupStep === 1) void saveProjectRootAndContinue(); else { setupStep = 3; renderSetupWizard(); } }); actions.append(next);
   } else {
     const save = node("button", "Save and finish"); save.type = "button"; save.className = "button primary";
+    save.setAttribute("aria-busy", String(setupBusy));
     save.disabled = setupBusy || !setupProjectRoot.trim() || !setupSelectionsReady(setupSelections, setupStatus!.providers, confirmedSetupModels, confirmedSetupDefaults);
     save.addEventListener("click", () => { void saveSetupModels(); }); actions.append(save);
   }
@@ -224,11 +226,11 @@ function renderProviderStep(root: HTMLElement): void {
     }
     if (status.diagnostic) card.append(node("p", status.diagnostic));
     if (authMode === "browser" && status.signedIn !== true) {
-      const retry = node("button", providerMetadata(provider)?.authRetryLabel ?? "Retry provider check"); retry.className = "button"; retry.type = "button"; retry.disabled = setupBusy;
+      const retry = node("button", providerMetadata(provider)?.authRetryLabel ?? "Retry provider check"); retry.className = "button"; retry.type = "button"; retry.disabled = setupBusy; retry.setAttribute("aria-busy", String(setupBusy));
       retry.addEventListener("click", () => { void retryCodexCheck(); }); card.append(retry);
     }
     if (authMode === "browser" && status.installed && status.signedIn !== true) {
-      const login = node("button", `Sign in with ${providerMetadata(provider)?.displayName ?? provider}`); login.className = "button"; login.type = "button"; login.disabled = setupBusy;
+      const login = node("button", `Sign in with ${providerMetadata(provider)?.displayName ?? provider}`); login.className = "button"; login.type = "button"; login.disabled = setupBusy; login.setAttribute("aria-busy", String(setupBusy));
       login.addEventListener("click", () => { void beginCodexLogin(); }); card.append(login);
       const info = setupStatus as SetupStatus & { codexLogin?: { status: string; authUrl?: string; error?: string; browserOpened?: boolean; browserError?: string } };
       if (info.codexLogin?.browserError) card.append(node("p", info.codexLogin.browserError));
@@ -515,12 +517,15 @@ function updateAgentRow(button: HTMLButtonElement, agent: DashboardAgent, select
     if (!chip) { chip = node("span"); chip.className = "harness-chip"; subtitle.append(chip); }
     if (chip.textContent !== label) chip.textContent = label;
   } else chip?.remove();
-  let roleModel = subtitle.querySelector<HTMLElement>(".agent-role-model");
-  if (!roleModel) { roleModel = node("span"); roleModel.className = "agent-role-model"; subtitle.append(roleModel); }
-  const roleName = state?.roles.find(role => role.key === agent.assignedRole)?.name ?? agent.assignedRole;
-  const compactRole = roleName === "Default Worker" ? "Default" : roleName;
-  const roleModelText = `${compactRole} · ${modelLabel(agent)}`;
-  if (roleModel.textContent !== roleModelText) roleModel.textContent = roleModelText;
+  let modelBadge = subtitle.querySelector<HTMLElement>(".agent-model-badge");
+  if (!modelBadge) { modelBadge = node("span"); modelBadge.className = "agent-model-badge"; subtitle.append(modelBadge); }
+  const names = state?.providerModelNames[agent.provider] ?? {};
+  const modelText = shortModelName(resolveDisplayedModel(agent, state?.providerDefaults[agent.provider] ?? null, names));
+  if (modelBadge.textContent !== modelText) modelBadge.textContent = modelText;
+  let effortBadge = subtitle.querySelector<HTMLElement>(".agent-effort-badge");
+  if (!effortBadge) { effortBadge = node("span"); effortBadge.className = "agent-effort-badge"; subtitle.append(effortBadge); }
+  const effortText = effortBadgeLabel(seatEffortLevel(agent, state?.roles.find(role => role.key === agent.assignedRole)));
+  if (effortBadge.textContent !== effortText) effortBadge.textContent = effortText;
 }
 
 function initials(value: string): string {
@@ -621,7 +626,7 @@ function renderFailedComposerMessages(agentId: string | null): void {
     heading.lastElementChild!.className = "composer-failure-error";
     const actions = node("div"); actions.className = "composer-failure-actions";
     const busy = retryingComposerFailureIds.has(failure.id);
-    const retry = node("button", busy ? "Retrying…" : "Retry"); retry.type = "button"; retry.disabled = busy;
+    const retry = node("button", busy ? "Retrying…" : "Retry"); retry.type = "button"; retry.disabled = busy; retry.setAttribute("aria-busy", String(busy));
     retry.addEventListener("click", () => {
       if (!agentId || retryingComposerFailureIds.has(failure.id)) return;
       retryingComposerFailureIds.add(failure.id);
@@ -649,8 +654,9 @@ function timeLabel(value: string): string {
 function renderConversation(current: DashboardState, agent: DashboardAgent | undefined,
   timeline = agent ? chronologicalConversationTimeline(conversations.get(agent.id) ?? []) : []): void {
   const scroll = byId("conversation-scroll");
-  const followLatest = scroll.scrollHeight - scroll.scrollTop - scroll.clientHeight < 100;
   const root = byId("conversation");
+  // Opening a different seat always lands on its latest reply; otherwise only follow when the user is already near the bottom.
+  const followLatest = root.dataset.agentId !== (agent?.id ?? "__welcome__") || scroll.scrollHeight - scroll.scrollTop - scroll.clientHeight < 100;
   const historyButton = byId<HTMLButtonElement>("load-older");
   const key = agent?.id ?? "__welcome__";
   if (!conversationNodes.has(key)) conversationNodes.set(key, new Map());
@@ -669,6 +675,7 @@ function renderConversation(current: DashboardState, agent: DashboardAgent | und
   const pages = conversations.get(agent.id) ?? [];
   historyButton.hidden = !pages.at(-1)?.nextCursor;
   historyButton.disabled = conversationRequests.isPending(agent.id, "older");
+  historyButton.setAttribute("aria-busy", String(historyButton.disabled));
   historyButton.textContent = historyButton.disabled ? "Loading history…" : "Load older history";
   if (!timeline.length) {
     const welcome = node("div"); welcome.className = "welcome";
@@ -858,6 +865,7 @@ function renderOverviewAgent(workspace: HTMLElement, current: DashboardState, ag
       harnessSelect.disabled = saving;
       modelSelect.disabled = loading || saving;
       effortSelect.disabled = loading || saving;
+      save.setAttribute("aria-busy", String(saving)); // only a save in flight shows the wait cursor; other disabled states use not-allowed
       save.disabled = loading || saving || switchUnavailable || modelSelect.value === "__current_model__" || !modelSelect.value;
       hint.textContent = switchUnavailable ? "Wait until the seat is idle before changing its harness."
         : selectedAgent.status === "working" ? "A saved model change takes effect after the current work ends, on the next turn." : "";
@@ -992,13 +1000,13 @@ function renderOverviewAgent(workspace: HTMLElement, current: DashboardState, ag
     workspaceControls.append(workspaceValue, browse); workspaceRow.append(workspaceControls); workspace.append(workspaceRow);
     const decommission = node("button", "Decommission agent"); decommission.type = "button"; decommission.className = "button settings-danger overview-spaced-action";
     decommission.addEventListener("click", async () => {
-      decommission.disabled = true;
+      decommission.disabled = true; decommission.setAttribute("aria-busy", "true");
       try {
         await request(`/api/agents/${encodeURIComponent(agent.id)}/stop`, { method: "POST", body: "{}" });
         notice(`${agent.name} decommissioned.`);
       } catch (error) {
         notice(error instanceof Error ? error.message : "Could not decommission agent.");
-      } finally { decommission.disabled = false; }
+      } finally { decommission.disabled = false; decommission.setAttribute("aria-busy", "false"); }
     });
     workspace.append(decommission);
     if (activePanel === "overview") loadChoices();
@@ -1226,7 +1234,7 @@ async function refreshConversation(agentId: string): Promise<boolean> {
 async function loadOlderConversation(agentId: string): Promise<void> {
   const button = byId<HTMLButtonElement>("load-older");
   if (!(conversations.get(agentId) ?? []).at(-1)?.nextCursor || conversationRequests.isPending(agentId, "older")) return;
-  if (selectedAgentId === agentId) { button.disabled = true; button.textContent = "Loading history…"; }
+  if (selectedAgentId === agentId) { button.disabled = true; button.setAttribute("aria-busy", "true"); button.textContent = "Loading history…"; }
   try {
     await conversationRequests.loadOlder(agentId, async () => {
       const pages = conversations.get(agentId) ?? [];
@@ -1280,6 +1288,7 @@ async function loadOlderConversation(agentId: string): Promise<void> {
   } finally {
     if (selectedAgentId === agentId) {
       button.disabled = conversationRequests.isPending(agentId, "older");
+      button.setAttribute("aria-busy", String(button.disabled));
       button.textContent = button.disabled ? "Loading history…" : "Load older history";
     }
   }
@@ -1312,10 +1321,10 @@ byId("inspector-close").addEventListener("click", closeMobileOverlays);
 byId<HTMLButtonElement>("remote-session-disconnect").addEventListener("click", async event => {
   const button = event.currentTarget as HTMLButtonElement;
   if (!isDesktopClient()) return;
-  button.disabled = true;
+  button.disabled = true; button.setAttribute("aria-busy", "true");
   try { await request("/api/remote/disable", { method: "POST", body: "{}" }); settingsPanel.refreshRemoteAccess(); }
   catch (error) { notice(error instanceof Error ? error.message : "Remote session could not be disconnected."); }
-  finally { button.disabled = false; }
+  finally { button.disabled = false; button.setAttribute("aria-busy", "false"); }
 });
 for (const tab of document.querySelectorAll<HTMLButtonElement>(".inspector-tab")) tab.addEventListener("click", () => {
   activePanel = tab.dataset.panel ?? "overview";

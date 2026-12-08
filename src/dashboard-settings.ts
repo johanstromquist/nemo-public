@@ -259,7 +259,7 @@ export class DashboardSettings {
     card.append(fields);
     const actions = this.options.node("div"); actions.className = "role-editor-actions";
     const save = this.options.node("button", "Save role"); save.type = "button"; save.className = "button";
-    save.disabled = this.savingForms.has(saveContext);
+    save.disabled = this.savingForms.has(saveContext); save.setAttribute("aria-busy", String(save.disabled));
     save.addEventListener("click", async () => {
       if (this.savingForms.has(saveContext)) return;
       const state = this.options.getState();
@@ -271,7 +271,7 @@ export class DashboardSettings {
       const submittedRole = { ...baseline, name: submitted.name.trim(), providerModels: submitted.providerModels,
         providerEfforts: submitted.providerEfforts, instructions: submitted.instructions };
       this.savingForms.add(saveContext);
-      save.disabled = true;
+      save.disabled = true; save.setAttribute("aria-busy", "true");
       try {
         const updated = await this.options.request<DashboardState["roles"][number]>(`/api/roles/${encodeURIComponent(role.key)}`, { method: "POST", body: JSON.stringify({ name: submittedRole.name,
           providerModels: submitted.providerModels, providerEfforts: submitted.providerEfforts, instructions: submitted.instructions }) });
@@ -283,7 +283,7 @@ export class DashboardSettings {
       } catch (error) { this.options.notice(error instanceof Error ? error.message : "Role could not be saved."); }
       finally {
         this.savingForms.delete(saveContext);
-        if (save.isConnected) save.disabled = false;
+        if (save.isConnected) { save.disabled = false; save.setAttribute("aria-busy", "false"); }
         const current = this.options.getState();
         if (current && this.options.isActive()) this.renderSettings();
       }
@@ -332,7 +332,7 @@ export class DashboardSettings {
     this.bindDraft(nameInput, `${addDraftPrefix}name`, "", addContext);
     this.bindDraft(instructions, `${addDraftPrefix}instructions`, "", addContext);
     const create = options.node("button", "Add role"); create.type = "submit"; create.className = "button primary";
-    create.disabled = this.savingForms.has(addContext);
+    create.disabled = this.savingForms.has(addContext); create.setAttribute("aria-busy", String(create.disabled));
     add.append(nameField, ...controls.flatMap(({ model, effort }) => [model.parentElement!, effort]), instructions, create);
     add.addEventListener("submit", async event => {
       event.preventDefault();
@@ -344,7 +344,7 @@ export class DashboardSettings {
       const name = submitted.name.trim();
       const key = name.toLowerCase().normalize("NFKD").replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "").slice(0, 64);
       this.savingForms.add(addContext);
-      create.disabled = true;
+      create.disabled = true; create.setAttribute("aria-busy", "true");
       try {
         const created = await options.request<DashboardState["roles"][number]>("/api/roles", { method: "POST", body: JSON.stringify({ key, name,
           providerModels: submitted.providerModels, providerEfforts: submitted.providerEfforts, instructions: submitted.instructions }) });
@@ -355,7 +355,7 @@ export class DashboardSettings {
       } catch (error) { options.notice(error instanceof Error ? error.message : "Role could not be added."); }
       finally {
         this.savingForms.delete(addContext);
-        if (create.isConnected) create.disabled = false;
+        if (create.isConnected) { create.disabled = false; create.setAttribute("aria-busy", "false"); }
         const current = options.getState();
         if (current && options.isActive()) this.renderSettings();
       }

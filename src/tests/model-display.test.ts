@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { providerModelNames, resolveDisplayedModel } from "../model-display.js";
+import { effortBadgeLabel, providerModelNames, resolveDisplayedModel, seatEffortLevel, shortModelName } from "../model-display.js";
 import type { ProviderModelCatalog } from "../types.js";
 
 test("Claude catalogue names include versions and resolve by value or full model ID", () => {
@@ -29,4 +29,18 @@ test("Codex catalogue display names are unchanged", () => {
   assert.deepEqual(providerModelNames("codex", {
     defaultModel: "gpt-6.2-sol", models: [{ value: "gpt-6.2-sol", displayName: "GPT-6.2 Sol" }],
   }), { "gpt-6.2-sol": "GPT-6.2 Sol" });
+});
+
+test("seat list badges shorten Claude models and resolve the effort a seat runs at", () => {
+  assert.equal(shortModelName("Sonnet 5.5"), "sonnet-5.5");
+  assert.equal(shortModelName("claude-opus-5-5"), "opus-5.5");
+  assert.equal(shortModelName("GPT-6.2 Sol"), "GPT-6.2 Sol", "names that are not family and version stay as they are");
+  assert.equal(shortModelName("Unknown model"), "Unknown model");
+  const role = { claudeEffort: "medium", codexEffort: "low", providerEfforts: { claude: "high" } };
+  assert.equal(seatEffortLevel({ provider: "claude", effort: "low", effortOverride: true }, role), "low", "an override wins over the role");
+  assert.equal(seatEffortLevel({ provider: "claude", effort: null, effortOverride: false }, role), "high", "the role's per-harness effort applies");
+  assert.equal(seatEffortLevel({ provider: "codex", effort: null, effortOverride: false }, role), "low", "legacy role fields apply when no per-harness effort is saved");
+  assert.equal(seatEffortLevel({ provider: "claude", effort: null, effortOverride: true }, role), null, "an override to the model default has no level");
+  assert.equal(effortBadgeLabel(null), "default");
+  assert.equal(effortBadgeLabel("high"), "high");
 });

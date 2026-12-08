@@ -25,7 +25,7 @@ import { recoverAllTranscriptArchiveRotations, rotateTranscriptArchive, transcri
 import { enforceAttachmentBatch, validateChatAttachment } from "./chat-attachments.js";
 import { NativeMessageSubmissionRejectedError } from "./provider/native-message.js";
 import { visibleAttachmentMessageText } from "./provider/history.js";
-import { hideInternalStartupChecks, INTERNAL_STARTUP_CHECK_PROMPT, turnFailureText } from "./conversation-timeline.js";
+import { hideInternalStartupChecks, INTERNAL_STARTUP_CHECK_PROMPT, mergeOutgoingByTime, turnFailureText } from "./conversation-timeline.js";
 import { TeamIdleMonitor } from "./supervision/team-idle-monitor.js";
 import { DefiniteDeliveryError } from "./supervision/episode-gate.js";
 import { MAX_CONSECUTIVE_START_FAILURES, ProviderStartFailureError, START_BREAKER_OPEN_MESSAGE, StartCircuitBreaker } from "./supervision/start-breaker.js";
@@ -526,14 +526,22 @@ export class NemoRunner {
     const limit = Math.max(1, Math.min(100, Math.floor(pageSize)));
     const outgoing = nativeOnly || state.outgoingExhausted ? { messages: [], hasMore: false }
       : this.store.nativeOutgoingLocatorsPageFor(agentId, state.outgoingCursor, limit);
+    // Native history must never wait on outgoing-message resolution: the cache behind resolveNativeMessage is empty after a
+    // restart, and a pending delivery would otherwise hide the newest replies. While any session still has pages to read,
+    // outgoing lookups may use all but one of the per-request reads, so the session traversal always gets at least one.
+    // Trade-off: an unresolved card is deferred (outgoingCursor stays on it) and can show on an older page during "Load older"
+    // until the cache warms; the dashboard re-fetches from a null cursor, so the card then moves to its chronological place.
     let readBudget = NATIVE_MESSAGE_LOOKUP_PAGES_PER_REQUEST;
+    const reserveNativeRead = !nativeOnly && state.sessions.some(session => !session.exhausted);
+    let outgoingBudget = reserveNativeRead ? NATIVE_MESSAGE_LOOKUP_PAGES_PER_REQUEST - 1 : NATIVE_MESSAGE_LOOKUP_PAGES_PER_REQUEST;
     let outgoingCursor = state.outgoingCursor;
     let outgoingExhausted = state.outgoingExhausted;
     let outgoingPending = false;
     const outgoingItems: ConversationTimelineItem[] = [];
     for (const locator of outgoing.messages) {
-      if (readBudget === 0) { outgoingCursor = locator.id; outgoingPending = true; break; }
-      const resolution = await this.resolveNativeMessage(locator, readBudget);
+      if (outgoingBudget === 0) { outgoingCursor = locator.id; outgoingPending = true; break; }
+      const resolution = await this.resolveNativeMessage(locator, outgoingBudget);
+      outgoingBudget -= resolution.reads;
       readBudget -= resolution.reads;
       if (resolution.pending) { outgoingCursor = locator.id; outgoingPending = true; break; }
       if (resolution.message) outgoingItems.push({ kind: "message", message: resolution.message });
@@ -546,7 +554,7 @@ export class NemoRunner {
     const nativeItems: NativeHistoryItem[] = [];
     const noticesBySession = new Map(this.store.conversationNoticesFor(agentId).map(notice => [notice.sessionId, notice]));
     let remainingItems = limit - outgoingItems.length;
-    if (outgoingExhausted && remainingItems > 0) {
+    if (remainingItems > 0) {
       // Traverse session references newest-first; reverse fetched groups for older-to-newer display.
       for (const session of [...sessionStates].reverse()) {
         if (remainingItems === 0) break;
@@ -605,7 +613,7 @@ export class NemoRunner {
         .filter(([id]) => !nativeClientIds.has(id)).map(([, entry]) => ({ kind: "entry", entry } as const))
       : [];
     const nativeTimelineItems = pageGroups.reverse().flat();
-    const items = hideInternalStartupChecks([...nativeTimelineItems, ...outgoingItems.reverse(), ...liveItems]);
+    const items = hideInternalStartupChecks([...mergeOutgoingByTime(nativeTimelineItems, outgoingItems.reverse()), ...liveItems]);
     const nextCursor = sessionStates.some(session => !session.exhausted || (!session.noticeIncluded && noticesBySession.has(session.sessionId))) || !outgoingExhausted
       ? encodeNativeTimelineCursor(agentId, sessionStates, outgoingCursor, outgoingExhausted)
       : null;
