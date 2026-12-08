@@ -52,6 +52,15 @@ export function configuredEffortForAgent(agent: Pick<AgentRecord, "provider" | "
   return setting === AUTO_EFFORT ? agent.autoEffort ?? null : setting;
 }
 
+/**
+ * Whether Nemo sends a seat the startup-check model turn when it starts. A seat's own setting wins; a seat with none
+ * (null/undefined) uses its role's setting; with neither, the default is off, because the turn re-reads the whole conversation.
+ */
+export function effectiveStartupTurn(agent: Pick<AgentRecord, "startupTurn" | "assignedRole">, role: RoleDefinition | undefined): boolean {
+  if (typeof agent.startupTurn === "boolean") return agent.startupTurn;
+  return role?.key === agent.assignedRole ? role.startupTurn === true : false;
+}
+
 export function configuredModelForAgent(agent: Pick<AgentRecord, "provider" | "assignedRole" | "model" | "modelOverride">,
   role: RoleDefinition | undefined): string | null {
   if (agent.modelOverride) return agent.model;

@@ -82,15 +82,12 @@ test("runner usage totals and the last reported plan survive a restart and a rep
     assert.deepEqual(runner.dashboardUsage.claude, { input: 5, output: 6, cacheRead: 7, cacheWrite: 8 });
     assert.deepEqual(runner.dashboardPlans.claude, plan, "the last available plan is loaded at startup");
     assert.equal(runner.dashboardUsage.codex, null);
-    // Starting a runner over an existing seat sends its startup turn first; complete it without usage.
-    const started = runner.start();
-    await waitFor(() => pending.length === 3);
-    pending[2]!({ ...result("turn-startup", { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }, plan), usage: null });
-    await started;
-    await waitFor(() => runner.store.getAgent("seat")?.status === "idle");
+    // Restart leaves an idle saved session closed until the next real message; it does not send an automatic startup turn.
+    await runner.start();
+    assert.equal(pending.length, 2);
     await runner.talkToAgent("seat", "three");
-    await waitFor(() => pending.length === 4);
-    pending[3]!(result("turn-3", { input: 1, output: 1, cacheRead: 1, cacheWrite: 1 }, plan));
+    await waitFor(() => pending.length === 3);
+    pending[2]!(result("turn-3", { input: 1, output: 1, cacheRead: 1, cacheWrite: 1 }, plan));
     await waitFor(() => runner.dashboardUsage.claude?.input === 6);
     assert.deepEqual(runner.dashboardUsage.claude, { input: 6, output: 7, cacheRead: 8, cacheWrite: 9 }, "new turns add to the restored totals");
   } finally { await runner.close(); await rm(root, { recursive: true, force: true }); }

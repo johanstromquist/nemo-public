@@ -473,6 +473,8 @@ test("missing Codex rollout persists a visible notice at the replacement session
   try {
     runner.store.createAgent({ id: "codex-reset", name: "Codex reset", provider: "codex", role: "worker", teamId: null,
       workspace: root, providerConversationId: previousSessionId, permissionProfile: "command" });
+    // A restart sends no startup turn by default; this seat opts in so the resume (and its replacement-session notice) happens at start.
+    runner.store.setAgentStartupTurn("codex-reset", true);
     await runner.start();
     await dashboard.start();
     await waitUntil(() => runner.store.getAgent("codex-reset")?.providerConversationId === sessionId

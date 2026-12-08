@@ -138,6 +138,9 @@ export class AgentStore {
 
   notifyAgentChanged(agentId: string): void { this.publish(agentId); }
 
+  /** Tells subscribers that non-persisted dashboard data (such as seat health) changed. */
+  notifyChanged(): void { this.publish(); }
+
   private publish(changedAgentId?: string): void {
     if (this.notificationDepth) {
       if (changedAgentId === undefined) this.pendingGlobalChange = true;
@@ -253,11 +256,11 @@ export class AgentStore {
   }
 
   listRoleDefinitions(): RoleDefinition[] {
-    return (this.db.prepare("SELECT role_key, name, kind, claude_model, codex_model, claude_effort, codex_effort, provider_models_json, provider_efforts_json, instructions, default_provider, effort_cap FROM role_definitions ORDER BY CASE kind WHEN 'nemo-control' THEN 0 WHEN 'team-lead' THEN 1 WHEN 'default-worker' THEN 2 ELSE 3 END, name").all() as RoleDefinitionRow[]).map(roleFromRow);
+    return (this.db.prepare("SELECT role_key, name, kind, claude_model, codex_model, claude_effort, codex_effort, provider_models_json, provider_efforts_json, instructions, default_provider, effort_cap, startup_turn FROM role_definitions ORDER BY CASE kind WHEN 'nemo-control' THEN 0 WHEN 'team-lead' THEN 1 WHEN 'default-worker' THEN 2 ELSE 3 END, name").all() as RoleDefinitionRow[]).map(roleFromRow);
   }
 
   getRoleDefinition(key: string): RoleDefinition | undefined {
-    const row = this.db.prepare("SELECT role_key, name, kind, claude_model, codex_model, claude_effort, codex_effort, provider_models_json, provider_efforts_json, instructions, default_provider, effort_cap FROM role_definitions WHERE role_key = ?").get(key) as RoleDefinitionRow | undefined;
+    const row = this.db.prepare("SELECT role_key, name, kind, claude_model, codex_model, claude_effort, codex_effort, provider_models_json, provider_efforts_json, instructions, default_provider, effort_cap, startup_turn FROM role_definitions WHERE role_key = ?").get(key) as RoleDefinitionRow | undefined;
     return row ? roleFromRow(row) : undefined;
   }
 
@@ -794,6 +797,22 @@ export class AgentStore {
     return saved;
   }
 
+  /** Sets a seat's "Startup turn on restart" override; null clears it so the seat uses its role's setting. Throws when the seat does not exist. */
+  setAgentStartupTurn(id: string, value: boolean | null): AgentRecord {
+    const result = this.db.prepare("UPDATE agents SET startup_turn = ? WHERE id = ?").run(value === null ? null : Number(value), id);
+    if (result.changes !== 1) throw new Error("Nemo agent was not found.");
+    this.publish(id);
+    return this.getAgent(id)!;
+  }
+
+  /** Sets a role's default for "Startup turn on restart"; seats without their own setting inherit it. Throws when the role does not exist. */
+  setRoleStartupTurn(key: string, value: boolean): RoleDefinition {
+    const result = this.db.prepare("UPDATE role_definitions SET startup_turn = ? WHERE role_key = ?").run(Number(value), key);
+    if (result.changes !== 1) throw new Error("Role was not found.");
+    this.publish();
+    return this.getRoleDefinition(key)!;
+  }
+
   updateAgentModel(id: string, model: string | null): void {
     this.db.prepare("UPDATE agents SET model = ? WHERE id = ? AND model_override = 0").run(model, id);
     this.publish(id);
@@ -1003,9 +1022,9 @@ export class AgentStore {
 interface AgentRow {
   id: string; name: string; provider: Provider; role: AgentRole; team_id: string | null; effective_parent_id: string | null;
   workspace: string; status: AgentRecord["status"]; conversation_id: string | null;
-  permission_profile: AgentRecord["permissionProfile"]; finished_reason: string | null; assigned_role: string; model: string | null; model_override: number; effort: string | null; effort_override: number; effort_agent_selected: number; auto_effort: string | null; reported_model: string | null;
+  permission_profile: AgentRecord["permissionProfile"]; finished_reason: string | null; assigned_role: string; model: string | null; model_override: number; effort: string | null; effort_override: number; effort_agent_selected: number; auto_effort: string | null; reported_model: string | null; startup_turn: number | null;
 }
-interface RoleDefinitionRow { default_provider: Provider | null; role_key: string; name: string; kind: RoleKind; claude_model: string; codex_model: string; claude_effort: string; codex_effort: string; provider_models_json: string; provider_efforts_json: string; instructions: string; effort_cap: string; }
+interface RoleDefinitionRow { default_provider: Provider | null; role_key: string; name: string; kind: RoleKind; claude_model: string; codex_model: string; claude_effort: string; codex_effort: string; provider_models_json: string; provider_efforts_json: string; instructions: string; effort_cap: string; startup_turn: number; }
 interface NativeMessageLocatorRow { id: number; message_id: string; sender_id: string; recipient_id: string; session_id: string; created_at: string;
   history_scan_cursor: string | null; history_record_cursor: string | null; history_located: number; }
 interface NativeSessionReferenceRow { id: number; agent_id: string; provider: Provider; session_id: string; workspace: string; created_at: string; }
@@ -1053,6 +1072,7 @@ function artifactFromRow(row: ArtifactRow): StoredArtifact {
 function fromRow(row: AgentRow): AgentRecord {
   return { id: row.id, name: row.name, provider: row.provider, role: row.role, teamId: row.team_id, parentId: row.effective_parent_id,
     assignedRole: row.assigned_role, model: row.model, modelOverride: Boolean(row.model_override), effort: row.effort, effortOverride: Boolean(row.effort_override), effortAgentSelected: Boolean(row.effort_agent_selected), autoEffort: row.auto_effort, reportedModel: row.reported_model,
+    startupTurn: row.startup_turn === null || row.startup_turn === undefined ? null : Boolean(row.startup_turn),
     workspace: row.workspace, status: row.status, providerConversationId: row.conversation_id,
     permissionProfile: row.permission_profile, finishedReason: row.finished_reason };
 }
@@ -1061,7 +1081,7 @@ function roleFromRow(row: RoleDefinitionRow): RoleDefinition {
   const providerEfforts = parseProviderValues(row.provider_efforts_json, { claude: row.claude_effort, codex: row.codex_effort });
   return { key: row.role_key, name: row.name, kind: row.kind, claudeModel: providerModels.claude ?? row.claude_model,
     codexModel: providerModels.codex ?? row.codex_model, claudeEffort: providerEfforts.claude ?? row.claude_effort,
-    codexEffort: providerEfforts.codex ?? row.codex_effort, providerModels, providerEfforts, instructions: row.instructions, effortCap: row.effort_cap || null,
+    codexEffort: providerEfforts.codex ?? row.codex_effort, providerModels, providerEfforts, instructions: row.instructions, effortCap: row.effort_cap || null, startupTurn: Boolean(row.startup_turn),
     ...(row.default_provider ? { defaultProvider: row.default_provider } : {}) };
 }
 function parseProviderValues(value: string, legacy: Record<string, string>): Record<string, string> {

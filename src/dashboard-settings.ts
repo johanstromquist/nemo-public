@@ -332,6 +332,22 @@ export class DashboardSettings {
     const instructionField = this.options.node("label"); instructionField.className = "field role-instructions"; instructionField.append(this.options.node("span", "Custom instructions"));
     const instructionInput = this.options.node("textarea"); instructionInput.value = role.instructions; instructionInput.rows = 2; instructionInput.maxLength = 20_000; instructionInput.placeholder = "Optional role-specific instructions"; instructionField.append(instructionInput); fields.append(instructionField);
     this.bindDraft(instructionInput, `role:${role.key}:instructions`, role.instructions, saveContext);
+    // "Startup turn on restart" role default (off): saved immediately through its own endpoint, apart from the model and instruction save.
+    const startupField = this.options.node("label"); startupField.className = "field"; startupField.append(this.options.node("span", "Startup turn on restart (default for seats with this role)"));
+    const startupSelect = this.options.node("select"); startupSelect.setAttribute("aria-label", `${role.name} startup turn on restart`);
+    for (const [value, label] of [["off", "Off: seats resume on their first message"], ["on", "On: send each seat a startup turn"]] as const) {
+      const option = this.options.node("option", label); option.value = value; startupSelect.append(option);
+    }
+    startupSelect.value = role.startupTurn ? "on" : "off";
+    startupSelect.addEventListener("change", async () => {
+      try {
+        const updated = await this.options.request<DashboardState["roles"][number]>(`/api/roles/${encodeURIComponent(role.key)}/startup-turn`, { method: "POST", body: JSON.stringify({ enabled: startupSelect.value === "on" }) });
+        const state = this.options.getState();
+        if (state) state.roles = state.roles.map(item => item.key === role.key ? { ...item, startupTurn: updated.startupTurn === true } : item);
+        this.options.notice(`${role.name} startup turn saved.`);
+      } catch (error) { this.options.notice(error instanceof Error ? error.message : "Startup turn could not be saved."); startupSelect.value = role.startupTurn ? "on" : "off"; }
+    });
+    startupField.append(startupSelect); fields.append(startupField);
     card.append(fields);
     const actions = this.options.node("div"); actions.className = "role-editor-actions";
     const save = this.options.node("button", "Save role"); save.type = "button"; save.className = "button";

@@ -36,6 +36,8 @@ test("timeouts and unrelated startup errors do not count as explicit start failu
   const store = new AgentStore(path.join(root, "nemo.sqlite"));
   store.createAgent({ id: "slow-agent", name: "Slow agent", provider: "claude", role: "worker", teamId: null,
     workspace: root, providerConversationId: null, permissionProfile: "command" });
+  // A restart sends no startup turn by default; these tests cover the automatic startup path, so the seat opts in.
+  store.setAgentStartupTurn("slow-agent", true);
   store.close();
   const errors: string[] = [];
   const runtime: RuntimeAdapter = {
@@ -58,6 +60,8 @@ test("three explicit provider start failures stop automatic startup until a user
   const seed = new AgentStore(path.join(root, "nemo.sqlite"));
   const agent = seed.createAgent({ id: "breaker-agent", name: "Breaker agent", provider: "claude", role: "worker", teamId: null,
     workspace: root, providerConversationId: null, permissionProfile: "command" });
+  // Automatic startup only runs for a seat that opts in to the startup turn on restart.
+  seed.setAgentStartupTurn(agent.id, true);
   seed.close();
   let shouldFail = true;
   let opens = 0;
@@ -79,10 +83,12 @@ test("three explicit provider start failures stop automatic startup until a user
     hasLiveSession() { return live; },
     async close() { live = false; },
   };
+  const created: NemoRunner[] = [];
   try {
     let thirdRunner: NemoRunner | undefined;
     for (let attempt = 1; attempt <= 3; attempt++) {
       const runner = new NemoRunner({ dataDirectory: root, runtimes: { claude: runtime } });
+      created.push(runner);
       await runner.start();
       await waitUntil(() => runner.store.getStartFailureCounts()[agent.id] === attempt);
       assert.equal(runner.store.getStartFailureCounts()[agent.id], attempt);
@@ -108,7 +114,7 @@ test("three explicit provider start failures stop automatic startup until a user
       assert.deepEqual(retryRunner.store.getStartFailureCounts(), {});
       assert.equal(retryRunner.dashboardLastErrors[agent.id], undefined);
     } finally { await retryRunner.close(); }
-  } finally { await rm(root, { recursive: true, force: true }); }
+  } finally { for (const runner of created) await runner.close().catch(() => undefined); await rm(root, { recursive: true, force: true }); }
 });
 
 function result(conversationId: string): TurnResult {
