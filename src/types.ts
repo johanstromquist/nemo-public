@@ -48,6 +48,27 @@ export interface MessageRecord {
   attachments?: ChatAttachmentSummary[];
 }
 
+/** Lifecycle of one expected result: open and turn_done are live; failed still allows reminders; reported, escalated and closed are final. */
+export type AssignmentStatus = "open" | "turn_done" | "failed" | "reported" | "escalated" | "closed";
+
+/** A task a lead sent a worker with expectsResult, kept in SQLite so reminders and escalation survive restarts. */
+export interface AssignmentRecord {
+  id: string;
+  /** Client message id of the delivery that carried the task. */
+  messageId: string;
+  workerId: string;
+  assignerId: string;
+  /** Short excerpt of the task text for notices. */
+  task: string;
+  status: AssignmentStatus;
+  /** Reminders already sent to the worker for this assignment. */
+  reminderCount: number;
+  /** Diagnostic of the last turn failure already reported to the assigner; repeats of the same text are not reported again. */
+  lastFailure: string | null;
+  createdAt: number;
+  lastEventAt: number;
+}
+
 export interface ScheduledPromptRecord {
   id: string;
   targetAgentId: string;

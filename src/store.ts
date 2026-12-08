@@ -1,10 +1,11 @@
+import { randomUUID } from "node:crypto";
 import { createRequire } from "node:module";
 import { loadBetterSqlite } from "./sqlite-diagnostics.js";
 import type Database from "better-sqlite3";
 const DatabaseRuntime = loadBetterSqlite(() => createRequire(import.meta.url)("better-sqlite3") as typeof Database);
 import { mkdirSync } from "node:fs";
 import path from "node:path";
-import type { AgentRecord, AgentRole, ArtifactRecord, ChatAttachmentInput, ChatAttachmentSummary, ConversationNotice, NativeMessageLocator, NativeSessionReference, Provider, ProviderPlanStatus, RoleDefinition, RoleKind, ScheduledPromptRecord, TeamRecord, TokenUsage } from "./types.js";
+import type { AgentRecord, AgentRole, ArtifactRecord, AssignmentRecord, AssignmentStatus, ChatAttachmentInput, ChatAttachmentSummary, ConversationNotice, NativeMessageLocator, NativeSessionReference, Provider, ProviderPlanStatus, RoleDefinition, RoleKind, ScheduledPromptRecord, TeamRecord, TokenUsage } from "./types.js";
 import { canAssignRoleToAgent, effortForRole, modelForRole } from "./roles.js";
 import { RUNTIME_PROVIDER_IDS } from "./provider/metadata.js";
 import { isAccent, type Accent } from "./accent.js";
@@ -496,6 +497,55 @@ export class AgentStore {
       .run(reason, agentId, agentId).changes;
   }
 
+  /** Records a task whose result is expected; a repeated message id keeps the first record. */
+  createAssignment(assignment: Pick<AssignmentRecord, "messageId" | "workerId" | "assignerId" | "task"> & { id?: string; now?: number }): void {
+    const now = assignment.now ?? Date.now();
+    this.db.prepare(`INSERT OR IGNORE INTO assignments (id, message_id, worker_id, assigner_id, task, created_at, last_event_at) VALUES (?, ?, ?, ?, ?, ?, ?)`)
+      .run(assignment.id ?? randomUUID(), assignment.messageId, assignment.workerId, assignment.assignerId, assignment.task, now, now);
+  }
+
+  /** Lists assignments that can still produce reminders or notices: open, turn_done and failed. Pass a worker to limit them to that seat. */
+  listLiveAssignments(workerId?: string): AssignmentRecord[] {
+    const rows = this.db.prepare(`SELECT * FROM assignments WHERE status IN ('open', 'turn_done', 'failed') ${workerId ? "AND worker_id = ?" : ""} ORDER BY created_at, id`)
+      .all(...(workerId ? [workerId] : [])) as AssignmentRow[];
+    return rows.map(assignmentFromRow);
+  }
+
+  /** Lists every assignment for a worker, including finished ones. */
+  listAssignmentsForWorker(workerId: string): AssignmentRecord[] {
+    return (this.db.prepare("SELECT * FROM assignments WHERE worker_id = ? ORDER BY created_at, id").all(workerId) as AssignmentRow[]).map(assignmentFromRow);
+  }
+
+  /** Marks open assignments whose delivery a finished turn consumed as turn_done. */
+  markAssignmentsTurnDone(workerId: string, messageIds: readonly string[], now = Date.now()): void {
+    const update = this.db.prepare("UPDATE assignments SET status = 'turn_done', last_event_at = ? WHERE worker_id = ? AND message_id = ? AND status = 'open'");
+    for (const messageId of messageIds) update.run(now, workerId, messageId);
+  }
+
+  /** Counts one more reminder sent for the assignment and keeps it waiting for a result. */
+  recordAssignmentReminder(id: string, now = Date.now()): void {
+    this.db.prepare("UPDATE assignments SET status = 'turn_done', reminder_count = reminder_count + 1, last_event_at = ? WHERE id = ? AND status IN ('open', 'turn_done', 'failed')").run(now, id);
+  }
+
+  /** Sets a final or terminal status. Returns false when the assignment already left the live statuses. */
+  setAssignmentStatus(id: string, status: AssignmentStatus, now = Date.now()): boolean {
+    return this.db.prepare("UPDATE assignments SET status = ?, last_event_at = ? WHERE id = ? AND status IN ('open', 'turn_done', 'failed')").run(status, now, id).changes > 0;
+  }
+
+  /** Marks a live assignment failed with the turn's diagnostic. Returns true only when this diagnostic is new for the assignment, so the assigner is told once. */
+  recordAssignmentFailure(id: string, diagnostic: string, now = Date.now()): boolean {
+    const row = this.db.prepare("SELECT status, last_failure FROM assignments WHERE id = ?").get(id) as { status: AssignmentStatus; last_failure: string | null } | undefined;
+    if (!row || !["open", "turn_done", "failed"].includes(row.status)) return false;
+    const fresh = row.last_failure !== diagnostic;
+    this.db.prepare("UPDATE assignments SET status = 'failed', last_failure = ?, last_event_at = ? WHERE id = ?").run(diagnostic, now, id);
+    return fresh;
+  }
+
+  /** Marks the worker's live assignments from one assigner as reported. */
+  markAssignmentsReported(workerId: string, assignerId: string, now = Date.now()): void {
+    this.db.prepare("UPDATE assignments SET status = 'reported', last_event_at = ? WHERE worker_id = ? AND assigner_id = ? AND status IN ('open', 'turn_done', 'failed')").run(now, workerId, assignerId);
+  }
+
   cancelScheduledPrompt(createdByAgentId: string, id: string): ScheduledPromptRecord | undefined {
     this.db.prepare("UPDATE scheduled_prompts SET enabled = 0, cancelled = 1 WHERE id = ? AND created_by_agent_id = ?").run(id, createdByAgentId);
     const row = this.db.prepare("SELECT * FROM scheduled_prompts WHERE id = ? AND created_by_agent_id = ?")
@@ -865,6 +915,14 @@ interface NativeMessageLocatorRow { id: number; message_id: string; sender_id: s
   history_scan_cursor: string | null; history_record_cursor: string | null; history_located: number; }
 interface NativeSessionReferenceRow { id: number; agent_id: string; provider: Provider; session_id: string; workspace: string; created_at: string; }
 interface ConversationNoticeRow { agent_id: string; session_id: string; text: string; created_at: string; }
+interface AssignmentRow {
+  id: string; message_id: string; worker_id: string; assigner_id: string; task: string; status: AssignmentStatus;
+  reminder_count: number; last_failure: string | null; created_at: number; last_event_at: number;
+}
+function assignmentFromRow(row: AssignmentRow): AssignmentRecord {
+  return { id: row.id, messageId: row.message_id, workerId: row.worker_id, assignerId: row.assigner_id, task: row.task, status: row.status,
+    reminderCount: row.reminder_count, lastFailure: row.last_failure, createdAt: row.created_at, lastEventAt: row.last_event_at };
+}
 interface ScheduledPromptRow {
   id: string; target_agent_id: string; created_by_agent_id: string; prompt: string; schedule_kind: ScheduledPromptRecord["scheduleKind"];
   interval_ms: number | null; next_run_at: number; enabled: number; cancelled: number; last_run_at: number | null; last_error: string | null;

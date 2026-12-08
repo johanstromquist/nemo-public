@@ -87,7 +87,7 @@ Support native macOS with zsh and Windows 11 with PowerShell as acceptance targe
 | Milestone | Acceptance | Builder time |
 | --- | --- | --- |
 | macOS and Windows provider integration | On macOS and Windows 11, launch, resume and stop one local conversation per harness. Each can call a Nemo MCP tool where supported. Verify ordinary command execution and pre-tool-use denials in all three launches, the Read-only option, token counts and which plan fields are available. | 2–3 days |
-| Registry, teams and delivery | On macOS and Windows 11, a master delegates through a lead to workers on all three harnesses, workers report results back, and role checks and busy queues behave as specified. | 3–4 days |
+| Registry, teams and delivery | On macOS and Windows 11, a master delegates through a lead to workers on all three harnesses, workers report results back, unreported assignments are reminded and escalated by events and survive restarts, and role checks and busy queues behave as specified. | 3–4 days |
 | Dashboard and artefacts | On macOS and Windows 11, fixed counts follow agent state, provider views show token counts and available plan status, and representative files in each supported format category open or download as specified. | 4–6 days |
 | Pilot and handoff | A clean clone builds and runs from the README on macOS and Windows 11 using the operator's normal provider logins, followed by an operator demo. Interactive acceptance covers delegation, stop, usage and artefact viewing. No installer or package is produced. | 2–3 days |
 
