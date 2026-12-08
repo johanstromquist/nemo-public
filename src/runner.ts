@@ -25,7 +25,7 @@ import { recoverAllTranscriptArchiveRotations, rotateTranscriptArchive, transcri
 import { enforceAttachmentBatch, validateChatAttachment } from "./chat-attachments.js";
 import { NativeMessageSubmissionRejectedError } from "./provider/native-message.js";
 import { visibleAttachmentMessageText } from "./provider/history.js";
-import { turnFailureText } from "./conversation-timeline.js";
+import { hideInternalStartupChecks, INTERNAL_STARTUP_CHECK_PROMPT, turnFailureText } from "./conversation-timeline.js";
 import { TeamIdleMonitor } from "./supervision/team-idle-monitor.js";
 import { DefiniteDeliveryError } from "./supervision/episode-gate.js";
 import { MAX_CONSECUTIVE_START_FAILURES, ProviderStartFailureError, START_BREAKER_OPEN_MESSAGE, StartCircuitBreaker } from "./supervision/start-breaker.js";
@@ -38,7 +38,6 @@ const seatIdentity = {
   lead: "You are a Nemo team lead. Coordinate your team, assign work to its workers, review their results, and report back to Nemo Control. Set expectsResult=true on send_message when assigning a task that must be reported; leave it false for ordinary chat.",
   worker: "You are a Nemo worker. Carry out the tasks assigned by your team lead and report results or blockers to that lead.",
 } as const;
-const startupPrompt = "This is your startup check. Do not start work, call tools, or delegate. Respond with READY and wait for your first instruction.";
 const NATIVE_MESSAGE_LOOKUP_PAGES_PER_REQUEST = 4;
 const CODEX_HISTORY_RESET_NOTICE = "Earlier history could not be resumed; started a new Codex session.";
 const ARCHIVE_THRESHOLD_BYTES: Record<Provider, number> = Object.fromEntries(RUNTIME_PROVIDER_IDS.map(provider =>
@@ -606,7 +605,7 @@ export class NemoRunner {
         .filter(([id]) => !nativeClientIds.has(id)).map(([, entry]) => ({ kind: "entry", entry } as const))
       : [];
     const nativeTimelineItems = pageGroups.reverse().flat();
-    const items = [...nativeTimelineItems, ...outgoingItems.reverse(), ...liveItems];
+    const items = hideInternalStartupChecks([...nativeTimelineItems, ...outgoingItems.reverse(), ...liveItems]);
     const nextCursor = sessionStates.some(session => !session.exhausted || (!session.noticeIncluded && noticesBySession.has(session.sessionId))) || !outgoingExhausted
       ? encodeNativeTimelineCursor(agentId, sessionStates, outgoingCursor, outgoingExhausted)
       : null;
@@ -793,7 +792,7 @@ export class NemoRunner {
       return Promise.reject(new Error(START_BREAKER_OPEN_MESSAGE));
     }
     this.startupRetries.delete(agent.id);
-    const startup = this.submitNativeInput(agent, startupPrompt, { allowDuringTransition }).then(({ submission }) => submission.completion);
+    const startup = this.submitNativeInput(agent, INTERNAL_STARTUP_CHECK_PROMPT, { allowDuringTransition }).then(({ submission }) => submission.completion);
     this.startupTurns.set(agent.id, startup);
     void startup.then(() => {
       this.startupTurns.delete(agent.id);
@@ -836,7 +835,7 @@ export class NemoRunner {
     let providerReportedState = false;
     try {
       if (!runtime.openSession) throw new Error(`${agent.provider} cannot restore its native conversation session.`);
-      const options = await this.createTurnOptions(agent, startupPrompt);
+      const options = await this.createTurnOptions(agent, INTERNAL_STARTUP_CHECK_PROMPT);
       const status = await runtime.openSession(options, value => {
         providerReportedState = true;
         this.applyProviderStatus(agent.id, value);
@@ -1079,7 +1078,7 @@ export class NemoRunner {
           const current = this.store.getAgent(agent.id);
           if (!current || current.providerConversationId !== agent.providerConversationId) throw new Error("Native conversation identity changed during transcript rotation.");
           if (!runtime.openSession) throw new Error(`${agent.provider} cannot resume its native conversation after transcript rotation.`);
-          const options = await this.createTurnOptions(current, startupPrompt);
+          const options = await this.createTurnOptions(current, INTERNAL_STARTUP_CHECK_PROMPT);
           if (this.closing) return;
           await runtime.openSession(options, status => this.applyProviderStatus(agent.id, status), model => this.store.updateAgent(agent.id, { reportedModel: model }),
             recovery => this.recordCodexHistoryReset(agent.id, recovery));

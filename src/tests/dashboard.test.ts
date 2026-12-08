@@ -328,6 +328,59 @@ test("dashboard SSE sends an initial snapshot and event-triggered state patches"
   }
 });
 
+test("startup health check is excluded from dashboard state and chat history", async () => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "nemo-dashboard-startup-check-"));
+  const runner = new NemoRunner({ dataDirectory: root, runtimes: { antigravity: fakeRuntime("antigravity"), claude: fakeRuntime("claude"), codex: fakeRuntime("codex") } });
+  const dashboard = new NemoDashboard(runner);
+  try {
+    await runner.start();
+    await dashboard.start();
+    const master = await runner.startMaster("claude", root, "");
+    await waitUntil(() => runner.store.getAgent(master.id)?.status === "idle");
+
+    const stateResponse = await fetch(new URL("api/state", dashboard.url));
+    assert.equal(stateResponse.status, 200);
+    assert.equal(await stateResponse.text().then(text => text.includes("This is your startup check.")), false);
+
+    const historyResponse = await fetch(new URL(`api/agents/${master.id}/talk`, dashboard.url));
+    assert.equal(historyResponse.status, 200);
+    const history = await historyResponse.text();
+    assert.equal(history.includes("This is your startup check."), false);
+    assert.equal(history.includes("READY"), false);
+  } finally {
+    await dashboard.close();
+    await runner.close();
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("dashboard SSE sends a 25-second keepalive and clears it when the client closes", async t => {
+  t.mock.timers.enable({ apis: ["setInterval"] });
+  const root = await mkdtemp(path.join(os.tmpdir(), "nemo-dashboard-sse-keepalive-"));
+  const runner = new NemoRunner({ dataDirectory: root, runtimes: { antigravity: fakeRuntime("antigravity"), claude: fakeRuntime("claude"), codex: fakeRuntime("codex") } });
+  const dashboard = new NemoDashboard(runner);
+  const controller = new AbortController();
+  try {
+    await runner.start();
+    await dashboard.start();
+    const response = await fetch(new URL("events", dashboard.url), { signal: controller.signal });
+    assert.equal(response.status, 200);
+    const reader = response.body!.getReader();
+    await nextSseEvent(reader, { value: "" });
+    const keepaliveRead = reader.read();
+    t.mock.timers.tick(25_000);
+    const keepalive = await keepaliveRead;
+    assert.equal(new TextDecoder().decode(keepalive.value), ": keepalive\n\n");
+    controller.abort();
+    await reader.cancel().catch(() => undefined);
+  } finally {
+    controller.abort();
+    await dashboard.close();
+    await runner.close();
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
 test("default talk route honors the provider page-size cap and continues beyond 100 items", async () => {
   const root = await mkdtemp(path.join(os.tmpdir(), "nemo-dashboard-history-page-cap-"));
   const sessionId = "history-page-cap-session";
