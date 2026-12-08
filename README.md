@@ -34,6 +34,8 @@ On first setup, choose the project root, models, and default provider for Nemo C
 
 ## Contributing
 
+See [Nemo web shell on SSI Azure](docs/ssi-azure-remote-access.md) for the proposed SSI sandbox deployment.
+
 See [Contributing to Nemo](CONTRIBUTING.md) for the issue and pull request workflow.
 
 Use the [browser regression runbook](docs/how-to/run-browser-regression.md) to verify the built dashboard.
