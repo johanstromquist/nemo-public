@@ -311,7 +311,7 @@ Call with `{"agentId":"<agent-id>"}`.
 
 ### Result
 
-The default call returns a read-only switch plan. A live switch keeps the Nemo agent identity and prior provider history while changing its native runtime/session.
+The default call returns a read-only switch plan. A live switch keeps the Nemo agent identity and prior provider history while changing its native runtime/session. It also reports `effortChange` as `{mode, previous, applied}`. `mode` is `user` when the seat had an effort chosen in the dashboard, which carries over at the nearest level the target model supports (`applied`, or null when the target lists no usable level and the seat falls back to its role's effort), and `role` when the seat follows its role, which already holds a per-harness effort. If the switch fails and the source session is restored, the original effort is restored with it.
 
 ### Errors
 

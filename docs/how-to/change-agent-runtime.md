@@ -32,7 +32,7 @@ In the dashboard, select the seat and open **Overview → Selected agent**. Choo
 
 ## Verify
 
-A successful result reports `from`, `to`, the selected and reported model, and preserved identity fields. The Nemo agent ID, role, team, parent, workspace, and permission profile remain stable; the native provider session changes. Previous native sessions remain available to history paging. Nemo does not replay submitted messages into the target session.
+A successful result reports `from`, `to`, the selected and reported model, and preserved identity fields. The Nemo agent ID, role, team, parent, workspace, and permission profile remain stable; the native provider session changes. Previous native sessions remain available to history paging. Nemo does not replay submitted messages into the target session. An effort level you chose for the seat in **Overview** carries over at the nearest level the target model supports, and the result's `effortChange` shows the previous and applied level. If the target model lists no effort levels, the seat returns to its role's effort. A seat that follows its role's effort uses the role's effort for the target harness.
 
 If target startup fails after the source has stopped, Nemo attempts to restore the saved source session. The returned error distinguishes target failure from source-session recovery failure; check Nemo's agent diagnostics before sending new work.
 

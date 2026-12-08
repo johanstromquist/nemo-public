@@ -755,15 +755,20 @@ export class AgentStore {
     return saved;
   }
 
-  switchAgentRuntime(id: string, provider: Provider, model: string | null, providerConversationId: string | null = null, modelOverride?: boolean): AgentRecord {
+  /**
+   * Moves a seat to another provider session and resets reported model state. Effort is cleared (the role's effort for the new
+   * provider applies) unless `effortState` supplies the saved effort and whether it is a user override to carry across.
+   */
+  switchAgentRuntime(id: string, provider: Provider, model: string | null, providerConversationId: string | null = null, modelOverride?: boolean,
+    effortState?: { effort: string | null; effortOverride: boolean }): AgentRecord {
     const saved = this.db.transaction(() => {
       const current = this.getAgent(id);
       if (!current) throw new Error("Nemo agent was not found.");
       if (current.providerConversationId) this.recordNativeSession(id, current.provider, current.providerConversationId, current.workspace);
       if (providerConversationId) this.recordNativeSession(id, provider, providerConversationId, current.workspace);
       this.db.prepare(`UPDATE agents SET provider = ?, conversation_id = ?, model = ?, reported_model = NULL,
-        status = 'idle', finished_reason = NULL, model_override = ?, effort = NULL, effort_override = 0 WHERE id = ?`)
-        .run(provider, providerConversationId, model, Number(modelOverride ?? current.modelOverride), id);
+        status = 'idle', finished_reason = NULL, model_override = ?, effort = ?, effort_override = ? WHERE id = ?`)
+        .run(provider, providerConversationId, model, Number(modelOverride ?? current.modelOverride), effortState?.effort ?? null, Number(effortState?.effortOverride ?? false), id);
       return this.getAgent(id)!;
     })();
     this.publish(id);
