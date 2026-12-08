@@ -126,6 +126,9 @@ export class NemoRunner {
     this.pluginManager = new PluginManager(this.data, options.plugins ?? [], { store: this.store, disconnectRemoteDevices: () => this.remoteDeviceDisconnect?.(), audit: (_pluginId, eventType, outcome, detail) => {
       this.store.recordRemoteAudit({ eventType, method: "PLUGIN", pathname: "/api/remote/plugins", outcome, ...(detail ? { detail } : {}) });
     } });
+    // Usage totals and the last reported plans survive restarts; usage rows are deduplicated by provider turn id.
+    for (const [provider, totals] of Object.entries(this.store.getUsageTotals()) as [Provider, TokenUsage][]) this.usageByProvider[provider] = totals;
+    for (const [provider, plan] of Object.entries(this.store.getPlans()) as [Provider, ProviderPlanStatus][]) this.plansByProvider[provider] = plan;
     const agentIds = new Set(this.store.listAgents().map(agent => agent.id));
     const savedStartFailures = Object.fromEntries(Object.entries(this.store.getStartFailureCounts()).filter(([agentId]) => agentIds.has(agentId)));
     this.startBreaker = new StartCircuitBreaker(savedStartFailures, counts => this.store.setStartFailureCounts(counts));
@@ -1428,8 +1431,9 @@ export class NemoRunner {
         this.recordedNativeResults.add(result);
         if (result.reportedModel) this.store.updateAgent(current.id, { reportedModel: result.reportedModel });
         this.store.updateAgent(current.id, { status: remaining ? "working" : "idle", providerConversationId: result.conversationId });
-        if (result.usage) this.recordUsage(current.provider, result.usage);
+        if (result.usage) this.recordUsage(current.id, current.provider, result.turnId, result.usage);
         this.plansByProvider[current.provider] = structuredClone(result.plan);
+        if (result.plan.available) { try { this.store.savePlan(current.provider, result.plan); } catch { /* a failed save only loses the plan across a restart */ } }
         completedResult = true;
         shouldCheckPendingModel = true;
         try { this.onTurn?.(current, result); }
@@ -1491,7 +1495,13 @@ export class NemoRunner {
     }
   }
 
-  private recordUsage(provider: Provider, usage: TokenUsage): void {
+  /** Persists one turn's usage and adds it to the in-memory totals; a repeated provider turn id is counted once. */
+  private recordUsage(agentId: string, provider: Provider, turnId: string, usage: TokenUsage): void {
+    // Without a turn id the row cannot be deduplicated, so the turn counts for this run only.
+    if (turnId) {
+      try { if (!this.store.recordUsage(agentId, provider, turnId, usage)) return; }
+      catch { /* a failed write still counts the turn for this run */ }
+    }
     const prior = this.usageByProvider[provider];
     this.usageByProvider[provider] = prior ? {
       input: prior.input + usage.input, output: prior.output + usage.output,

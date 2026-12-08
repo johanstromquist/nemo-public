@@ -64,7 +64,7 @@ test("dashboard state diffs contain only changed fields", () => {
   assert.deepEqual(diffDashboardState(baseline, updated), { counts: updated.counts });
 });
 
-test("dashboard state combines registry data with ephemeral usage and plan status", async () => {
+test("dashboard state combines registry data with usage and plan status supplied by the runner", async () => {
   const root = await mkdtemp(path.join(os.tmpdir(), "nemo-dashboard-state-"));
   const store = new AgentStore(path.join(root, "nemo.sqlite"));
   try {

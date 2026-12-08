@@ -4,7 +4,7 @@ import type Database from "better-sqlite3";
 const DatabaseRuntime = loadBetterSqlite(() => createRequire(import.meta.url)("better-sqlite3") as typeof Database);
 import { mkdirSync } from "node:fs";
 import path from "node:path";
-import type { AgentRecord, AgentRole, ArtifactRecord, ChatAttachmentInput, ChatAttachmentSummary, ConversationNotice, NativeMessageLocator, NativeSessionReference, Provider, RoleDefinition, RoleKind, ScheduledPromptRecord, TeamRecord } from "./types.js";
+import type { AgentRecord, AgentRole, ArtifactRecord, ChatAttachmentInput, ChatAttachmentSummary, ConversationNotice, NativeMessageLocator, NativeSessionReference, Provider, ProviderPlanStatus, RoleDefinition, RoleKind, ScheduledPromptRecord, TeamRecord, TokenUsage } from "./types.js";
 import { canAssignRoleToAgent, effortForRole, modelForRole } from "./roles.js";
 import { RUNTIME_PROVIDER_IDS } from "./provider/metadata.js";
 import { initializeStoreSchema } from "./store-schema.js";
@@ -204,6 +204,46 @@ export class AgentStore {
     if (result.changes === 0) throw new DuplicateTeamNameError();
     this.publish();
     return { id, name: trimmedName, leadId: null };
+  }
+
+  /**
+   * Records one completed turn's token counts. A repeated (provider, turn id) pair is ignored, so a replayed
+   * completion never counts twice. Returns true only when a new row was written.
+   */
+  recordUsage(agentId: string, provider: Provider, turnId: string, usage: TokenUsage): boolean {
+    const info = this.db.prepare(`INSERT OR IGNORE INTO usage (agent_id, provider, turn_id, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens)
+      VALUES (?, ?, ?, ?, ?, ?, ?)`).run(agentId, provider, turnId, usage.input, usage.output, usage.cacheRead, usage.cacheWrite);
+    return info.changes > 0;
+  }
+
+  /** Sums every stored turn per provider since the data directory was created; a provider with no rows is omitted. */
+  getUsageTotals(): Partial<Record<Provider, TokenUsage>> {
+    const rows = this.db.prepare(`SELECT provider, SUM(input_tokens) AS input, SUM(output_tokens) AS output,
+      SUM(cache_read_tokens) AS cacheRead, SUM(cache_write_tokens) AS cacheWrite FROM usage GROUP BY provider`).all() as
+      { provider: Provider; input: number; output: number; cacheRead: number; cacheWrite: number }[];
+    const totals: Partial<Record<Provider, TokenUsage>> = {};
+    for (const row of rows) if (RUNTIME_PROVIDER_IDS.includes(row.provider)) totals[row.provider] = { input: row.input, output: row.output, cacheRead: row.cacheRead, cacheWrite: row.cacheWrite };
+    return totals;
+  }
+
+  /** Saves the latest turn-reported plan status for a provider (one row per provider, replaced each time). */
+  savePlan(provider: Provider, plan: ProviderPlanStatus): void {
+    this.db.prepare(`INSERT INTO provider_plans (provider, plan_json, updated_at) VALUES (?, ?, CURRENT_TIMESTAMP)
+      ON CONFLICT(provider) DO UPDATE SET plan_json = excluded.plan_json, updated_at = excluded.updated_at`).run(provider, JSON.stringify(plan));
+  }
+
+  /** Reads the saved plans; a row that does not parse as an object with a windows array is skipped. */
+  getPlans(): Partial<Record<Provider, ProviderPlanStatus>> {
+    const rows = this.db.prepare("SELECT provider, plan_json FROM provider_plans").all() as { provider: Provider; plan_json: string }[];
+    const plans: Partial<Record<Provider, ProviderPlanStatus>> = {};
+    for (const row of rows) {
+      if (!RUNTIME_PROVIDER_IDS.includes(row.provider)) continue;
+      try {
+        const parsed = JSON.parse(row.plan_json) as ProviderPlanStatus;
+        if (parsed && typeof parsed === "object" && Array.isArray(parsed.windows)) plans[row.provider] = parsed;
+      } catch { /* a corrupt row reads as no saved plan */ }
+    }
+    return plans;
   }
 
   listRoleDefinitions(): RoleDefinition[] {
