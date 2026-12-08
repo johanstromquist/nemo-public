@@ -98,6 +98,10 @@ export class NemoRunner {
   private readonly seatHealth = new Map<string, SeatHealth>();
   private healthStartup: Promise<void> = Promise.resolve();
   private healthPending = false;
+  /** Monotonic tick for ordering health checks against successful turns. */
+  private healthTick = 0;
+  /** Tick at which each seat last completed a successful turn; a warning from a check that started earlier is stale. */
+  private readonly lastHealthyTick = new Map<string, number>();
   /** ISO time this process finished starting; the restart card on Nemo Control's conversation is built from it. */
   private restartedAt: string | null = null;
   /** Names of the seats that were working when this process started; shown on the restart card. */
@@ -312,9 +316,12 @@ export class NemoRunner {
   private async checkSeat(agentId: string): Promise<void> {
     const agent = this.store.getAgent(agentId);
     if (!this.healthChecks || !agent || agent.status === "finished") return;
+    const startedTick = ++this.healthTick;
     try {
       const health = await checkSeatHealth(agent, this.healthChecks);
       if (this.closing) return;
+      // A turn that succeeded after this check started proves the seat works, so a slower warning must not put the stale warning back.
+      if (health.status === "warn" && (this.lastHealthyTick.get(agentId) ?? 0) > startedTick) return;
       this.seatHealth.set(agentId, health);
       this.store.notifyChanged();
     } catch { /* the check is advisory; a failure to run it leaves the previous result */ }
@@ -322,6 +329,7 @@ export class NemoRunner {
 
   /** A successful turn proves the seat works, so a standing warning is cleared without re-checking. */
   private markSeatHealthy(agentId: string): void {
+    this.lastHealthyTick.set(agentId, ++this.healthTick);
     if (this.seatHealth.get(agentId)?.status !== "warn") return;
     this.seatHealth.set(agentId, { status: "ok", reasons: [], checkedAt: new Date().toISOString() });
     this.store.notifyChanged();

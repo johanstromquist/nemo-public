@@ -229,6 +229,24 @@ test("start-up health checks run in parallel, make no provider call, and reach t
   } finally { await ctx.close(); }
 });
 
+test("a slow health check that started before a successful turn cannot put a stale warning back", async () => {
+  let release!: () => void; const gate = new Promise<void>(resolve => { release = resolve; });
+  let slow = false;
+  const ctx = await restartedRunner({ checks: { ...goodChecks(), transcriptFound: async agent => { if (agent.id !== "worker" || !slow) return true; await gate; return false; } } });
+  try {
+    await ctx.runner.whenSeatHealthChecked();
+    assert.equal(ctx.runner.dashboardHealth.worker?.status, "ok");
+    // Start a check that will resolve with a warning, then complete a successful turn while it is still running.
+    slow = true;
+    ctx.codex.failOpen = true;
+    await assert.rejects(ctx.runner.talkToAgent("worker", "fail"), /session open failed/);
+    ctx.codex.failOpen = false;
+    await ctx.runner.talkToAgent("worker", "succeed"); await settle();
+    release(); await settle();
+    assert.equal(ctx.runner.dashboardHealth.worker?.status, "ok", "the older warning was dropped");
+  } finally { await ctx.close(); }
+});
+
 test("a failed resume re-runs the seat's health check", async () => {
   let transcript = false;
   const ctx = await restartedRunner({ checks: { ...goodChecks(), transcriptFound: async agent => agent.id !== "worker" || transcript } });
