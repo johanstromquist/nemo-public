@@ -277,13 +277,13 @@ export class RemoteAccessAudit {
 
 export function isDesktopOnlyRoute(method: string, pathname: string): boolean {
   const verb = method.toUpperCase();
-  // Only the owner-filtered pending-pairing list and these exact POST routes are available to paired sessions; other administration stays desktop-only.
+  // Only the owner-filtered pending-pairing list and these exact POST routes are available to paired sessions; other administration, including the seat team, name and history menu actions, stays desktop-only.
   if (verb === "GET" && pathname === "/api/remote/pair/pending") return false;
   if (verb === "POST" && ["/api/remote/pair/start", "/api/remote/pair/approve/challenge", "/api/remote/pair/approve"].includes(pathname)) return false;
   return /^\/api\/remote(?:\/|$)/.test(pathname) || (verb === "POST" && (/^\/api\/setup\/(?:finish|project-root|codex-login)$/.test(pathname)
-    || /^\/api\/pick-folder$/.test(pathname) || /^\/api\/settings\/(?:accent|effort-cap)$/.test(pathname) || /^\/api\/agents\/[^/]+\/workspace$/.test(pathname)
-    // Startup-turn defaults decide which seats spend a model turn at every restart, so only the desktop may change them.
-    || /^\/api\/agents\/[^/]+\/startup-turn$/.test(pathname) || /^\/api\/roles\/[^/]+\/startup-turn$/.test(pathname)));
+    || /^\/api\/pick-folder$/.test(pathname) || /^\/api\/settings\/(?:accent|effort-cap)$/.test(pathname)
+    || /^\/api\/agents\/[^/]+\/(?:workspace|team|name|archive-history|startup-turn)$/.test(pathname)
+    || /^\/api\/roles\/[^/]+\/startup-turn$/.test(pathname) || /^\/api\/teams\/[^/]+\/lead$/.test(pathname)));
 }
 
 function decodeSessionToken(value: string | undefined): Buffer {

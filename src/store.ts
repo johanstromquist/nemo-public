@@ -27,6 +27,16 @@ export class DuplicateAgentNameError extends Error {
   }
 }
 
+/** Longest seat name accepted by rename; matches the limit on creating a seat from the dashboard. */
+export const MAX_AGENT_NAME_LENGTH = 200;
+
+/** Signals that a seat name is empty or longer than {@link MAX_AGENT_NAME_LENGTH}. */
+export class AgentNameInvalidError extends Error {
+  constructor() {
+    super(`Name must be 1-${MAX_AGENT_NAME_LENGTH} characters.`);
+  }
+}
+
 /** Internal store record retaining the private path used to serve an artefact. */
 export interface StoredArtifact extends ArtifactRecord { storagePath: string; }
 type AgentCreateInput = Omit<AgentRecord, "status" | "finishedReason" | "parentId" | "assignedRole" | "model" | "reportedModel" | "modelOverride">
@@ -901,6 +911,28 @@ export class AgentStore {
     })();
     this.publish(id);
     return saved;
+  }
+
+  /** Stores a new display name, trimmed and unique across seats; the seat id, history and message cards are unchanged. */
+  renameAgent(id: string, name: string): AgentRecord {
+    const next = name.trim();
+    if (!next || next.length > MAX_AGENT_NAME_LENGTH) throw new AgentNameInvalidError();
+    if (!this.getAgent(id)) throw new Error("Nemo agent was not found.");
+    // The unique index decides duplicates, as it does when a seat is created.
+    const result = this.db.prepare("UPDATE agents SET name = ? WHERE id = ? AND NOT EXISTS (SELECT 1 FROM agents WHERE name = ? AND id <> ?)").run(next, id, next, id);
+    if (result.changes === 0) throw new DuplicateAgentNameError();
+    this.publish(id);
+    return this.getAgent(id)!;
+  }
+
+  /** Moves a non-master seat between teams (or out of all teams); shared by the MCP tool and the dashboard. */
+  moveAgentToTeam(targetId: string, teamId: string | null): AgentRecord {
+    const target = this.getAgent(targetId);
+    if (!target) throw new Error("Nemo agent was not found.");
+    if (target.role === "master") throw new Error("The master cannot be moved between teams.");
+    if (target.teamId && this.getTeam(target.teamId)?.leadId === target.id) throw new Error("Set another team lead before moving the current lead.");
+    if (teamId && !this.getTeam(teamId)) throw new Error("Team was not found.");
+    return this.setAgentTeam(targetId, teamId);
   }
 
   setAgentTeam(id: string, teamId: string | null): AgentRecord {

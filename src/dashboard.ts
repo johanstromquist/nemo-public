@@ -1,4 +1,4 @@
-import { DuplicateAgentNameError, DuplicateTeamNameError } from "./store.js";
+import { AgentNameInvalidError, DuplicateAgentNameError, DuplicateTeamNameError } from "./store.js";
 import { canAssignRoleToAgent, defaultProviderForRole, modelForRole, resolveSpawnRole } from "./roles.js";
 import { randomBytes } from "node:crypto";
 import { createReadStream } from "node:fs";
@@ -723,6 +723,39 @@ export class NemoDashboard {
           const entry = await this.runner.talkToAgent(agentId, body.text, attachmentIds as string[]);
           this.json(response, 202, { entry }); return;
         }
+        // Seat and team menu actions. They sit inside this POST block, so the same-origin session check above has already passed,
+        // and they are desktop-only (isDesktopOnlyRoute) so a paired remote session cannot reach them.
+        // POST /api/agents/:id/team, /name, /archive-history and POST /api/teams/:id/lead reuse the MCP tools' store and runner rules.
+        const seatAction = /^\/api\/agents\/([^/]+)\/(team|name|archive-history)$/.exec(url.pathname);
+        const teamLead = /^\/api\/teams\/([^/]+)\/lead$/.exec(url.pathname);
+        if (seatAction || teamLead) {
+          const id = decodeURIComponent((seatAction ?? teamLead)![1]!);
+          const store = this.runner.store;
+          if (seatAction && !store.getAgent(id)) { this.fail(response, 404, "Nemo agent was not found."); return; }
+          // Rule violations (master move, lead move, unknown team) surface as 409; the typed errors keep their own status below.
+          const rule = async <T>(work: () => T | Promise<T>): Promise<T> => {
+            try { return await work(); } catch (error) {
+              if (error instanceof DuplicateAgentNameError || error instanceof AgentNameInvalidError || error instanceof AgentStoppedError) throw error;
+              throw new DashboardClientError(409, error instanceof Error ? error.message : "Action is not allowed.");
+            }
+          };
+          if (teamLead) {
+            if (typeof body.agentId !== "string") { this.fail(response, 400, "Choose a team member."); return; }
+            this.json(response, 200, await rule(() => store.setTeamLeadRole(id, body.agentId as string))); return;
+          }
+          const action = seatAction![2];
+          if (action === "team") {
+            if (body.teamId !== null && typeof body.teamId !== "string") { this.fail(response, 400, "Choose a team or no team."); return; }
+            this.json(response, 200, await rule(() => store.moveAgentToTeam(id, body.teamId as string | null))); return;
+          }
+          if (action === "name") {
+            if (typeof body.name !== "string") { this.fail(response, 400, "Name must be text."); return; }
+            this.json(response, 200, await rule(() => store.renameAgent(id, body.name as string))); return;
+          }
+          const master = store.getMaster();
+          if (!master) { this.fail(response, 409, "Nemo Control is unavailable."); return; }
+          this.json(response, 200, await rule(() => this.runner.archiveAgentHistory(master.id, id))); return;
+        }
         // POST /api/agents/:id/stop stops and decommissions the agent while retaining its conversation.
         const stop = /^\/api\/agents\/([^/]+)\/stop$/.exec(url.pathname);
         if (stop) {
@@ -758,6 +791,10 @@ export class NemoDashboard {
       if (response.headersSent) { response.destroy(error instanceof Error ? error : undefined); return; }
       if (error instanceof AgentStoppedError) {
         this.fail(response, 409, "This agent is stopped and cannot receive messages.");
+        return;
+      }
+      if (error instanceof AgentNameInvalidError) {
+        this.fail(response, 400, error.message);
         return;
       }
       if (error instanceof DuplicateAgentNameError || error instanceof DuplicateTeamNameError) {

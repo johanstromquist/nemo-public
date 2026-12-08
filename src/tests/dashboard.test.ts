@@ -8,6 +8,7 @@ import test from "node:test";
 import Database from "better-sqlite3";
 import type { DashboardState } from "../dashboard-state.js";
 import { NemoDashboard } from "../dashboard.js";
+import { isDesktopOnlyRoute } from "../remote-access.js";
 import { publishWorkspaceArtifact } from "../artifacts.js";
 import { NemoRunner } from "../runner.js";
 import { CodexGuardUnavailableError } from "../provider/codex-project-guard.js";
@@ -1374,6 +1375,133 @@ test("decommission hides a seat from the dashboard and an authorized agent can r
     await runner.close();
     await rm(root, { recursive: true, force: true });
   }
+});
+
+test("seat and team menu routes: every route needs the dashboard session, refuses a foreign origin and changes nothing without both", async () => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "nemo-menu-security-"));
+  const runner = new NemoRunner({ dataDirectory: root, runtimes: { antigravity: fakeRuntime("antigravity"), claude: fakeRuntime("claude") } });
+  const dashboard = new NemoDashboard(runner, 0);
+  try {
+    await runner.start(); await dashboard.start();
+    const store = runner.store;
+    store.createAgent({ id: "control", name: "Nemo Control", provider: "claude", role: "master", teamId: null, workspace: root, providerConversationId: "c0", permissionProfile: "command" });
+    const team = store.createTeam("demo", "Demo"); const other = store.createTeam("other", "Other");
+    store.createTeamLead({ id: "lead", name: "Lead", provider: "claude", role: "lead", teamId: team.id, workspace: root, providerConversationId: "c1", permissionProfile: "command" });
+    store.createAgent({ id: "w", name: "Worker", provider: "claude", role: "worker", teamId: team.id, workspace: root, providerConversationId: "c2", permissionProfile: "command" });
+    store.createAgent({ id: "w2", name: "Worker Two", provider: "claude", role: "worker", teamId: team.id, workspace: root, providerConversationId: "c3", permissionProfile: "command" });
+    // The fake runtime has no native transcript to rotate, so count the calls that reach the runner instead of rotating anything.
+    let archives = 0;
+    runner.archiveAgentHistory = async () => { archives++; return { rotated: false, archivedBytes: 0, retainedBytes: 0 }; };
+    const token = /<meta name="nemo-session" content="([^"]+)">/.exec(await (await fetch(dashboard.url)).text())?.[1]!;
+    const origin = new URL(dashboard.url).origin;
+    const send = (route: string, body: string, headers: Record<string, string>) => fetch(new URL(route, dashboard.url), { method: "POST", body, headers: { "Content-Type": "application/json", ...headers } });
+
+    // Add a row here for every new POST route that acts on a seat or team; the loop below is the security contract for all of them.
+    const routes: Array<{ name: string; route: string; body: unknown; observe: () => unknown }> = [
+      { name: "move to team", route: "api/agents/w2/team", body: { teamId: other.id }, observe: () => store.getAgent("w2")?.teamId },
+      { name: "rename", route: "api/agents/w/name", body: { name: "Renamed" }, observe: () => store.getAgent("w")?.name },
+      { name: "set team lead", route: `api/teams/${team.id}/lead`, body: { agentId: "w" }, observe: () => `${store.getTeam(team.id)?.leadId}/${store.getAgent("lead")?.role}` },
+      { name: "archive history", route: "api/agents/w/archive-history", body: {}, observe: () => archives },
+    ];
+    for (const { name, route, body, observe } of routes) {
+      const before = observe();
+      const json = JSON.stringify(body);
+      const rejected: Array<[string, Record<string, string>]> = [
+        ["no session header", { Origin: origin }],
+        ["wrong session token", { Origin: origin, "X-Nemo-Session": "not-the-token" }],
+        ["wrong origin", { Origin: "http://evil.example", "X-Nemo-Session": token }],
+        ["no origin", { "X-Nemo-Session": token }],
+        ["origin of another local port", { Origin: "http://127.0.0.1:1", "X-Nemo-Session": token }],
+      ];
+      for (const [label, headers] of rejected) {
+        const response = await send(route, json, headers);
+        assert.equal(response.status, 403, `${name}: ${label}`);
+        assert.deepEqual(observe(), before, `${name}: ${label} must not change anything`);
+      }
+      // The guard runs before the body is read, so even an unparsable body from an unauthorized caller is a 403, not a 400.
+      assert.equal((await send(route, "{not json", { Origin: origin })).status, 403, `${name}: unauthorized garbage body`);
+      const accepted = await send(route, json, { Origin: origin, "X-Nemo-Session": token });
+      assert.equal(accepted.status, 200, `${name}: correct request`);
+      assert.notDeepEqual(observe(), before, `${name}: correct request must act`);
+    }
+
+    // A route added later that falls under the same prefixes is still gated: unauthorized requests get 403, never a routed 404 or 200.
+    for (const route of ["api/agents/w/some-future-action", "api/teams/demo/some-future-action"]) {
+      assert.equal((await send(route, "{}", { Origin: origin })).status, 403, route);
+    }
+    assert.equal((await send("api/agents/w/resurrect", "{}", { Origin: origin, "X-Nemo-Session": token })).status, 404, "resurrect is not a dashboard route");
+  } finally { await dashboard.close(); await runner.close(); await rm(root, { recursive: true, force: true }); }
+});
+
+test("seat and team menu routes are desktop-only, so a paired remote session cannot reach them", () => {
+  const menuRoutes = ["/api/agents/w/team", "/api/agents/w/name", "/api/agents/w/archive-history", "/api/teams/demo/lead"];
+  for (const route of menuRoutes) {
+    assert.equal(isDesktopOnlyRoute("POST", route), true, route);
+    assert.equal(isDesktopOnlyRoute("post", route), true, `${route} (method case)`);
+  }
+  // Control: ordinary seat routes stay available to paired sessions, so the check above is not a blanket rule.
+  assert.equal(isDesktopOnlyRoute("POST", "/api/agents/w/talk"), false);
+  assert.equal(isDesktopOnlyRoute("POST", "/api/agents/w/stop"), false);
+});
+
+test("seat and team menu routes validate their input and reuse the store rules", async () => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "nemo-menu-routes-"));
+  const runner = new NemoRunner({ dataDirectory: root, runtimes: { antigravity: fakeRuntime("antigravity"), claude: fakeRuntime("claude") } });
+  const dashboard = new NemoDashboard(runner, 0);
+  try {
+    await runner.start(); await dashboard.start();
+    const store = runner.store;
+    const master = store.createAgent({ id: "control", name: "Nemo Control", provider: "claude", role: "master", teamId: null, workspace: root, providerConversationId: "c0", permissionProfile: "command" });
+    const team = store.createTeam("demo", "Demo"); const other = store.createTeam("other", "Other");
+    const lead = store.createTeamLead({ id: "lead", name: "Lead", provider: "claude", role: "lead", teamId: team.id, workspace: root, providerConversationId: "c1", permissionProfile: "command" });
+    const worker = store.createAgent({ id: "w", name: "Worker", provider: "claude", role: "worker", teamId: team.id, workspace: root, providerConversationId: "c2", permissionProfile: "command" });
+    const token = /<meta name="nemo-session" content="([^"]+)">/.exec(await (await fetch(dashboard.url)).text())?.[1]!;
+    const post = async (route: string, body: unknown) => {
+      const response = await fetch(new URL(route, dashboard.url), { method: "POST", body: JSON.stringify(body),
+        headers: { "Content-Type": "application/json", Origin: new URL(dashboard.url).origin, "X-Nemo-Session": token } });
+      return { status: response.status, body: await response.json() as Record<string, unknown> };
+    };
+    // Move to team
+    assert.equal((await post(`api/agents/${worker.id}/team`, { teamId: other.id })).status, 200);
+    assert.equal(store.getAgent(worker.id)?.teamId, other.id);
+    assert.equal((await post(`api/agents/${worker.id}/team`, { teamId: null })).status, 200);
+    assert.equal(store.getAgent(worker.id)?.teamId, null);
+    assert.equal((await post(`api/agents/${worker.id}/team`, { teamId: "missing" })).status, 409);
+    assert.equal((await post(`api/agents/${worker.id}/team`, {})).status, 400);
+    assert.equal((await post(`api/agents/${lead.id}/team`, { teamId: null })).status, 409, "the team lead cannot be moved away");
+    assert.equal((await post(`api/agents/${master.id}/team`, { teamId: team.id })).status, 409, "the master cannot be moved");
+    assert.equal((await post("api/agents/nobody/team", { teamId: null })).status, 404);
+    assert.equal((await post(`api/agents/${worker.id}/team`, { teamId: team.id })).status, 200);
+    // Set team lead: the previous lead becomes a worker.
+    assert.equal((await post(`api/teams/${team.id}/lead`, {})).status, 400);
+    assert.equal((await post(`api/teams/${team.id}/lead`, { agentId: master.id })).status, 409);
+    assert.equal((await post(`api/teams/${other.id}/lead`, { agentId: worker.id })).status, 409, "the new lead must belong to the team");
+    assert.equal((await post(`api/teams/${team.id}/lead`, { agentId: worker.id })).status, 200);
+    assert.equal(store.getTeam(team.id)?.leadId, worker.id);
+    assert.equal(store.getAgent(lead.id)?.role, "worker");
+    // Rename
+    assert.equal((await post(`api/agents/${lead.id}/name`, { name: "  Renamed  " })).status, 200);
+    assert.equal(store.getAgent(lead.id)?.name, "Renamed");
+    const duplicate = await post(`api/agents/${lead.id}/name`, { name: "Worker" });
+    assert.equal(duplicate.status, 409); assert.equal(duplicate.body.error, "A seat with that name already exists.");
+    assert.equal((await post(`api/agents/${lead.id}/name`, { name: "   " })).status, 400);
+    assert.equal((await post(`api/agents/${lead.id}/name`, { name: "x".repeat(201) })).status, 400);
+    assert.equal((await post(`api/agents/${lead.id}/name`, { name: 7 })).status, 400);
+    assert.equal((await post("api/agents/nobody/name", { name: "Nobody" })).status, 404);
+    assert.equal(store.getAgent(lead.id)?.name, "Renamed");
+    // The renamed seat still resolves by id in the dashboard state that names message cards.
+    const state = await (await fetch(new URL("api/state", dashboard.url))).json() as DashboardState;
+    assert.equal(state.agents.find(agent => agent.id === lead.id)?.name, "Renamed");
+    // Archive history: Nemo Control cannot archive itself; another seat is accepted.
+    assert.equal((await post(`api/agents/${master.id}/archive-history`, {})).status, 409);
+    // The fake runtime has no transcript, so the runner's own refusal comes back as a 409; a stub then proves the call is made for Nemo Control.
+    assert.equal((await post(`api/agents/${worker.id}/archive-history`, {})).status, 409);
+    const calls: string[][] = [];
+    runner.archiveAgentHistory = async (callerId, agentId) => { calls.push([callerId, agentId]); return { rotated: false, archivedBytes: 0, retainedBytes: 0 }; };
+    assert.equal((await post(`api/agents/${worker.id}/archive-history`, {})).status, 200);
+    assert.deepEqual(calls, [[master.id, worker.id]]);
+    assert.equal((await post("api/agents/nobody/archive-history", {})).status, 404);
+  } finally { await dashboard.close(); await runner.close(); await rm(root, { recursive: true, force: true }); }
 });
 
 function fakeRuntime(provider: Provider, onRun?: (options: TurnOptions) => void): RuntimeAdapter {
