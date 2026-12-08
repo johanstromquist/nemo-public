@@ -3,6 +3,7 @@ import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js"
 import { z } from "zod";
 import { readFile } from "node:fs/promises";
 import { callLocalService } from "./ipc.js";
+import { MAX_SCHEDULED_PROMPTS_PER_CREATOR, MIN_SCHEDULE_INTERVAL_SECONDS } from "./supervision/scheduled-prompts.js";
 
 const args = process.argv.slice(2);
 function value(name: string): string {
@@ -46,7 +47,7 @@ server.tool("send_message", "Send a direct message to a permitted agent through 
   { recipientId: z.string(), text: z.string(), expectsResult: z.boolean().optional() }, { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false }, async ({ recipientId, text, expectsResult }) => {
   return serviceResponse(() => callLocalService(endpoint, token, agentId, "send_message", { recipientId, text, expectsResult }));
 });
-server.tool("schedule_prompt", "Schedule one prompt for a permitted agent. Provide exactly one delaySeconds or intervalSeconds, each from 1 second to one year; delivery is checked on the 30-second supervision sweep. When targetAgentId is omitted, the calling agent is targeted. Only command-enabled agents may schedule prompts.",
+server.tool("schedule_prompt", `Schedule one prompt for a permitted agent. Provide exactly one delaySeconds or intervalSeconds: delaySeconds from 1 second and intervalSeconds from ${MIN_SCHEDULE_INTERVAL_SECONDS} seconds, each up to one year. An agent may have at most ${MAX_SCHEDULED_PROMPTS_PER_CREATOR} enabled scheduled prompts. A busy target defers delivery: a recurring prompt skips that run and waits one full interval, and a one-shot retries on the next sweep. Delivery is checked on the 30-second supervision sweep. When targetAgentId is omitted, the calling agent is targeted. Only command-enabled agents may schedule prompts.`,
   { prompt: z.string().min(1), delaySeconds: z.number().int().positive().max(31_536_000).optional(), intervalSeconds: z.number().int().positive().max(31_536_000).optional(), targetAgentId: z.string().min(1).optional() },
   { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false }, async params => {
     return serviceResponse(() => callLocalService(endpoint, token, agentId, "schedule_prompt", params));

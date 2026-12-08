@@ -1,5 +1,6 @@
 import type Database from "better-sqlite3";
 import type { RoleDefinition } from "./types.js";
+import { MIN_SCHEDULE_INTERVAL_SECONDS } from "./supervision/scheduled-prompts.js";
 
 const builtinRoles: RoleDefinition[] = [
   { key: "nemo-control", name: "Nemo Control", kind: "nemo-control", claudeModel: "", codexModel: "", instructions: "" },
@@ -189,6 +190,11 @@ export function initializeStoreSchema(db: Database.Database): void {
     );
     CREATE INDEX IF NOT EXISTS chat_attachments_message_idx ON chat_attachments(agent_id, client_message_id, created_at, id);
   `);
+  const promptColumns = db.prepare("PRAGMA table_info(scheduled_prompts)").all() as Array<{ name: string }>;
+  if (!promptColumns.some(column => column.name === "disabled_reason")) db.exec("ALTER TABLE scheduled_prompts ADD COLUMN disabled_reason TEXT");
+  // Saved intervals shorter than the minimum are raised, not deleted, so existing schedules keep running at the allowed rate.
+  db.prepare("UPDATE scheduled_prompts SET interval_ms = ? WHERE schedule_kind = 'interval' AND interval_ms < ?")
+    .run(MIN_SCHEDULE_INTERVAL_SECONDS * 1000, MIN_SCHEDULE_INTERVAL_SECONDS * 1000);
   const agentColumns = db.prepare("PRAGMA table_info(agents)").all() as Array<{ name: string }>;
   // Role and team now determine supervision, so the old overrides have no callers.
   if (agentColumns.some(column => column.name === "parent_id")) db.exec("ALTER TABLE agents DROP COLUMN parent_id");

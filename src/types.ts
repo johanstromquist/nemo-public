@@ -62,6 +62,8 @@ export interface ScheduledPromptRecord {
   lastError: string | null;
   consecutiveFailures: number;
   createdAt: number;
+  /** Why the prompt was disabled by Nemo (for example its creator or target was stopped); null when it is enabled or was cancelled by its owner. */
+  disabledReason: string | null;
 }
 /** Durable, body-free lookup state for resolving one delivery in its recipient's native history. */
 export interface NativeMessageLocator {
