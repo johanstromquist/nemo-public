@@ -1,6 +1,6 @@
 import type { RemoteIngressHandle } from "../remote-access.js";
 
-export type PluginStatus = { state: "disabled" | "starting" | "connected" | "error"; detail?: string };
+export type PluginStatus = { state: "disabled" | "starting" | "reconnecting" | "connected" | "error"; detail?: string };
 
 /** Supplies a first-party plugin with its isolated config namespace and core-owned capabilities. */
 export interface NemoPluginContext {
