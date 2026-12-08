@@ -260,6 +260,13 @@ export function initializeStoreSchema(db: Database.Database): void {
   seedRoles();
   migrateUniqueAgentNames(db);
   widenProviderConstraints(db);
+  // Added after the provider-constraint rebuild, which copies these tables by an explicit column list.
+  const currentAgentColumns = db.prepare("PRAGMA table_info(agents)").all() as Array<{ name: string }>;
+  // The level an Auto-effort seat runs at; null means the model default. Meaningful only while the seat's effort mode is "auto".
+  if (!currentAgentColumns.some(column => column.name === "auto_effort")) db.exec("ALTER TABLE agents ADD COLUMN auto_effort TEXT");
+  const currentRoleColumns = db.prepare("PRAGMA table_info(role_definitions)").all() as Array<{ name: string }>;
+  // Maximum agent-selected effort for the role; empty means no role cap.
+  if (!currentRoleColumns.some(column => column.name === "effort_cap")) db.exec("ALTER TABLE role_definitions ADD COLUMN effort_cap TEXT NOT NULL DEFAULT ''");
 }
 
 function migrateUniqueAgentNames(db: Database.Database): void {
