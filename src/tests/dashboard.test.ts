@@ -1128,6 +1128,7 @@ test("dashboard serves state and requires same-origin session authorization for 
     assert.match(providerMetadataSource, /antigravity/);
     assert.doesNotMatch(providerMetadataSource, /node:/);
     assert.equal((await fetch(new URL("dashboard-model-options.js", dashboard.url))).status, 200);
+    assert.equal((await fetch(new URL("dashboard-context-menu.js", dashboard.url))).status, 200);
     const roles = await fetch(new URL("roles.js", dashboard.url));
     assert.equal(roles.status, 200);
     assert.equal(roles.headers.get("content-type"), "text/javascript; charset=utf-8");

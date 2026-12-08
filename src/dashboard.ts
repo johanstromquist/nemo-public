@@ -282,6 +282,11 @@ export class NemoDashboard {
         response.setHeader("Content-Type", "text/javascript; charset=utf-8");
         response.end(await readFile(path.join(here, "effort-levels.js"))); return;
       }
+      // Static module imported by the dashboard's tree context menu; no behaviour beyond serving the compiled file.
+      if (request.method === "GET" && url.pathname === "/dashboard-context-menu.js") {
+        response.setHeader("Content-Type", "text/javascript; charset=utf-8");
+        response.end(await readFile(path.join(here, "dashboard-context-menu.js"))); return;
+      }
       if (request.method === "GET" && url.pathname === "/composer-drafts.js") {
         response.setHeader("Content-Type", "text/javascript; charset=utf-8");
         response.end(await readFile(path.join(here, "composer-drafts.js"))); return;
