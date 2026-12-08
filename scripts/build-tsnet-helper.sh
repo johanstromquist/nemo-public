@@ -11,7 +11,7 @@ build_one() {
 	goarch=$2
 	name="nemo-tsnet-helper-$goos-$goarch"
 	if [ "$goos" = windows ]; then name="$name.exe"; fi
-	CGO_ENABLED=0 GOOS="$goos" GOARCH="$goarch" go build -trimpath -o "$output_dir/$name" ./cmd/nemo-tsnet-helper
+	CGO_ENABLED=0 GOOS="$goos" GOARCH="$goarch" go build -buildvcs=false -trimpath -ldflags="-s -w -buildid=" -o "$output_dir/$name" ./cmd/nemo-tsnet-helper
 }
 
 build_one darwin arm64
