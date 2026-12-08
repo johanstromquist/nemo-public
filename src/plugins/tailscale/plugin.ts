@@ -16,6 +16,7 @@ const EXPECTED_HELPER_SHA256: Readonly<Record<string, string>> = {
 };
 const DEFAULT_CONTROL_URL = "https://hs.praxisnow.cc";
 const DEFAULT_HUB_URL = "https://nemo.praxisnow.cc";
+const DEFAULT_RESTART_BACKOFF_MS = [1_000, 2_000, 4_000, 8_000, 16_000, 30_000] as const;
 
 export interface TailscalePluginOptions {
   helperPath?: string;
@@ -23,6 +24,9 @@ export interface TailscalePluginOptions {
   spawn?: typeof spawnOwned;
   verify?: typeof verifyBinarySha256;
   stop?: typeof stopProcessTree;
+  restartBackoffMs?: readonly number[];
+  setTimeout?: typeof globalThis.setTimeout;
+  clearTimeout?: typeof globalThis.clearTimeout;
 }
 interface TailscaleConfig { controlUrl: string; hubUrl: string; authKey?: string; installationId?: string; }
 
@@ -35,23 +39,49 @@ export function createTailscalePlugin(options: TailscalePluginOptions = {}): Nem
   let config: TailscaleConfig = { controlUrl: DEFAULT_CONTROL_URL, hubUrl: DEFAULT_HUB_URL };
   let pairing: DesktopPairing | undefined;
   let outputCarry = "";
+  let helperGeneration = 0;
+  let restartTimer: ReturnType<typeof setTimeout> | undefined;
+  let restartAttempt = 0;
 
   const stateDirectory = (): string => path.join(context!.dataDirectory, "plugins", "tailscale", "tsnet-state");
   const persistConfig = async (): Promise<void> => { await context!.config.namespace.write(config); };
 
+  const cancelRestart = (): void => {
+    if (restartTimer) (options.clearTimeout ?? clearTimeout)(restartTimer);
+    restartTimer = undefined;
+    restartAttempt = 0;
+  };
+
+  const queueRestart = (generation: number): void => {
+    if (generation !== helperGeneration || !context || !ingress || child || restartTimer) return;
+    const delays = options.restartBackoffMs?.length ? options.restartBackoffMs : DEFAULT_RESTART_BACKOFF_MS;
+    const delay = delays[Math.min(restartAttempt, delays.length - 1)];
+    restartAttempt = Math.min(restartAttempt + 1, delays.length - 1);
+    status = { state: "reconnecting" };
+    restartTimer = (options.setTimeout ?? setTimeout)(() => {
+      restartTimer = undefined;
+      if (generation !== helperGeneration || !context || !ingress || child) return;
+      void startHelper(true).catch(() => undefined);
+    }, delay);
+  };
+
   const stopHelper = async (): Promise<void> => {
+    cancelRestart();
+    helperGeneration++;
     const process = child;
+    child = undefined;
     if (!process) { status = { state: "disabled" }; return; }
     process.stdin?.end();
     try { await (options.stop ?? stopProcessTree)(process); }
     catch (error) { status = { state: "error", detail: "Tailscale helper shutdown could not be confirmed." }; throw error; }
-    if (child === process) child = undefined;
     status = { state: "disabled" };
   };
 
-  const startHelper = async (): Promise<void> => {
+  const startHelper = async (restarting = false): Promise<void> => {
     if (!context || !ingress || child) return;
-    status = { state: "starting" };
+    if (!restarting) cancelRestart();
+    const generation = ++helperGeneration;
+    status = { state: restarting ? "reconnecting" : "starting" };
     try {
       const stateDir = stateDirectory();
       await mkdir(stateDir, { recursive: true, mode: 0o700 });
@@ -62,26 +92,30 @@ export function createTailscalePlugin(options: TailscalePluginOptions = {}): Nem
       if (!expected) throw new Error("No verified Tailscale helper is available for this platform.");
       const executable = options.helperPath ?? defaultHelperPath(key);
       await (options.verify ?? verifyBinarySha256)(executable, expected);
+      if (generation !== helperGeneration || !context || !ingress) return;
       const minimalEnv: NodeJS.ProcessEnv = process.platform === "win32"
         ? { SYSTEMROOT: process.env.SYSTEMROOT ?? process.env.SystemRoot ?? "C:\\Windows", WINDIR: process.env.WINDIR ?? process.env.SystemRoot ?? "C:\\Windows" }
         : { HOME: path.dirname(context.dataDirectory) };
       const owned = (options.spawn ?? spawnOwned)({ executable, args: [], cwd: context.dataDirectory, env: minimalEnv });
       child = owned;
       outputCarry = "";
+      const isCurrent = (): boolean => generation === helperGeneration && child === owned;
       owned.stdout?.setEncoding("utf8");
       owned.stderr?.resume(); // Provider diagnostics may contain credentials, so they are intentionally discarded.
-      owned.stdout?.on("data", chunk => consumeStatusLines(String(chunk)));
-      owned.once("error", () => { if (child === owned) { status = { state: "error", detail: "Tailscale helper could not start." }; } });
-      owned.once("exit", code => { if (child === owned) { child = undefined; status = code === 0 ? { state: "disabled" } : { state: "error", detail: "Tailscale helper exited unexpectedly." }; } });
+      owned.stdout?.on("data", chunk => { if (isCurrent()) consumeStatusLines(String(chunk), restarting); });
+      owned.once("error", () => { if (isCurrent()) { child = undefined; queueRestart(generation); } });
+      owned.once("exit", () => { if (isCurrent()) { child = undefined; queueRestart(generation); } });
       const startup = { controlUrl: config.controlUrl, hostname: safeHostname(os.hostname()), stateDir,
         ...(config.authKey ? { authKey: config.authKey } : {}), bridgeUrl: ingress.url, bridgeToken: ingress.bridgeToken,
         allowedPeerTags: ["tag:nemo-hub"] };
       if (!owned.stdin?.write(`${JSON.stringify(startup)}\n`)) await new Promise<void>(resolve => owned.stdin?.once("drain", resolve));
     } catch (error) {
+      if (generation !== helperGeneration) return;
       if (child) {
         const spawned = child;
+        child = undefined;
+        helperGeneration++;
         try { spawned.stdin?.end(); await (options.stop ?? stopProcessTree)(spawned); } catch { /* report the original launch failure */ }
-        if (child === spawned) child = undefined;
       }
       status = { state: "error", detail: error instanceof Error ? error.message : "Tailscale helper failed to start." };
       throw error;
@@ -165,7 +199,7 @@ export function createTailscalePlugin(options: TailscalePluginOptions = {}): Nem
     },
   };
 
-  function consumeStatusLines(chunk: string): void {
+  function consumeStatusLines(chunk: string, restarting: boolean): void {
     outputCarry += chunk;
     if (outputCarry.length > 32_768) { outputCarry = ""; status = { state: "error", detail: "Tailscale helper status exceeded its limit." }; return; }
     const lines = outputCarry.split("\n"); outputCarry = lines.pop() ?? "";
@@ -173,7 +207,8 @@ export function createTailscalePlugin(options: TailscalePluginOptions = {}): Nem
       try {
         const event = JSON.parse(line) as { type?: string; state?: string; error?: string };
         if (event.type !== "status") continue;
-        if (event.state === "starting" || event.state === "connected") status = { state: event.state };
+        if (event.state === "starting") status = { state: restarting ? "reconnecting" : "starting" };
+        else if (event.state === "connected") { restartAttempt = 0; status = { state: "connected" }; }
         else if (event.state === "error") status = { state: "error", detail: event.error ?? "Tailscale helper reported an error." };
       } catch { status = { state: "error", detail: "Tailscale helper returned invalid status." }; }
     }
