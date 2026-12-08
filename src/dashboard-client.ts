@@ -566,6 +566,9 @@ function renderTree(current: DashboardState): void {
     }
     return;
   }
+  // A rename or move can reorder rows, which rebuilds the tree and would drop keyboard focus; remember the focused row and restore it afterwards.
+  const focused = root.contains(document.activeElement) ? (document.activeElement as HTMLElement).dataset : null;
+  const focusedAgent = focused?.agentId; const focusedTeam = focused?.teamId;
   root.replaceChildren();
   const agents = current.agents;
   const master = agents.find(agent => agent.role === "master");
@@ -601,6 +604,8 @@ function renderTree(current: DashboardState): void {
   const currentIds = new Set(agents.map(agent => agent.id));
   for (const [id, row] of agentRowNodes) if (!currentIds.has(id)) { row.remove(); agentRowNodes.delete(id); }
   treeStructureSignature = structure;
+  if (focusedAgent) agentRowNodes.get(focusedAgent)?.focus();
+  else if (focusedTeam) root.querySelector<HTMLElement>(`[data-team-id="${CSS.escape(focusedTeam)}"]`)?.focus();
 }
 
 // ---- Context menu on conversation-tree rows (seat and team rows only; messages have none). ----
