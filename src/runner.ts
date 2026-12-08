@@ -28,6 +28,7 @@ import { visibleAttachmentMessageText } from "./provider/history.js";
 import { hideInternalStartupChecks, INTERNAL_STARTUP_CHECK_PROMPT, mergeOutgoingByTime, turnFailureText } from "./conversation-timeline.js";
 import { TeamIdleMonitor } from "./supervision/team-idle-monitor.js";
 import { DefiniteDeliveryError } from "./supervision/episode-gate.js";
+import { DeliveryOutcomeUnknownError } from "./supervision/delivery-outcome.js";
 import { MAX_CONSECUTIVE_START_FAILURES, ProviderStartFailureError, START_BREAKER_OPEN_MESSAGE, StartCircuitBreaker } from "./supervision/start-breaker.js";
 import { ScheduledPromptScheduler } from "./supervision/scheduled-prompts.js";
 import { ASSIGNMENT_REMINDER_TEXT, assignmentTaskExcerpt, planAssignmentReminders } from "./supervision/assignments.js";
@@ -201,6 +202,8 @@ export class NemoRunner {
       if (!runtime.transcriptPath) throw new Error(`${session.provider} cannot resolve its native transcript path for archive recovery.`);
       return runtime.transcriptPath(session.agentId, session.sessionId, session.workspace);
     });
+    // No delivery survives a restart, so a client key still pending was interrupted and its outcome is unknown.
+    this.store.markPendingMessageKeysUncertain();
     await this.ipc.start();
     await this.pluginManager.startAll();
     this.started = true;
@@ -881,7 +884,8 @@ export class NemoRunner {
 
   private async submitNativeInput(agent: AgentRecord, text: string,
     options: { expectsResultFrom?: string; delivery?: { id: string; senderId: string; recipientId: string }; allowDuringTransition?: boolean; attachments?: ChatAttachmentInput[] } = {},
-    systemNoticeDelivery = false): Promise<{ submission: NativeMessageSubmission; entry: ConversationEntry }> {
+    // When true, a failure that confirms the recipient did not accept the input is thrown as DefiniteDeliveryError; any other failure after submission may have been accepted.
+    classifyDelivery = false): Promise<{ submission: NativeMessageSubmission; entry: ConversationEntry }> {
     let submitAttempted = false;
     let pendingCounted = false;
     try {
@@ -961,11 +965,11 @@ export class NemoRunner {
         }
         this.store.notifyAgentChanged(agent.id);
       }
-      // An uncertain delivery (the provider may have accepted it) still expects a result; a definite rejection creates no assignment.
+      // An uncertain accepted delivery still expects a result; a definite rejection creates no assignment.
       if (options.expectsResultFrom && options.delivery && submitAttempted && !(error instanceof NativeMessageSubmissionRejectedError)) {
         this.recordAssignment(agent.id, options.delivery.id, options.expectsResultFrom, text.trim());
       }
-      if (systemNoticeDelivery && (!submitAttempted || error instanceof NativeMessageSubmissionRejectedError)) {
+      if (classifyDelivery && (!submitAttempted || error instanceof NativeMessageSubmissionRejectedError)) {
         throw new DefiniteDeliveryError(error instanceof Error ? error.message : String(error));
       }
       throw error;
@@ -1323,8 +1327,15 @@ export class NemoRunner {
     if (!sender || !recipient || recipient.status === "finished") throw new Error("Message recipient is unavailable.");
     const message = `Message from ${sender.name}: ${text}`;
     const messageId = randomUUID();
-    const { submission } = await this.submitNativeInput(recipient, message, { delivery: { id: messageId, senderId, recipientId },
-      ...(expectsResult ? { expectsResultFrom: sender.id } : {}) });
+    let submission: NativeMessageSubmission;
+    try {
+      ({ submission } = await this.submitNativeInput(recipient, message, { delivery: { id: messageId, senderId, recipientId },
+        ...(expectsResult ? { expectsResultFrom: sender.id } : {}) }, true));
+    } catch (error) {
+      // A definite rejection or start failure means the recipient never accepted it; anything else may have been accepted.
+      throw error instanceof DefiniteDeliveryError || error instanceof ProviderStartFailureError ? error : new DeliveryOutcomeUnknownError(error);
+    }
+    try {
     const sessionId = submission.nativeSessionId ?? recipient.providerConversationId;
     if (!sessionId) {
       this.lastErrors.set(recipient.id, "Provider accepted the message but did not expose its native session id for history lookup.");
@@ -1337,6 +1348,7 @@ export class NemoRunner {
     const record = { id: locator.id, nativeId: locator.messageId, senderId, recipientId, text, createdAt: locator.createdAt };
     this.nativeMessages.set(locator.messageId, record);
     return record;
+    } catch (error) { throw new DeliveryOutcomeUnknownError(error); } // The provider already accepted the message; only Nemo's bookkeeping failed.
   }
 
   private async createTurnOptions(agent: AgentRecord, prompt: string): Promise<TurnOptions> {

@@ -40,6 +40,9 @@ const agentSelect = `SELECT agents.*, CASE agents.role
 
 export const MESSAGE_PAGE_SIZE = 100;
 
+/** How long a send_message clientKey is remembered. Expired keys are purged lazily when a key is reserved; no timer sweeps them. */
+export const MESSAGE_KEY_TTL_MS = 24 * 60 * 60 * 1000;
+
 export function isDecommissioned(agent: AgentRecord | undefined): boolean {
   return agent?.status === "finished" && ["Decommissioned", "Stopped by dashboard", "Stopped by Nemo agent"].includes(agent.finishedReason ?? "");
 }
@@ -435,6 +438,44 @@ export class AgentStore {
         revision = supervision_episodes.revision + 1`)
       .run({ ...episode, active: Number(episode.active) });
     return this.getSupervisionEpisode(episode.monitorKey, episode.scopeId)!;
+  }
+
+  /**
+   * Reserves a send_message client key for one sender before delivery. Returns "new" when this call owns the delivery,
+   * or the earlier delivery's state; throws when the key was already used for another recipient. Keys older than
+   * MESSAGE_KEY_TTL_MS are purged first, so an expired key is "new" again.
+   */
+  reserveMessageKey(senderId: string, clientKey: string, recipientId: string, now: number): { state: "new" } | { state: "pending" } | { state: "uncertain" } | { state: "delivered"; result: unknown } {
+    this.db.prepare("DELETE FROM message_keys WHERE created_at < ?").run(now - MESSAGE_KEY_TTL_MS);
+    const existing = this.db.prepare("SELECT recipient_id, status, result_json FROM message_keys WHERE sender_id = ? AND client_key = ?")
+      .get(senderId, clientKey) as { recipient_id: string; status: "pending" | "delivered" | "uncertain"; result_json: string | null } | undefined;
+    if (!existing) {
+      this.db.prepare("INSERT INTO message_keys (sender_id, client_key, recipient_id, status, created_at) VALUES (?, ?, ?, 'pending', ?)").run(senderId, clientKey, recipientId, now);
+      return { state: "new" };
+    }
+    if (existing.recipient_id !== recipientId) throw new Error("clientKey was already used for a different recipient; use a new key.");
+    if (existing.status === "delivered") return { state: "delivered", result: existing.result_json ? JSON.parse(existing.result_json) as unknown : null };
+    return { state: existing.status };
+  }
+
+  /** Marks a reserved key whose delivery may have been accepted, so retries report the outcome as unknown instead of redelivering. */
+  markMessageKeyUncertain(senderId: string, clientKey: string): void {
+    this.db.prepare("UPDATE message_keys SET status = 'uncertain' WHERE sender_id = ? AND client_key = ? AND status = 'pending'").run(senderId, clientKey);
+  }
+
+  /** After a crash or restart no delivery is in flight, so any still-pending key may or may not have been delivered. */
+  markPendingMessageKeysUncertain(): number {
+    return this.db.prepare("UPDATE message_keys SET status = 'uncertain' WHERE status = 'pending'").run().changes;
+  }
+
+  /** Records the delivered result for a reserved client key. */
+  completeMessageKey(senderId: string, clientKey: string, result: unknown): void {
+    this.db.prepare("UPDATE message_keys SET status = 'delivered', result_json = ? WHERE sender_id = ? AND client_key = ?").run(JSON.stringify(result), senderId, clientKey);
+  }
+
+  /** Drops a reservation after a definite failure so a retry with the same key can deliver. */
+  releaseMessageKey(senderId: string, clientKey: string): void {
+    this.db.prepare("DELETE FROM message_keys WHERE sender_id = ? AND client_key = ? AND status = 'pending'").run(senderId, clientKey);
   }
 
   createScheduledPrompt(prompt: Pick<ScheduledPromptRecord, "id" | "targetAgentId" | "createdByAgentId" | "prompt" | "scheduleKind" | "intervalMs" | "nextRunAt"> & { createdAt?: number }): ScheduledPromptRecord {
