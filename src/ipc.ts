@@ -1,5 +1,6 @@
-import { configuredEffortForAgent, configuredModelForAgent, effortForRole, resolveSpawnRole } from "./roles.js";
 import { DeliveryOutcomeUnknownError, UNCERTAIN_DELIVERY_NOTE } from "./supervision/delivery-outcome.js";
+import { AUTO_EFFORT, configuredEffortForAgent, configuredEffortSetting, configuredModelForAgent, effortForRole, isAutoEffortAgent, resolveSpawnRole } from "./roles.js";
+import { clampEffort, effectiveCap, isAboveCap, type EffortCapSource } from "./effort-levels.js";
 import { randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
 import { createConnection, createServer, type Server, type Socket } from "node:net";
 import { chmod, mkdtemp, rm, unlink } from "node:fs/promises";
@@ -7,13 +8,16 @@ import os from "node:os";
 import path from "node:path";
 import { AgentStore } from "./store.js";
 import { MAX_SCHEDULED_PROMPTS_PER_CREATOR, MIN_SCHEDULE_INTERVAL_SECONDS } from "./supervision/scheduled-prompts.js";
-import type { AgentRecord, ArtifactRecord, ConversationTimelinePage, MessageRecord, Provider } from "./types.js";
+import type { AgentRecord, ArtifactRecord, ConversationTimelinePage, MessageRecord, Provider, RoleDefinition } from "./types.js";
 
 /**
- * Reply to an effort request on `send_message` (as `effort`) or `spawn_agent` (as `effortApplication`): whether the request was applied,
+ * Reply to an effort request on `send_message` (as `effort`), `spawn_agent` (as `effortApplication`) or `set_effort`: whether the request was applied,
  * the level the seat now has ("default" when it follows the model default), and the reason when it was refused.
+ * `clamped` is true when the effective cap lowered an applied request; `cap` and `capSource` report the cap in force.
  */
-interface EffortResult { applied: boolean; level: string; requested?: string; reason?: string }
+interface EffortResult { applied: boolean; level: string; requested?: string; reason?: string; clamped?: boolean; cap?: string | null; capSource?: EffortCapSource }
+/** When a recorded level takes effect: a seat that is busy keeps its current session until a turn starts while it is idle. */
+const EFFORT_APPLIES_FROM = "the next turn that starts while the seat is idle";
 
 interface ServiceRequest { token: string; agentId: string; method: string; params?: Record<string, unknown>; }
 interface ServiceResponse { id?: string; ok: boolean; result?: unknown; error?: string; }
@@ -34,6 +38,8 @@ export class LocalIpcServer {
   onEffortLevels?: (provider: Provider, model: string | null) => Promise<string[]>;
   /** Records a seat's effort as its own override ("" selects the model default). Rejects while the seat is changing runtime state. */
   onSetEffort?: (agentId: string, effort: string) => Promise<AgentRecord>;
+  /** The level the provider catalog says a model runs at when none is requested; null when it does not say. */
+  onEffortDefault?: (provider: Provider, model: string | null) => Promise<string | null>;
   private endpointValue: string | null = null;
   private directoryValue: string | null = null;
   private readonly server: Server;
@@ -123,7 +129,12 @@ export class LocalIpcServer {
 
   private async dispatch(agentId: string, method: string, params: Record<string, unknown>): Promise<unknown> {
     if (method === "list_agents") {
-      return this.store.listVisibleAgents(agentId);
+      // effortMode tells a delegator whether a requested effort lands on an Auto level or becomes a fixed one; effortCap and effortAboveCapByUser report the cap and any user-set level above it.
+      return this.store.listVisibleAgents(agentId).map(agent => {
+        const cap = this.agentCap(agent).cap;
+        const setting = configuredEffortSetting(agent, this.store.getRoleDefinition(agent.assignedRole));
+        return { ...agent, effortMode: this.isAuto(agent) ? "auto" : "fixed", effortCap: cap, effortAboveCapByUser: isAboveCap(setting, cap) };
+      });
     }
     if (method === "report_result") {
       const result = params.result;
@@ -179,19 +190,29 @@ export class LocalIpcServer {
       const name = requireString(params.name, "Agent name");
       // Validate before creating the seat so a rejected level leaves nothing behind.
       const requested = params.effort === undefined ? undefined : await this.requireEffortLevel(selection.provider, selection.model, params.effort);
-      // A role that sets an effort for this harness is the user's choice: a spawner's request never replaces it.
+      // A role that sets an effort for this harness is the user's choice: a spawner's request never replaces it, unless the user put the role on Auto.
       const selectedRole = this.store.getRoleDefinition(selection.assignedRole);
       const roleEffort = selectedRole ? effortForRole(selection.provider, selectedRole) : null;
-      const applyRequest = requested !== undefined && roleEffort === null;
+      const roleAuto = roleEffort === AUTO_EFFORT;
+      const applyRequest = requested !== undefined && (roleEffort === null || roleAuto);
+      const capped = applyRequest ? await this.clampToCap(selection.provider, selection.model, selectedRole, requested) : undefined;
       const id = randomUUID();
-      // The request becomes the seat's own effort at creation, so there is no window where the seat exists at the role's level.
-      const agent = this.store.createSpawnedAgent({ id, name, provider: selection.provider, model: selection.model, role, teamId, workspace,
-        providerConversationId: null, permissionProfile: "command", ...(applyRequest ? { effort: requested, effortOverride: true } : {}) });
+      // A fixed request becomes the seat's own effort at creation, so there is no window where the seat exists at the role's level.
+      let agent = this.store.createSpawnedAgent({ id, name, provider: selection.provider, model: selection.model, role, teamId, workspace,
+        providerConversationId: null, permissionProfile: "command", ...(capped && !roleAuto ? { effort: capped.applied, effortOverride: true } : {}) });
+      // An Auto role's seat follows the role and records the requested level as the level it runs at.
+      if (capped && roleAuto) { this.store.setAgentAutoEffort(id, capped.applied); agent = this.requireAgent(id); }
       this.onAgentSpawned?.(agent);
       if (requested === undefined) return agent;
-      const effortApplication = applyRequest ? this.appliedEffort(requested)
+      const effortApplication = capped ? this.appliedEffort(requested, capped)
         : this.refusedEffort(agent, requested ?? "default", "The role has a fixed user-set effort level.");
       return { ...agent, effortApplication };
+    }
+    if (method === "set_effort") {
+      const caller = this.requireAgent(agentId);
+      if (!this.isAuto(caller)) throw new Error("Your effort level is set by the user; set_effort works only while your effort is Auto.");
+      const requested = await this.requireEffortLevel(caller.provider, this.modelForAgent(caller), params.effort);
+      return { ...await this.applyAutoEffort(caller, requested), appliesFrom: EFFORT_APPLIES_FROM };
     }
     if (method === "send_message") {
       const recipientId = requireString(params.recipientId, "Recipient id");
@@ -343,7 +364,8 @@ export class LocalIpcServer {
 
   /**
    * Handles the `effort` of a send_message. Only the recipient's supervisor may set it; anyone else gets a refusal reply and the message is
-   * still delivered. A level the model does not support throws, so a malformed request delivers nothing. The level is recorded before delivery:
+   * still delivered. An Auto recipient takes the level as the level it runs at, and any other recipient as its own fixed effort; the effective cap
+   * lowers either. A level the model does not support throws, so a malformed request delivers nothing. The level is recorded before delivery:
    * an idle recipient starts the turn this message begins at the new level, and a busy one takes it from its next idle turn.
    */
   private async applyMessageEffort(senderId: string, recipientId: string, value: unknown): Promise<EffortResult> {
@@ -351,10 +373,13 @@ export class LocalIpcServer {
     const requested = typeof value === "string" && value.trim() ? { requested: value.trim() } : {};
     // parentId is derived from the lead's team, so a peer, a report, another team's lead and the seat itself are all refused.
     if (recipient.parentId !== senderId) return this.refusedEffort(recipient, requested.requested, "Only the recipient's supervisor can set its effort.");
-    const level = await this.requireEffortLevel(recipient.provider, this.modelForAgent(recipient), value);
-    try { await this.setEffort(recipient.id, level ?? ""); }
+    const model = this.modelForAgent(recipient);
+    const level = await this.requireEffortLevel(recipient.provider, model, value);
+    if (this.isAuto(recipient)) return await this.applyAutoEffort(recipient, level);
+    const capped = await this.clampToCap(recipient.provider, model, this.store.getRoleDefinition(recipient.assignedRole), level);
+    try { await this.setEffort(recipient.id, capped.applied ?? ""); }
     catch (error) { return this.refusedEffort(recipient, requested.requested, error instanceof Error ? error.message : "The effort change was not applied."); }
-    return this.appliedEffort(level);
+    return this.appliedEffort(level, capped);
   }
 
   /**
@@ -379,12 +404,34 @@ export class LocalIpcServer {
     await this.onSetEffort(agentId, effort);
   }
   private modelForAgent(agent: AgentRecord): string | null { return configuredModelForAgent(agent, this.store.getRoleDefinition(agent.assignedRole)); }
-  /** The reply for an effort request that was applied; a null level is the model default. */
-  private appliedEffort(level: string | null): EffortResult { return { applied: true, level: level ?? "default", requested: level ?? "default" }; }
+  private isAuto(agent: AgentRecord): boolean { return isAutoEffortAgent(agent, this.store.getRoleDefinition(agent.assignedRole)); }
+  private agentCap(agent: AgentRecord) { return effectiveCap(this.store.getGlobalEffortCap(), this.store.getRoleDefinition(agent.assignedRole)?.effortCap); }
+  /**
+   * Clamps an agent-selected level to the effective cap of a seat with this role. The cap covers every level an agent picks, Auto or fixed;
+   * a level the user set is never clamped. Skips the catalog when there is no cap.
+   */
+  private async clampToCap(provider: Provider, model: string | null, role: RoleDefinition | undefined, requested: string | null) {
+    const cap = effectiveCap(this.store.getGlobalEffortCap(), role?.effortCap);
+    if (!cap.cap) return { applied: requested, clamped: false, cap };
+    const levels = await this.levelsFor(provider, model);
+    const modelDefault = this.onEffortDefault ? await this.onEffortDefault(provider, model) : null;
+    return { ...clampEffort(requested, levels, modelDefault, cap.cap), cap };
+  }
+  /** Clamps a request to the cap and records it as the level an Auto seat runs at; the caller has already checked that the seat is on Auto. */
+  private async applyAutoEffort(agent: AgentRecord, requested: string | null): Promise<EffortResult> {
+    const capped = await this.clampToCap(agent.provider, this.modelForAgent(agent), this.store.getRoleDefinition(agent.assignedRole), requested);
+    this.store.setAgentAutoEffort(agent.id, capped.applied);
+    return this.appliedEffort(requested, capped);
+  }
+  /** The reply for an effort request that was applied; a null level is the model default, and `capped` reports what the cap did. */
+  private appliedEffort(requested: string | null, capped: { applied: string | null; clamped: boolean; cap: ReturnType<typeof effectiveCap> }): EffortResult {
+    return { applied: true, level: capped.applied ?? "default", requested: requested ?? "default", clamped: capped.clamped, cap: capped.cap.cap, capSource: capped.cap.source };
+  }
   /** The reply for an effort request that was not applied, naming the level the seat keeps. */
   private refusedEffort(agent: AgentRecord, requested: string | undefined, reason: string): EffortResult {
     const level = configuredEffortForAgent(agent, this.store.getRoleDefinition(agent.assignedRole));
-    return { applied: false, level: level ?? "default", ...(requested === undefined ? {} : { requested }), reason };
+    const cap = this.agentCap(agent);
+    return { applied: false, level: level ?? "default", ...(requested === undefined ? {} : { requested }), cap: cap.cap, capSource: cap.source, reason };
   }
 
   private requireAgent(id: string) { const agent = this.store.getAgent(id); if (!agent) throw new Error("Nemo agent identity is unavailable."); return agent; }
@@ -453,8 +500,8 @@ export async function callLocalService(endpoint: string, token: string, agentId:
 function requestTimeout(method: string): number {
   if (method === "archive_history") return 600_000;
   if (method === "change_runtime" || method === "read_agent_history") return 120_000;
-  // spawn_agent and send_message may load a provider model catalog to validate an effort level.
-  return method === "send_message" || method === "report_result" || method === "spawn_agent" ? 45_000 : 5000;
+  // spawn_agent, send_message and set_effort may load a provider model catalog to validate an effort level.
+  return method === "send_message" || method === "report_result" || method === "spawn_agent" || method === "set_effort" ? 45_000 : 5000;
 }
 
 function constantTimeEqual(expected: string, actual: string): boolean {

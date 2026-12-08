@@ -226,6 +226,83 @@ test("runtime switch leaves a role-driven effort following the role and drops an
   } finally { await runner.close(); await rm(root, { recursive: true, force: true }); }
 });
 
+test("runtime switch keeps an Auto seat on Auto, maps its level to the target model and clamps it to the cap", async () => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "nemo-runtime-switch-auto-"));
+  const claude = new SwitchRuntime("claude");
+  const codex = new SwitchRuntime("codex");
+  codex.listModels = catalogWithLevels(["low", "medium", "high", "xhigh"]);
+  const runner = makeRunner(root, claude, codex);
+  try {
+    await runner.start();
+    const { lead } = createTeam(runner, root, "claude", "claude-thread");
+    runner.store.updateAgentPreferences(lead.id, { effort: "auto" });
+    runner.store.setAgentAutoEffort(lead.id, "max");
+    claude.live.add(lead.id);
+    const switched = await runner.changeAgentRuntime(lead.id, "codex", false) as Record<string, unknown>;
+    const after = runner.store.getAgent(lead.id)!;
+    assert.deepEqual([after.provider, after.effort, after.effortOverride, after.autoEffort], ["codex", "auto", true, "xhigh"], "still Auto; max maps to the nearest level the target offers");
+    assert.equal(codex.openOptions[0]?.effort, "xhigh", "the harness gets the mapped level, never the Auto marker");
+    assert.deepEqual(switched.effortChange, { mode: "auto", previous: "max", applied: "xhigh", cap: null });
+
+    // With a cap, the mapped level is clamped on the way in.
+    runner.store.setGlobalEffortCap("high");
+    codex.live.add(lead.id);
+    runner.store.setAgentAutoEffort(lead.id, "xhigh");
+    claude.listModels = catalogWithLevels(["low", "medium", "high", "max"]);
+    const back = await runner.changeAgentRuntime(lead.id, "claude", false) as Record<string, unknown>;
+    assert.deepEqual([runner.store.getAgent(lead.id)?.effort, runner.store.getAgent(lead.id)?.autoEffort], ["auto", "high"]);
+    assert.deepEqual(back.effortChange, { mode: "auto", previous: "xhigh", applied: "high", cap: "high" });
+  } finally { await runner.close(); await rm(root, { recursive: true, force: true }); }
+});
+
+test("a seat inheriting Auto from its role follows the role's setting for the target harness", async () => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "nemo-runtime-switch-auto-role-"));
+  const claude = new SwitchRuntime("claude");
+  const codex = new SwitchRuntime("codex");
+  codex.listModels = catalogWithLevels(["low", "medium", "high"]);
+  const runner = makeRunner(root, claude, codex);
+  try {
+    await runner.start();
+    runner.store.updateBuiltinRole({ key: "team-lead", claudeModel: "claude-lead", codexModel: "target-model", claudeEffort: "auto", codexEffort: "auto", instructions: "", defaultProvider: "claude" });
+    const { lead } = createTeam(runner, root, "claude", "claude-thread");
+    runner.store.setAgentAutoEffort(lead.id, "medium");
+    claude.live.add(lead.id);
+    const switched = await runner.changeAgentRuntime(lead.id, "codex", false) as Record<string, unknown>;
+    const stillAuto = runner.store.getAgent(lead.id)!;
+    assert.deepEqual([stillAuto.effortOverride, stillAuto.autoEffort], [false, "medium"], "the role is Auto on both harnesses, so the seat stays Auto at the mapped level");
+    assert.deepEqual(switched.effortChange, { mode: "auto", previous: "medium", applied: "medium", cap: null });
+
+    // Where the role's effort for the target harness is fixed, Auto ends with the switch.
+    runner.store.updateBuiltinRole({ key: "team-lead", claudeModel: "claude-lead", codexModel: "target-model", claudeEffort: "auto", codexEffort: "low", instructions: "", defaultProvider: "claude" });
+    codex.live.add(lead.id);
+    await runner.changeAgentRuntime(lead.id, "claude", false);
+    runner.store.setAgentAutoEffort(lead.id, "high");
+    claude.live.add(lead.id);
+    const ended = await runner.changeAgentRuntime(lead.id, "codex", false) as Record<string, unknown>;
+    assert.deepEqual([runner.store.getAgent(lead.id)?.effort, runner.store.getAgent(lead.id)?.autoEffort], [null, null], "the seat follows the role, whose Codex effort is fixed");
+    assert.deepEqual(ended.effortChange, { mode: "role", previous: "high", applied: null });
+  } finally { await runner.close(); await rm(root, { recursive: true, force: true }); }
+});
+
+test("a failed runtime switch restores an Auto seat's mode and level", async () => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "nemo-runtime-switch-auto-rollback-"));
+  const claude = new SwitchRuntime("claude");
+  const codex = new SwitchRuntime("codex");
+  codex.listModels = catalogWithLevels(["low", "medium"]);
+  codex.failOpen = true;
+  const runner = makeRunner(root, claude, codex);
+  try {
+    await runner.start();
+    const { lead } = createTeam(runner, root, "claude", "claude-thread");
+    runner.store.updateAgentPreferences(lead.id, { effort: "auto" });
+    runner.store.setAgentAutoEffort(lead.id, "max");
+    claude.live.add(lead.id);
+    await assert.rejects(runner.changeAgentRuntime(lead.id, "codex", false), /original claude session was restored/);
+    const restored = runner.store.getAgent(lead.id)!;
+    assert.deepEqual([restored.provider, restored.effort, restored.effortOverride, restored.autoEffort], ["claude", "auto", true, "max"]);
+  } finally { await runner.close(); await rm(root, { recursive: true, force: true }); }
+});
+
 test("a failed runtime switch restores the seat's user-set effort", async () => {
   const root = await mkdtemp(path.join(os.tmpdir(), "nemo-runtime-switch-effort-rollback-"));
   const claude = new SwitchRuntime("claude");
