@@ -3,12 +3,13 @@ import { chronologicalConversationTimeline, ConversationRequestOwner } from "./c
 import type { AgentRecord, ArtifactRecord, ChatAttachmentSummary, ConversationTimelineItem, ConversationTimelinePage, Provider, ProviderAccountStatus, ProviderModelCatalog, ProviderPlanStatus, ToolCallRecord } from "./types.js";
 import { renderMarkdown } from "./markdown.js";
 import { harnessChipLabel } from "./harness.js";
-import { dashboardAgentDisplayName, effortBadgeLabel, permissionProfileLabel, providerPlanDisplay, resolveDisplayedModel, resolvePendingModel, seatEffortLevel, shortModelName } from "./model-display.js";
+import { dashboardAgentDisplayName, effortBadgeLabel, permissionProfileLabel, providerPlanDisplay, resolveDisplayedModel, resolvePendingModel, seatEffortLevel } from "./model-display.js";
 import { fullModelId, preselectedModels, setupSelectionsReady, type SetupChoiceConfirmations } from "./setup-wizard.js";
 import { loadProviderModelCatalog, modelCatalogChoices, modelForSelection, type ModelSelectChoice } from "./dashboard-model-options.js";
 import { ComposerDraftState } from "./composer-drafts.js";
 import { DashboardSettings, type DashboardRemoteStatus } from "./dashboard-settings.js";
 import { AUTO_EFFORT, rolesAvailableForAgent, modelForRole } from "./roles.js";
+import { buildRestartCard, RESTART_CARD_DISMISSED_KEY } from "./dashboard-restart-card.js";
 import { providerMetadata, RUNTIME_PROVIDER_IDS, isRuntimeProvider } from "./provider/metadata.js";
 
 const session = document.querySelector<HTMLMetaElement>('meta[name="nemo-session"]')?.content ?? "";
@@ -18,6 +19,8 @@ let modelPreviewActive = false;
 let artifactPreviewRevision = 0;
 let artifactPreviewController: AbortController | null = null;
 let state: DashboardState | null = null;
+/** Latest start-up health result per seat id, read by the seat rows. */
+let seatHealth: DashboardState["health"] = {};
 let selectedAgentId: string | null = null;
 let activePanel = "overview";
 type SetupStatus = { providers: Record<Provider, ProviderAccountStatus>; roles: DashboardState["roles"]; modelsUnset: boolean; needsControl: boolean; shouldOpen: boolean; projectRoot: string };
@@ -517,15 +520,29 @@ function updateAgentRow(button: HTMLButtonElement, agent: DashboardAgent, select
     if (!chip) { chip = node("span"); chip.className = "harness-chip"; subtitle.append(chip); }
     if (chip.textContent !== label) chip.textContent = label;
   } else chip?.remove();
-  let modelBadge = subtitle.querySelector<HTMLElement>(".agent-model-badge");
-  if (!modelBadge) { modelBadge = node("span"); modelBadge.className = "agent-model-badge"; subtitle.append(modelBadge); }
-  const names = state?.providerModelNames[agent.provider] ?? {};
-  const modelText = shortModelName(resolveDisplayedModel(agent, state?.providerDefaults[agent.provider] ?? null, names));
-  if (modelBadge.textContent !== modelText) modelBadge.textContent = modelText;
+  let roleModel = subtitle.querySelector<HTMLElement>(".agent-role-model");
+  if (!roleModel) { roleModel = node("span"); roleModel.className = "agent-role-model"; subtitle.append(roleModel); }
+  const roleName = state?.roles.find(role => role.key === agent.assignedRole)?.name ?? agent.assignedRole;
+  const compactRole = roleName === "Default Worker" ? "Default" : roleName;
+  const roleModelText = `${compactRole} · ${modelLabel(agent)}`;
+  if (roleModel.textContent !== roleModelText) roleModel.textContent = roleModelText;
   let effortBadge = subtitle.querySelector<HTMLElement>(".agent-effort-badge");
   if (!effortBadge) { effortBadge = node("span"); effortBadge.className = "agent-effort-badge"; subtitle.append(effortBadge); }
   const effortText = effortBadgeLabel(seatEffortLevel(agent, state?.roles.find(role => role.key === agent.assignedRole)));
   if (effortBadge.textContent !== effortText) effortBadge.textContent = effortText;
+  // Muted ✓ when the zero-token start-up check passed, amber ⚠ when it found something; the row tooltip lists the reasons.
+  const health = seatHealth[agent.id];
+  let healthMark = subtitle.querySelector<HTMLElement>(".seat-health");
+  if (!health) healthMark?.remove();
+  else {
+    if (!healthMark) { healthMark = node("span"); healthMark.setAttribute("aria-hidden", "true"); subtitle.append(healthMark); }
+    const markClass = `seat-health ${health.status}`;
+    if (healthMark.className !== markClass) healthMark.className = markClass;
+    const markText = health.status === "ok" ? "✓" : "⚠";
+    if (healthMark.textContent !== markText) healthMark.textContent = markText;
+  }
+  const healthTitle = health?.status === "warn" ? `Health check: ${health.reasons.join("; ")}` : health ? "Health check passed" : "";
+  if (button.title !== healthTitle) button.title = healthTitle;
 }
 
 function initials(value: string): string {
@@ -833,7 +850,7 @@ function renderOverview(current: DashboardState, agent: DashboardAgent | undefin
       inspectorRow("Total agents", String(current.counts.total)), inspectorRow("Working", String(current.counts.working)),
       inspectorRow("Ready", String(current.counts.idle)), inspectorRow("Finished", String(current.counts.finished)));
   });
-  const roles = current.roles.map(role => [role.key, role.name, role.kind]);
+  const roles = current.roles.map(role => [role.key, role.name, role.kind, role.startupTurn]);
   renderInspectorPart("overview-agent", workspace, [agentInspectorValues(agent), roles, current.providerDefaults, current.providerModelNames], () => {
     renderOverviewAgent(workspace!, current, agent);
   }, true);
@@ -978,7 +995,23 @@ function renderOverviewAgent(workspace: HTMLElement, current: DashboardState, ag
         notice(error instanceof Error ? error.message : "The harness or model could not be saved.");
       } finally { saving = false; updateControls(); }
     });
-    workspace.append(harnessField, modelField, effortField, save, hint,
+    // "Startup turn on restart": a seat's own choice overrides its role's; "Use role's setting" clears the seat value.
+    const startupField = node("label"); startupField.className = "field"; startupField.append(node("span", "Startup turn on restart"));
+    const startupSelect = node("select"); startupSelect.setAttribute("aria-label", "Startup turn on restart");
+    const roleStartup = current.roles.find(role => role.key === agent.assignedRole)?.startupTurn === true;
+    for (const [value, label] of [["", `Use role’s setting (${roleStartup ? "on" : "off"})`], ["on", "On: send a startup turn"], ["off", "Off: resume on first message"]] as const) {
+      const option = node("option", label); option.value = value; startupSelect.append(option);
+    }
+    const savedStartup = (): string => agent.startupTurn === null ? "" : agent.startupTurn ? "on" : "off";
+    startupSelect.value = savedStartup();
+    startupSelect.addEventListener("change", async () => {
+      try {
+        await request(`/api/agents/${encodeURIComponent(agent.id)}/startup-turn`, { method: "POST", body: JSON.stringify({ enabled: startupSelect.value === "" ? null : startupSelect.value === "on" }) });
+        notice("Startup turn setting saved.");
+      } catch (error) { notice(error instanceof Error ? error.message : "Startup turn setting could not be saved."); startupSelect.value = savedStartup(); }
+    });
+    startupField.append(startupSelect);
+    workspace.append(harnessField, modelField, effortField, save, hint, startupField,
       inspectorRow("Permissions", permissionProfileLabel(agent.permissionProfile)));
     const workspaceRow = node("div"); workspaceRow.className = "inspector-row overview-workspace-row";
     workspaceRow.append(node("span", "Workspace"));
@@ -1031,7 +1064,8 @@ function renderOverviewAgent(workspace: HTMLElement, current: DashboardState, ag
 
 function agentInspectorValues(agent: DashboardAgent | undefined): unknown {
   return agent ? [agent.id, agent.name, agent.provider, agent.role, agent.assignedRole, agent.model,
-    agent.modelOverride, agent.effort, agent.effortOverride, agent.autoEffort, agent.effortMode, agent.effectiveEffort, agent.effortCap, agent.effortAboveCapByUser, agent.reportedModel, agent.permissionProfile, agent.workspace, agent.status, agent.lastError] : null;
+    agent.modelOverride, agent.effort, agent.effortOverride, agent.autoEffort, agent.effortMode, agent.effectiveEffort, agent.effortCap, agent.effortAboveCapByUser,
+    agent.reportedModel, agent.permissionProfile, agent.workspace, agent.status, agent.lastError, agent.startupTurn, agent.effectiveStartupTurn] : null;
 }
 
 function renderInspectorPart(key: string, root: HTMLElement, values: unknown, draw: () => void, preserveFocus = false): void {
@@ -1189,6 +1223,7 @@ function parseDelimited(source: string, delimiter: string): string[][] {
 function render(current: DashboardState): void {
   state = current;
   settingsPanel.syncAccent(current.accent);
+  seatHealth = current.health ?? {};
   if (!current.agents.some(agent => agent.id === selectedAgentId)) {
     selectedAgentId = current.agents.find(agent => agent.role === "master")?.id ?? current.agents[0]?.id ?? null;
   }
@@ -1197,11 +1232,37 @@ function render(current: DashboardState): void {
   renderTree(current); renderHeader(agent);
   const timeline = agent ? chronologicalConversationTimeline(conversations.get(agent.id) ?? []) : [];
   if (oldAgent !== (agent?.id ?? "__welcome__") || conversationChanged(current, agent, timeline)) renderConversation(current, agent, timeline);
+  syncRestartCard(current, agent);
   renderActiveInspector(current);
   for (const tab of document.querySelectorAll<HTMLButtonElement>(".inspector-tab")) {
     const active = tab.dataset.panel === activePanel; tab.classList.toggle("active", active); tab.setAttribute("aria-selected", String(active));
   }
   for (const section of document.querySelectorAll<HTMLElement>(".inspector-section")) section.hidden = section.dataset.section !== activePanel;
+}
+
+let restartCardSignature = "";
+const restartCardDismissed = (restartedAt: string): boolean => { try { return localStorage.getItem(RESTART_CARD_DISMISSED_KEY) === restartedAt; } catch { return false; } };
+/**
+ * Keeps the zero-token "Nemo restarted at HH:MM" card as the last child of Nemo Control's conversation. It is drawn from
+ * the state snapshot only (nothing is sent to a model), stays until the next restart, and can be dismissed for this restart in this browser.
+ */
+function syncRestartCard(current: DashboardState, agent: DashboardAgent | undefined): void {
+  const root = byId("conversation");
+  const card = current.restartCard;
+  const existing = root.querySelector<HTMLElement>(":scope > .restart-card");
+  if (!card || agent?.role !== "master" || root.dataset.agentId !== agent.id || restartCardDismissed(card.restartedAt)) {
+    existing?.remove(); restartCardSignature = ""; return;
+  }
+  const cardSignature = JSON.stringify(card);
+  if (existing && existing === root.lastElementChild && restartCardSignature === cardSignature) return;
+  existing?.remove();
+  root.append(buildRestartCard(card, () => {
+    try { localStorage.setItem(RESTART_CARD_DISMISSED_KEY, card.restartedAt); } catch { /* storage unavailable: dismissed until the page reloads */ }
+    root.querySelector(":scope > .restart-card")?.remove(); restartCardSignature = "";
+  }, node));
+  restartCardSignature = cardSignature;
+  const scroll = byId("conversation-scroll");
+  if (scroll.scrollHeight - scroll.scrollTop - scroll.clientHeight < 200) requestAnimationFrame(() => { scroll.scrollTop = scroll.scrollHeight; });
 }
 
 function conversationChanged(current: DashboardState, agent: DashboardAgent | undefined, timeline: ConversationTimelineItem[]): boolean {

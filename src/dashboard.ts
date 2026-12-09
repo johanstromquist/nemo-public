@@ -230,7 +230,7 @@ export class NemoDashboard {
     if (this.projectedState && this.projectedCatalogGeneration === this.modelInfoGeneration
       && this.projectedStoreGeneration === this.storeGeneration) return this.projectedState;
     const state = readDashboardState(this.runner.store, modelInfo.defaults, modelInfo.names, this.runner.dashboardLastErrors,
-      this.runner.dashboardUsage, this.runner.dashboardPlans);
+      this.runner.dashboardUsage, this.runner.dashboardPlans, this.runner.dashboardHealth, this.runner.dashboardRestartCard);
     this.projectedState = state;
     this.projectedCatalogGeneration = this.modelInfoGeneration;
     this.projectedStoreGeneration = this.storeGeneration;
@@ -318,6 +318,10 @@ export class NemoDashboard {
         response.setHeader("Content-Type", "text/javascript; charset=utf-8");
         response.end(await readFile(path.join(here, "dashboard-model-options.js"))); return;
       }
+      if (request.method === "GET" && url.pathname === "/dashboard-restart-card.js") {
+        response.setHeader("Content-Type", "text/javascript; charset=utf-8");
+        response.end(await readFile(path.join(here, "dashboard-restart-card.js"))); return;
+      }
       if (request.method === "GET" && url.pathname === "/roles.js") {
         response.setHeader("Content-Type", "text/javascript; charset=utf-8");
         response.end(await readFile(path.join(here, "roles.js"))); return;
@@ -357,7 +361,7 @@ export class NemoDashboard {
       if (request.method === "GET" && url.pathname === "/api/state") {
         const modelInfo = await this.runner.providerModelDisplayInfo();
         this.json(response, 200, readDashboardState(this.runner.store, modelInfo.defaults, modelInfo.names, this.runner.dashboardLastErrors,
-          this.runner.dashboardUsage, this.runner.dashboardPlans)); return;
+          this.runner.dashboardUsage, this.runner.dashboardPlans, this.runner.dashboardHealth, this.runner.dashboardRestartCard)); return;
       }
       // GET /api/setup returns provider readiness, saved project root, and wizard visibility state.
       if (request.method === "GET" && url.pathname === "/api/setup") {
@@ -689,6 +693,21 @@ export class NemoDashboard {
             ...(selectedEffort !== undefined ? { effort: selectedEffort } : {}),
           });
           this.json(response, 200, agent); return;
+        }
+        // POST /api/agents/:id/startup-turn sets one seat's "Startup turn on restart" with {"enabled": true|false|null}; null clears it so the seat uses its role's setting. Answers 400 for another value and 404 for an unknown seat.
+        const seatStartup = /^\/api\/agents\/([^/]+)\/startup-turn$/.exec(url.pathname);
+        if (seatStartup) {
+          if (body.enabled !== true && body.enabled !== false && body.enabled !== null) { this.fail(response, 400, "Startup turn must be on, off or inherited."); return; }
+          const agentId = decodeURIComponent(seatStartup[1]!);
+          if (!this.runner.store.getAgent(agentId)) { this.fail(response, 404, "Nemo agent was not found."); return; }
+          this.json(response, 200, this.runner.store.setAgentStartupTurn(agentId, body.enabled)); return;
+        }
+        // POST /api/roles/:key/startup-turn sets a role's default "Startup turn on restart" with {"enabled": true|false}. Answers 400 for another value and 404 for an unknown role.
+        const roleStartup = /^\/api\/roles\/([a-z0-9-]+)\/startup-turn$/.exec(url.pathname);
+        if (roleStartup) {
+          if (typeof body.enabled !== "boolean") { this.fail(response, 400, "Startup turn must be on or off."); return; }
+          if (!this.runner.store.getRoleDefinition(roleStartup[1]!)) { this.fail(response, 404, "Role was not found."); return; }
+          this.json(response, 200, this.runner.store.setRoleStartupTurn(roleStartup[1]!, body.enabled)); return;
         }
         // POST /api/agents/:id/talk submits native input and returns the accepted entry with HTTP 202.
         const talk = /^\/api\/agents\/([^/]+)\/talk$/.exec(url.pathname);

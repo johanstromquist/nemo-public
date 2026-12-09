@@ -5,7 +5,8 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { publishWorkspaceArtifact } from "./artifacts.js";
 import { LocalIpcServer } from "./ipc.js";
-import { appDataDirectory } from "./paths.js";
+import { appDataDirectory, codexHomeDirectory } from "./paths.js";
+import { checkSeatHealth, defaultSeatHealthChecks, type SeatHealth, type SeatHealthChecks } from "./seat-health.js";
 import { createRuntimeRegistry } from "./provider/registry.js";
 import { CodexRuntime } from "./provider/codex.js";
 import { providerMetadata, RUNTIME_PROVIDER_IDS } from "./provider/metadata.js";
@@ -13,14 +14,14 @@ import { prepareRuntimeConfig, type RuntimeConfigPaths } from "./provider/config
 import { AgentStore } from "./store.js";
 import { formatModelDisplayName, providerModelNames } from "./model-display.js";
 import { clampEffort, effectiveCap, EFFORT_LEVELS, mapEffortNearest } from "./effort-levels.js";
-import { AUTO_EFFORT, configuredEffortForAgent, configuredEffortSetting, configuredModelForAgent, effortForRole, isAutoEffortAgent, modelForRole, resolveSpawnRole, type SpawnRoleSelection } from "./roles.js";
+import { AUTO_EFFORT, configuredEffortForAgent, configuredEffortSetting, configuredModelForAgent, effectiveStartupTurn, effortForRole, isAutoEffortAgent, modelForRole, resolveSpawnRole, type SpawnRoleSelection } from "./roles.js";
 import { CodexGuardUnavailableError } from "./provider/codex-project-guard.js";
 import { safeDiagnostic } from "./provider/safe-diagnostic.js";
 import { resolveTrustedCodexWorkspace } from "./provider/codex-workspace.js";
 import { fullModelId, hasUnsetBuiltinRoleModels } from "./setup-wizard.js";
 import { markNemoMessage } from "./message-marker.js";
 import { MAX_MESSAGE_LENGTH } from "./message-limits.js";
-import type { AgentRecord, AssignmentRecord, ChatAttachmentInput, ChatAttachmentSummary, ConversationEntry, ConversationNotice, ConversationTimelineItem, ConversationTimelinePage, MessageRecord, NativeHistoryItem, NativeMessageLocator, NativeMessageSubmission, NativeSessionRecovery, Provider, ProviderAccountStatus, ProviderModelCatalog, ProviderPlanStatus, ProviderSessionStatus, RuntimeAdapter, TokenUsage, ToolCallUpdate, TurnOptions, TurnResult } from "./types.js";
+import type { AgentRecord, AssignmentRecord, ChatAttachmentInput, ChatAttachmentSummary, ConversationEntry, ConversationNotice, ConversationTimelineItem, ConversationTimelinePage, MessageRecord, NativeHistoryItem, NativeMessageLocator, NativeMessageSubmission, NativeSessionRecovery, Provider, ProviderAccountStatus, ProviderModelCatalog, ProviderPlanStatus, ProviderSessionStatus, RestartCard, RuntimeAdapter, TokenUsage, ToolCallUpdate, TurnOptions, TurnResult } from "./types.js";
 import { sanitizeToolCallData } from "./tool-call-data.js";
 import { recoverAllTranscriptArchiveRotations, rotateTranscriptArchive, transcriptArchiveIndexPath } from "./provider/transcript-archive.js";
 import { enforceAttachmentBatch, validateChatAttachment } from "./chat-attachments.js";
@@ -71,6 +72,11 @@ export interface NemoRunnerOptions {
   archiveIdleMs?: number;
   /** Statically compiled first-party plugins; remote transport plugins are started only after desktop enablement. */
   plugins?: readonly NemoPlugin[];
+  /**
+   * Zero-token seat health check at start-up. Pass checks (tests inject fakes) or true for the real local probes
+   * (CLI found, saved conversation file, sign-in files, workspace). Omitted or false means no check, so tests never read the user's machine.
+   */
+  seatHealth?: SeatHealthChecks | boolean;
 }
 
 /** Owns Nemo agents, provider sessions, message delivery, and their persisted state. */
@@ -87,6 +93,19 @@ export class NemoRunner {
   private readonly onError?: NemoRunnerOptions["onError"];
   private readonly prepareConfig: typeof prepareRuntimeConfig;
   private readonly startBreaker: StartCircuitBreaker;
+  private readonly healthChecks: SeatHealthChecks | null;
+  /** Latest health result per seat, kept in memory only: it describes this machine right now, so it is recomputed at every start. */
+  private readonly seatHealth = new Map<string, SeatHealth>();
+  private healthStartup: Promise<void> = Promise.resolve();
+  private healthPending = false;
+  /** Monotonic tick for ordering health checks against successful turns. */
+  private healthTick = 0;
+  /** Tick at which each seat last completed a successful turn; a warning from a check that started earlier is stale. */
+  private readonly lastHealthyTick = new Map<string, number>();
+  /** ISO time this process finished starting; the restart card on Nemo Control's conversation is built from it. */
+  private restartedAt: string | null = null;
+  /** Names of the seats that were working when this process started; shown on the restart card. */
+  private workingAtRestart: string[] = [];
   private readonly tokens = new Map<string, string>();
   private readonly startupRetries = new Set<string>();
   private readonly startupTurns = new Map<string, Promise<TurnResult>>();
@@ -138,6 +157,8 @@ export class NemoRunner {
     this.startBreaker = new StartCircuitBreaker(savedStartFailures, counts => this.store.setStartFailureCounts(counts));
     this.ipc = new LocalIpcServer(this.store);
     this.runtimes = { ...createRuntimeRegistry({ dataDirectory: this.data }), ...options.runtimes };
+    this.healthChecks = options.seatHealth && typeof options.seatHealth === "object" ? options.seatHealth
+      : options.seatHealth ? defaultSeatHealthChecks({ codexHome: codexHomeDirectory(this.data), runtimes: this.runtimes }) : null;
     this.scheduledPromptScheduler = new ScheduledPromptScheduler({ store: this.store,
       // Only a busy seat defers delivery; deferral never counts as a failure.
       shouldDefer: target => this.isSeatActiveForSupervision(target),
@@ -211,9 +232,13 @@ export class NemoRunner {
     await this.ipc.start();
     await this.pluginManager.startAll();
     this.started = true;
+    this.restartedAt = new Date().toISOString();
     this.teamIdleMonitor.start();
+    const checkedSeats: AgentRecord[] = [];
+    this.workingAtRestart = [];
     for (const agent of this.store.listAgents()) {
       if (agent.status === "finished") continue;
+      checkedSeats.push(agent);
       this.tokenFor(agent.id);
       if (this.startBreaker.isOpen(agent.id)) {
         // Keep a persisted open breaker closed across process restarts; user input explicitly clears it.
@@ -230,6 +255,7 @@ export class NemoRunner {
       // may still have accepted work whose state we need to observe. Idle seats
       // reopen lazily on their next message.
       if (agent.providerConversationId && agent.status === "working") {
+        this.workingAtRestart.push(agent.name);
         const restore = this.restoreAgentSession(agent);
         this.sessionRestores.set(agent.id, restore);
         this.track(restore);
@@ -242,11 +268,71 @@ export class NemoRunner {
           () => { if (this.sessionRestores.get(agent.id) === restore) this.sessionRestores.delete(agent.id); },
         );
       } else {
-        const startup = this.startSeat(agent);
-        void startup.catch(error => this.onError?.(agent, error instanceof Error ? error : new Error(String(error))));
+        // A restart sends no model turn by default: re-sending the startup check made the provider read the whole saved
+        // conversation again. An idle seat stays closed and opens its saved conversation (providerConversationId) on its
+        // first real message through submitNativeInput; a seat with no saved conversation starts fresh then.
+        if (agent.status !== "idle") this.store.updateAgent(agent.id, { status: "idle" });
+        // Opt-in "Startup turn on restart" (the seat's own setting, else its role's): only such a seat gets the startup check.
+        if (effectiveStartupTurn(agent, this.store.getRoleDefinition(agent.assignedRole))) {
+          void this.startSeat(agent).catch(error => this.onError?.(agent, error instanceof Error ? error : new Error(String(error))));
+        }
       }
     }
     this.recoverAssignments();
+    this.healthPending = this.healthChecks !== null;
+    this.healthStartup = this.runStartupHealthChecks(checkedSeats).finally(() => {
+      if (!this.healthPending) return;
+      this.healthPending = false;
+      if (!this.closing) this.store.notifyChanged();
+    });
+    this.track(this.healthStartup);
+  }
+
+  /** Resolves when the start-up health checks have finished. Never rejects. */
+  whenSeatHealthChecked(): Promise<void> { return this.healthStartup; }
+
+  /** Latest health result per seat id for the dashboard; empty when the check is off. */
+  get dashboardHealth(): Record<string, { status: "ok" | "warn"; reasons: string[] }> {
+    return Object.fromEntries([...this.seatHealth].map(([id, value]) => [id, { status: value.status, reasons: [...value.reasons] }]));
+  }
+
+  /** The zero-token "Nemo restarted" summary for Nemo Control's conversation (null before start). Built from live state, so it fills in as checks finish and never reaches a model. */
+  get dashboardRestartCard(): RestartCard | null {
+    if (!this.restartedAt) return null;
+    const checked = this.store.listAgents().filter(agent => agent.status !== "finished")
+      .map(agent => ({ agent, health: this.seatHealth.get(agent.id) })).filter(item => item.health);
+    return { restartedAt: this.restartedAt, workingSeats: [...this.workingAtRestart],
+      health: this.healthChecks ? { pending: this.healthPending, ok: checked.filter(item => item.health!.status === "ok").length,
+        warnings: checked.filter(item => item.health!.status === "warn").map(item => ({ seat: item.agent.name, reasons: [...item.health!.reasons] })) } : null };
+  }
+
+  /** Checks every given seat in parallel. Never rejects: the check is advisory. */
+  private async runStartupHealthChecks(seats: AgentRecord[]): Promise<void> {
+    if (!this.healthChecks) return;
+    await Promise.all(seats.map(seat => this.checkSeat(seat.id)));
+  }
+
+  /** Runs the zero-token check for one seat and publishes the result. Never rejects. */
+  private async checkSeat(agentId: string): Promise<void> {
+    const agent = this.store.getAgent(agentId);
+    if (!this.healthChecks || !agent || agent.status === "finished") return;
+    const startedTick = ++this.healthTick;
+    try {
+      const health = await checkSeatHealth(agent, this.healthChecks);
+      if (this.closing) return;
+      // A turn that succeeded after this check started proves the seat works, so a slower warning must not put the stale warning back.
+      if (health.status === "warn" && (this.lastHealthyTick.get(agentId) ?? 0) > startedTick) return;
+      this.seatHealth.set(agentId, health);
+      this.store.notifyChanged();
+    } catch { /* the check is advisory; a failure to run it leaves the previous result */ }
+  }
+
+  /** A successful turn proves the seat works, so a standing warning is cleared without re-checking. */
+  private markSeatHealthy(agentId: string): void {
+    this.lastHealthyTick.set(agentId, ++this.healthTick);
+    if (this.seatHealth.get(agentId)?.status !== "warn") return;
+    this.seatHealth.set(agentId, { status: "ok", reasons: [], checkedAt: new Date().toISOString() });
+    this.store.notifyChanged();
   }
 
   private async discardUnsentChatAttachments(): Promise<void> {
@@ -961,6 +1047,8 @@ export class NemoRunner {
       this.trackNativeCompletion(current, submission.completion, liveEntryIds, clientMessageId, prepared.cleanupPaths);
       return { submission, entry };
     } catch (error) {
+      // A failed resume (no live session) may mean the CLI, sign-in, transcript or workspace changed, so look again.
+      if (!this.runtimes[agent.provider].hasLiveSession(agent.id)) this.track(this.checkSeat(agent.id));
       if (error instanceof ProviderStartFailureError) {
         const failures = this.startBreaker.recordFailure(agent.id);
         this.lastErrors.set(agent.id, failures >= MAX_CONSECUTIVE_START_FAILURES
@@ -1552,6 +1640,7 @@ export class NemoRunner {
         completedResult = true;
       } else {
         this.recordedNativeResults.add(result);
+        this.markSeatHealthy(current.id);
         if (result.reportedModel) this.store.updateAgent(current.id, { reportedModel: result.reportedModel });
         this.store.updateAgent(current.id, { status: remaining ? "working" : "idle", providerConversationId: result.conversationId });
         if (result.usage) this.recordUsage(current.id, current.provider, result.turnId, result.usage);

@@ -269,6 +269,18 @@ export function initializeStoreSchema(db: Database.Database): void {
   const currentRoleColumns = db.prepare("PRAGMA table_info(role_definitions)").all() as Array<{ name: string }>;
   // Maximum agent-selected effort for the role; empty means no role cap.
   if (!currentRoleColumns.some(column => column.name === "effort_cap")) db.exec("ALTER TABLE role_definitions ADD COLUMN effort_cap TEXT NOT NULL DEFAULT ''");
+  addStartupTurnColumns(db);
+}
+
+/**
+ * "Startup turn on restart": a seat's own NULL/0/1 override and its role's 0/1 default (off). Added after
+ * widenProviderConstraints because that rebuild copies a fixed column list and would drop columns added before it.
+ */
+function addStartupTurnColumns(db: Database.Database): void {
+  const agentColumns = db.prepare("PRAGMA table_info(agents)").all() as Array<{ name: string }>;
+  if (!agentColumns.some(column => column.name === "startup_turn")) db.exec("ALTER TABLE agents ADD COLUMN startup_turn INTEGER CHECK (startup_turn IN (0, 1))");
+  const roleColumns = db.prepare("PRAGMA table_info(role_definitions)").all() as Array<{ name: string }>;
+  if (!roleColumns.some(column => column.name === "startup_turn")) db.exec("ALTER TABLE role_definitions ADD COLUMN startup_turn INTEGER NOT NULL DEFAULT 0 CHECK (startup_turn IN (0, 1))");
 }
 
 function migrateUniqueAgentNames(db: Database.Database): void {

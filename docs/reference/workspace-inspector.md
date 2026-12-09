@@ -14,6 +14,10 @@ When the effective model supports effort levels, **Effort** appears directly bel
 
 To switch harnesses, wait until the seat is idle, choose a **Harness**, then choose from that harness’s model list and save. Nemo keeps the seat identity and earlier transcript history. [Change an agent runtime](../how-to/change-agent-runtime.md)
 
+**Startup turn on restart** controls whether Nemo sends this seat a startup-check turn when Nemo starts. The default, **Use role’s setting**, follows the seat’s role, which is off unless you change it. Choose **On** or **Off** to override the role for this seat; the seat’s value wins. A seat that sends no startup turn resumes from its saved conversation on its first message. [Restart, lazy resume and seat health](../explanation/restart-and-resume.md)
+
+In the seat list, a muted ✓ beside a seat means the free start-up health check passed. An amber ⚠ means it found a problem, such as a missing CLI, saved conversation file, sign-in or workspace folder; hover the row to read the reasons. A warning clears after the seat completes a turn. When Nemo restarts, Nemo Control’s conversation ends with a **Nemo restarted at HH:MM** card that summarizes seat health and the seats that were working; select **Dismiss** to hide it for this restart in this browser.
+
 Select **Browse** beside **Workspace** to choose a folder with the native folder picker. Nemo resolves the selected path and requires it to exist as a directory. Browse is disabled while the selected seat is working; its tooltip says **Stop the agent's current turn first**. Stop the current turn before changing its workspace. Nemo stops an idle provider session, saves the new workspace, and starts a fresh provider session on the next turn. Earlier native-session history remains available under its original workspace.
 
 ## Artefacts
@@ -26,7 +30,7 @@ View reported input, output, and cache tokens for Claude Code and Codex. Antigra
 
 ## Settings
 
-Settings contains Nemo-wide setup and role configuration. Reopen setup with **Open setup wizard**. Under **Roles**, configure model and effort choices and instructions for built-in roles and add or edit custom worker roles. Effort choices are available only for models that support them. These choices apply to seats using the role’s model unless an agent has an explicit override. Use **Overview** to inspect or change an individual seat.
+Settings contains Nemo-wide setup and role configuration. Reopen setup with **Open setup wizard**. Under **Roles**, configure model and effort choices and instructions for built-in roles and add or edit custom worker roles. Each role also has **Startup turn on restart**, which is off by default and saves as soon as you change it; it is the default for seats with that role. Effort choices are available only for models that support them. These choices apply to seats using the role’s model unless an agent has an explicit override. Use **Overview** to inspect or change an individual seat.
 
 Under **Appearance**, **Accent** sets the interface colour: teal, blue, indigo (the default), violet, rose, amber, green or graphite. Each tone has a shade tuned for dark and light appearance and applies at once. Nemo saves the choice in its own settings, not in the browser, so it follows you to every window, browser profile and restart, and the page opens in it with no flash of another colour. The helmet in the sidebar and the page icon (also the app window's taskbar icon) take the same colour. The choice is saved with `POST /api/settings/accent` (body `{"accent": "rose"}`; `400` for any other value), which needs the dashboard session and is not available to paired remote sessions, though they see the saved accent. If you never choose one, Nemo looks as it always has.
 

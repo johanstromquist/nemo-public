@@ -181,7 +181,9 @@ test("team idle notice is submitted to Nemo Control through its native input pat
     const worker = runner.store.createAgent({ id: "worker", name: "Worker One", provider: "claude", role: "worker", teamId: team.id,
       workspace: root, providerConversationId: null, permissionProfile: "command" });
     await runner.start();
-    await waitUntil(() => submissions.length >= 3 && [master, lead, worker].every(agent => runner.store.getAgent(agent.id)?.status === "idle"));
+    // A restart sends no startup turn; the first real message (the idle notice below) opens the seat lazily.
+    await waitUntil(() => [master, lead, worker].every(agent => runner.store.getAgent(agent.id)?.status === "idle"));
+    assert.equal(submissions.length, 0);
 
     const monitor = (runner as unknown as { teamIdleMonitor: TeamIdleMonitor }).teamIdleMonitor;
     runner.store.updateAgent(worker.id, { status: "working" });

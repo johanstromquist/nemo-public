@@ -22,6 +22,8 @@ export interface RoleDefinition {
   instructions: string;
   /** Optional maximum for agent-selected effort and Auto mode; a level the user set explicitly is flagged when above it, not clamped. Null means no role cap. */
   effortCap?: string | null;
+  /** Role default for "Startup turn on restart" (off unless true); a seat's own setting overrides it. */
+  startupTurn?: boolean;
 }
 /** Provider catalog choice. Resolved aliases and optional effort choices come from the harness. */
 export interface ProviderModelOption {
@@ -200,6 +202,8 @@ export interface AgentRecord {
   /** Level an Auto-effort seat currently runs at; null uses the model default. Meaningful only while the seat's effort mode is "auto". */
   autoEffort?: string | null;
   reportedModel: string | null;
+  /** Seat-level "Startup turn on restart" override: true/false wins over the role; null/undefined uses the role's setting. */
+  startupTurn?: boolean | null;
   teamId: string | null;
   /** Derived supervisor. Leads report to Nemo Control and workers report to their current team lead. */
   parentId: string | null;
@@ -208,6 +212,16 @@ export interface AgentRecord {
   providerConversationId: string | null;
   permissionProfile: PermissionProfile;
   finishedReason: string | null;
+}
+
+/** Zero-token "Nemo restarted" summary the dashboard shows at the bottom of Nemo Control's conversation. UI only: never sent to a model. */
+export interface RestartCard {
+  /** ISO time of this process's start. */
+  restartedAt: string;
+  /** Seat health summary; null when the health check is off. "pending" is true until the start-up checks have finished. */
+  health: { pending: boolean; ok: number; warnings: Array<{ seat: string; reasons: string[] }> } | null;
+  /** Names of the seats whose saved status was "working" when Nemo started, so Nemo reopened them to observe their work. */
+  workingSeats: string[];
 }
 
 /** Per-turn token counts reported by a provider, not cumulative account totals. */

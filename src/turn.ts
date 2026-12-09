@@ -17,6 +17,7 @@ if ((resumeMode && !args[1]) || ["claude", "codex"].includes(args[0] ?? "")) {
   process.exitCode = 2;
 } else {
   const runner = new NemoRunner({
+    seatHealth: true,
     plugins: [createTailscalePlugin()],
     onTurn: (agent, result) => process.stdout.write(`${JSON.stringify({ agentId: agent.id, conversationId: result.conversationId, turnId: result.turnId,
       text: result.text, usage: result.usage, plan: result.plan, guardEvidence: result.guardEvidence,

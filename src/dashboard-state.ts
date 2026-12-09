@@ -1,6 +1,7 @@
 import type { Accent } from "./accent.js";
-import type { AgentRecord, AgentStatus, ArtifactRecord, Provider, ProviderPlanStatus, RoleDefinition, TeamRecord, TokenUsage } from "./types.js";
+import type { AgentRecord, AgentStatus, ArtifactRecord, Provider, ProviderPlanStatus, RestartCard, RoleDefinition, TeamRecord, TokenUsage } from "./types.js";
 import { AgentStore, isDecommissioned } from "./store.js";
+import { effectiveStartupTurn } from "./roles.js";
 import { RUNTIME_PROVIDER_IDS, providerMetadata } from "./provider/metadata.js";
 import { clampEffort, effectiveCap, isAboveCap } from "./effort-levels.js";
 import { AUTO_EFFORT, configuredEffortForAgent, configuredEffortSetting } from "./roles.js";
@@ -40,6 +41,10 @@ export interface DashboardAgent {
   permissionProfile: AgentRecord["permissionProfile"];
   finishedReason: string | null;
   lastError: string | null;
+  /** The seat's own "Startup turn on restart" setting; null means it uses its role's. */
+  startupTurn: boolean | null;
+  /** What actually applies: the seat's setting, else its role's, else off. */
+  effectiveStartupTurn: boolean;
 }
 
 
@@ -50,6 +55,10 @@ export interface DashboardState {
   teams: TeamRecord[];
   usage: Record<Provider, TokenUsage | null>;
   plans: Record<Provider, ProviderPlanStatus>;
+  /** Start-up health check per seat id (empty while the check is off): ok, or warn with short reasons. */
+  health: Record<string, { status: "ok" | "warn"; reasons: string[] }>;
+  /** Zero-token "Nemo restarted at HH:MM" card for the bottom of Nemo Control's conversation; null before the runner has started. UI only: never sent to a model. */
+  restartCard: RestartCard | null;
   artifacts: ArtifactRecord[];
   roles: RoleDefinition[];
   providerDefaults: Record<Provider, string | null>;
@@ -88,7 +97,9 @@ export function countAgents(agents: readonly Pick<AgentRecord, "status">[]): Age
 export function readDashboardState(store: AgentStore, providerDefaults: Record<Provider, string | null> = Object.fromEntries(RUNTIME_PROVIDER_IDS.map(provider => [provider, null])) as Record<Provider, string | null>,
   providerModelNames: Record<Provider, Record<string, string>> = Object.fromEntries(RUNTIME_PROVIDER_IDS.map(provider => [provider, {}])) as Record<Provider, Record<string, string>>, lastErrors: Record<string, string> = {},
   usage: Record<Provider, TokenUsage | null> = noUsage,
-  plans: Record<Provider, ProviderPlanStatus> = noPlans): DashboardState {
+  plans: Record<Provider, ProviderPlanStatus> = noPlans,
+  health: DashboardState["health"] = {},
+  restartCard: RestartCard | null = null): DashboardState {
   const allAgents = store.listAgents();
   const agents = allAgents.filter(agent => !isDecommissioned(agent));
   const activeTeamIds = new Set(agents.map(agent => agent.teamId));
@@ -106,11 +117,14 @@ export function readDashboardState(store: AgentStore, providerDefaults: Record<P
       // The catalog is not read here, so an Auto level is shown clamped only when it names a level above the cap; launch clamps with the model's own levels.
       const effectiveEffort = effortMode === "auto" ? clampEffort(configuredEffortForAgent(agent, roleDefinition), [], null, cap).applied : configured;
       return { id, name, provider, role, assignedRole, model, modelOverride: Boolean(modelOverride), effort: effort ?? null, effortOverride: Boolean(effortOverride), autoEffort: autoEffort ?? null,
-        effortMode, effectiveEffort, effortCap: cap, effortAboveCapByUser, reportedModel, teamId, parentId, workspace, status, permissionProfile, finishedReason, lastError: lastErrors[id] ?? null };
+        effortMode, effectiveEffort, effortCap: cap, effortAboveCapByUser, reportedModel, teamId, parentId, workspace, status, permissionProfile, finishedReason, lastError: lastErrors[id] ?? null,
+        startupTurn: agent.startupTurn ?? null, effectiveStartupTurn: effectiveStartupTurn(agent, roleDefinition) };
     }),
     teams: store.listTeams().filter(team => !occupiedTeamIds.has(team.id) || activeTeamIds.has(team.id)),
     usage,
     plans,
+    health,
+    restartCard,
     artifacts: store.listArtifacts(),
     roles: store.listRoleDefinitions(),
     providerDefaults,

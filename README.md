@@ -29,6 +29,7 @@ On first setup, choose the project root, models, and default provider for Nemo C
 - [Configure workspaces and data](docs/how-to/configure-workspaces-and-data.md) covers `NEMO_DATA_DIR`, read-only startup, and workspace safety.
 - [Nemo CLI](docs/reference/cli.md) documents start, long-running resume, and guard uninstall. Stop Nemo before resuming the same installation; a live Codex conversation can keep its writer open.
 - [Nemo MCP tools](docs/reference/mcp-tools.md) documents agent-to-agent tools, inputs, permissions, and results.
+- [Restart, lazy resume and seat health](docs/explanation/restart-and-resume.md) explains why a restart sends no startup turn, the health check, and the opt-in **Startup turn on restart** setting.
 - [Native conversation history](docs/explanation/native-history.md), [archive an agent conversation](docs/how-to/archive-agent-history.md), and [change an agent runtime](docs/how-to/change-agent-runtime.md) explain history, archive, and switch behavior. [Durable assignments](docs/explanation/durable-assignments.md) explains how result reminders survive restarts.
 - [Set effort caps](docs/how-to/set-effort-caps.md) limits the effort level agents choose for themselves on Auto.
 - [Project brief](docs/brief.md) records approved product scope.
