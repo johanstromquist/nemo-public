@@ -1,3 +1,4 @@
+import type { Accent } from "./accent.js";
 import type { AgentRecord, AgentStatus, ArtifactRecord, Provider, ProviderPlanStatus, RoleDefinition, TeamRecord, TokenUsage } from "./types.js";
 import { AgentStore, isDecommissioned } from "./store.js";
 import { RUNTIME_PROVIDER_IDS, providerMetadata } from "./provider/metadata.js";
@@ -41,6 +42,8 @@ export interface DashboardState {
   roles: RoleDefinition[];
   providerDefaults: Record<Provider, string | null>;
   providerModelNames: Record<Provider, Record<string, string>>;
+  /** The saved accent tone, or null when none was chosen (the dashboard then shows the default tone). */
+  accent: Accent | null;
 }
 
 export type DashboardStatePatch = Partial<DashboardState>;
@@ -88,5 +91,6 @@ export function readDashboardState(store: AgentStore, providerDefaults: Record<P
     roles: store.listRoleDefinitions(),
     providerDefaults,
     providerModelNames,
+    accent: store.getAccent(),
   };
 }

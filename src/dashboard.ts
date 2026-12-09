@@ -10,6 +10,7 @@ import { isWithinPath } from "./paths.js";
 import { classifyArtifact } from "./artifacts.js";
 import { AgentStoppedError, AgentWorkspaceChangeConflictError, type NemoRunner } from "./runner.js";
 import { dashboardPage } from "./dashboard-page.js";
+import { isAccent } from "./accent.js";
 import { diffDashboardState, readDashboardState, type DashboardState } from "./dashboard-state.js";
 import { redactSecretShaped } from "./provider/diagnostics.js";
 import { MAX_MESSAGE_LENGTH } from "./message-limits.js";
@@ -252,7 +253,7 @@ export class NemoDashboard {
         response.setHeader("Content-Type", "text/html; charset=utf-8");
         response.setHeader("X-Frame-Options", "DENY");
         response.setHeader("Content-Security-Policy", `default-src 'self'; script-src 'self' 'nonce-${this.pageNonce}'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; media-src 'self' blob:; connect-src 'self'; frame-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'`);
-        response.end(dashboardPage(this.sessionToken, this.pageNonce, request.headers["x-nemo-remote-session"] === "true")); return;
+        response.end(dashboardPage(this.sessionToken, this.pageNonce, request.headers["x-nemo-remote-session"] === "true", this.runner.store.getAccent())); return;
       }
       const icon = request.method === "GET" ? dashboardIcons.get(url.pathname) : undefined;
       if (icon) {
@@ -266,6 +267,10 @@ export class NemoDashboard {
       if (request.method === "GET" && url.pathname === "/dashboard.js") {
         response.setHeader("Content-Type", "text/javascript; charset=utf-8");
         response.end(await readFile(path.join(here, "dashboard-client.js"))); return;
+      }
+      if (request.method === "GET" && (url.pathname === "/accent.js" || url.pathname === "/helmet-mark.js")) {
+        response.setHeader("Content-Type", "text/javascript; charset=utf-8");
+        response.end(await readFile(path.join(here, url.pathname.slice(1)))); return;
       }
       if (request.method === "GET" && url.pathname === "/dashboard-settings.js") {
         response.setHeader("Content-Type", "text/javascript; charset=utf-8");
@@ -546,6 +551,12 @@ export class NemoDashboard {
           } finally {
             if (needsControl) this.startingControl = false;
           }
+        }
+        // POST /api/settings/accent {"accent": tone} saves the dashboard accent in app settings, so every window, browser profile and restart shows it. 400 for a tone that is not offered.
+        if (url.pathname === "/api/settings/accent") {
+          if (!isAccent(body.accent)) { this.fail(response, 400, "Accent is not supported."); return; }
+          this.runner.store.setAccent(body.accent);
+          this.json(response, 200, { accent: this.runner.store.getAccent() }); return;
         }
         // POST /api/teams creates an unassigned team and returns 409 if the name is taken.
         if (url.pathname === "/api/teams") {

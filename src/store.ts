@@ -7,6 +7,7 @@ import path from "node:path";
 import type { AgentRecord, AgentRole, ArtifactRecord, ChatAttachmentInput, ChatAttachmentSummary, ConversationNotice, NativeMessageLocator, NativeSessionReference, Provider, ProviderPlanStatus, RoleDefinition, RoleKind, ScheduledPromptRecord, TeamRecord, TokenUsage } from "./types.js";
 import { canAssignRoleToAgent, effortForRole, modelForRole } from "./roles.js";
 import { RUNTIME_PROVIDER_IDS } from "./provider/metadata.js";
+import { isAccent, type Accent } from "./accent.js";
 import { initializeStoreSchema } from "./store-schema.js";
 import type { SupervisionEpisode } from "./supervision/episode-gate.js";
 
@@ -275,6 +276,19 @@ export class AgentStore {
     const activeCounts = Object.fromEntries(Object.entries(counts).filter(([agentId, count]) => currentAgentIds.has(agentId) && count > 0));
     this.db.prepare("INSERT INTO app_settings (setting_key, setting_value) VALUES ('start_failure_counts', ?) ON CONFLICT(setting_key) DO UPDATE SET setting_value = excluded.setting_value")
       .run(JSON.stringify(activeCounts));
+  }
+
+  /** Returns the saved dashboard accent, or null when none was chosen (the page then shows the default tone). */
+  getAccent(): Accent | null {
+    const value = (this.db.prepare("SELECT setting_value FROM app_settings WHERE setting_key = 'accent'").get() as { setting_value: string } | undefined)?.setting_value;
+    return isAccent(value) ? value : null;
+  }
+
+  /** Saves the dashboard accent for every window and browser profile; throws for a tone that is not offered. */
+  setAccent(value: Accent): void {
+    if (!isAccent(value)) throw new Error("Accent is not supported.");
+    this.db.prepare("INSERT INTO app_settings (setting_key, setting_value) VALUES ('accent', ?) ON CONFLICT(setting_key) DO UPDATE SET setting_value = excluded.setting_value").run(value);
+    this.publish();
   }
 
   setProjectRoot(workspace: string): void {

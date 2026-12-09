@@ -2,6 +2,8 @@ import type { DashboardState } from "./dashboard-state.js";
 import type { Provider, ProviderModelCatalog } from "./types.js";
 import { modelForSelection } from "./dashboard-model-options.js";
 import { providerMetadata, RUNTIME_PROVIDER_IDS } from "./provider/metadata.js";
+import { ACCENTS, DEFAULT_ACCENT, isAccent } from "./accent.js";
+import { applyHelmetIcon } from "./helmet-mark.js";
 
 interface DashboardSettingsOptions {
   getState(): DashboardState | null;
@@ -49,6 +51,45 @@ export class DashboardSettings {
   }
 
   refreshRemoteAccess(): void { void this.loadRemoteStatus(); }
+
+  /**
+   * Applies the saved accent from dashboard state, so a change made in another window shows here too. The page already
+   * arrives with the saved accent on <html>; this only acts when the saved value differs from what is shown.
+   */
+  syncAccent(saved: string | null): void {
+    const root = document.documentElement;
+    if (isAccent(saved) && root.dataset.accent !== saved) {
+      root.dataset.accent = saved;
+      for (const swatch of document.querySelectorAll<HTMLElement>(".accent-picker .swatch")) swatch.setAttribute("aria-checked", String(swatch.dataset.accent === saved));
+    }
+    applyHelmetIcon(root.dataset.accent);
+  }
+
+  /** Posts the chosen accent. The page has already applied it, so a failure only needs to tell the user it was not saved. */
+  private async saveAccent(accent: string): Promise<void> {
+    try { await this.options.request("/api/settings/accent", { method: "POST", body: JSON.stringify({ accent }) }); }
+    catch (error) { this.options.notice(error instanceof Error ? error.message : "Accent could not be saved."); }
+  }
+
+  /** Accent swatches. Choosing one sets html[data-accent] at once and saves it in Nemo's app settings. */
+  private accentPicker(): HTMLElement {
+    const field = this.options.node("div"); field.className = "field"; field.append(this.options.node("span", "Accent"));
+    const group = this.options.node("div"); group.className = "accent-picker"; group.setAttribute("role", "radiogroup"); group.setAttribute("aria-label", "Accent colour");
+    const current = document.documentElement.dataset.accent || DEFAULT_ACCENT;
+    for (const accent of ACCENTS) {
+      const swatch = this.options.node("button"); swatch.type = "button"; swatch.className = "swatch"; swatch.dataset.accent = accent;
+      swatch.setAttribute("role", "radio"); swatch.title = accent[0]!.toUpperCase() + accent.slice(1); swatch.setAttribute("aria-label", swatch.title);
+      swatch.setAttribute("aria-checked", String(accent === current));
+      swatch.addEventListener("click", () => {
+        document.documentElement.dataset.accent = accent;
+        applyHelmetIcon(accent);
+        void this.saveAccent(accent);
+        for (const other of group.querySelectorAll<HTMLElement>(".swatch")) other.setAttribute("aria-checked", String(other === swatch));
+      });
+      group.append(swatch);
+    }
+    field.append(group); return field;
+  }
 
   private async loadRemoteStatus(): Promise<void> {
     if (!this.options.isDesktop() || this.remoteLoading) return;
@@ -310,6 +351,7 @@ export class DashboardSettings {
     const root = options.byId("settings"); root.replaceChildren(options.node("h3", "Nemo settings"));
     const setupButton = options.node("button", "Open setup wizard"); setupButton.type = "button"; setupButton.className = "button";
     setupButton.addEventListener("click", () => { options.openSetupWizard(); }); root.append(setupButton);
+    root.append(options.node("h3", "Appearance"), this.accentPicker());
     root.append(options.node("h3", "Roles")); root.append(options.node("p", "Models are set independently for each supported harness. A blank selection uses the model shown in its selector."));
     const roles = state?.roles ?? [];
     for (const kind of ["nemo-control", "team-lead", "default-worker"] as const) {
