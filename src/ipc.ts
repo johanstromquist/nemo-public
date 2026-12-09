@@ -176,7 +176,7 @@ export class LocalIpcServer {
     if (method === "send_message") {
       const recipientId = requireString(params.recipientId, "Recipient id");
       this.authorizeMessage(agentId, recipientId);
-      if (this.requireAgent(recipientId).status === "finished") throw new Error("Resurrect this agent before sending new work.");
+      const recipient = this.requireAgent(recipientId);
       if (params.expectsResult !== undefined && typeof params.expectsResult !== "boolean") throw new Error("expectsResult must be a boolean.");
       const expectsResult = params.expectsResult === true;
       if (expectsResult) {
@@ -190,12 +190,19 @@ export class LocalIpcServer {
       if (clientKey !== undefined && (typeof clientKey !== "string" || !/^[A-Za-z0-9._:-]{1,128}$/.test(clientKey))) {
         throw new Error("clientKey must be 1-128 characters from A-Z, a-z, 0-9, '.', '_', ':' or '-'.");
       }
-      if (clientKey === undefined) return await this.sendMessage(agentId, recipientId, text, expectsResult);
+      if (clientKey === undefined) {
+        if (recipient.status === "finished") throw new Error("Resurrect this agent before sending new work.");
+        return await this.sendMessage(agentId, recipientId, text, expectsResult);
+      }
       // Dedupe before any side effect: a retried send must not deliver again or arm a second result expectation.
       const reservation = this.store.reserveMessageKey(agentId, clientKey, recipientId, Date.now());
       if (reservation.state === "delivered") return { ...(reservation.result as Record<string, unknown> ?? {}), duplicate: true };
       if (reservation.state === "pending") return { duplicate: true, pending: true };
       if (reservation.state === "uncertain") return { duplicate: true, uncertain: true, note: UNCERTAIN_DELIVERY_NOTE };
+      if (recipient.status === "finished") {
+        this.store.releaseMessageKey(agentId, clientKey);
+        throw new Error("Resurrect this agent before sending new work.");
+      }
       try {
         const reply = await this.sendMessage(agentId, recipientId, text, expectsResult);
         this.store.completeMessageKey(agentId, clientKey, reply);

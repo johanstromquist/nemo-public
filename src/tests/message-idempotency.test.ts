@@ -66,6 +66,22 @@ test("the same clientKey delivers once and returns the stored reply with duplica
   } finally { await close(); }
 });
 
+test("a delivered clientKey still returns its stored reply after the recipient is stopped", async () => {
+  const { claude, runner, send, close } = await setup();
+  try {
+    const first = await send({ text: "complete before stop", clientKey: "stopped-retry" });
+    await runner.stopAgent("worker");
+
+    const duplicate = await send({ text: "complete before stop", clientKey: "stopped-retry" });
+    assert.equal(duplicate.duplicate, true);
+    assert.equal(duplicate.nativeId, first.nativeId, "the original stored reply is returned");
+
+    await assert.rejects(send({ text: "new work", clientKey: "new-after-stop" }), /Resurrect this agent before sending new work/);
+    assert.equal(delivered(claude, "complete before stop"), 1);
+    assert.equal(delivered(claude, "new work"), 0);
+  } finally { await close(); }
+});
+
 test("an invalid clientKey is rejected before anything is delivered", async () => {
   const { claude, send, close } = await setup();
   try {
