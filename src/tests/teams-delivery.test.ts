@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdir, mkdtemp, rm } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import Database from "better-sqlite3";
@@ -15,7 +15,7 @@ import type { ConversationTimelinePage, MessageRecord, NativeHistoryItem, Provid
 test("enforces hierarchical seat permissions for direct native messages and result reports", async () => {
   const root = await mkdtemp(path.join(os.tmpdir(), "nemo-teams-"));
   const store = new AgentStore(path.join(root, "nemo.sqlite"));
-  const master = makeAgent(store, "master", "master", null);
+  const master = makeAgent(store, "master", "master", null, root);
   const team = store.createTeam("team-a", "Team A");
   const otherTeam = store.createTeam("team-b", "Team B");
   const service = new LocalIpcServer(store);
@@ -42,12 +42,12 @@ test("enforces hierarchical seat permissions for direct native messages and resu
     }) as { id: string };
     const leadAgent = store.getAgent(lead.id)!;
     assert.equal(store.getTeam(team.id)?.leadId, lead.id);
-    const worker = makeAgent(store, "worker-a", "worker", team.id);
-    const peer = makeAgent(store, "worker-peer", "worker", team.id);
-    const outsider = makeAgent(store, "worker-b", "worker", otherTeam.id);
-    const otherLead = makeAgent(store, "lead-b", "lead", otherTeam.id);
-    const unassigned = makeAgent(store, "unassigned-worker", "worker", null);
-    const otherUnassigned = makeAgent(store, "other-unassigned-worker", "worker", null);
+    const worker = makeAgent(store, "worker-a", "worker", team.id, root);
+    const peer = makeAgent(store, "worker-peer", "worker", team.id, root);
+    const outsider = makeAgent(store, "worker-b", "worker", otherTeam.id, root);
+    const otherLead = makeAgent(store, "lead-b", "lead", otherTeam.id, root);
+    const unassigned = makeAgent(store, "unassigned-worker", "worker", null, root);
+    const otherUnassigned = makeAgent(store, "other-unassigned-worker", "worker", null, root);
     store.setTeamLead(otherTeam.id, otherLead.id);
     const leadToken = service.registerAgent(lead.id);
     const workerAuth = service.registerAgent(worker.id);
@@ -512,7 +512,7 @@ test("deep marked delivery survives restart through bounded dashboard and IPC hi
   let runner = new NemoRunner(options);
   try {
     await runner.start();
-    const master = makeAgent(runner.store, "master", "master", null);
+    const master = makeAgent(runner.store, "master", "master", null, root);
     const team = runner.store.createTeam("team", "Team");
     const lead = runner.store.createAgent({ id: "lead", name: "lead", provider: "claude", role: "lead", teamId: team.id, workspace: root, providerConversationId: sessionId, permissionProfile: "command" });
     runner.store.setTeamLead(team.id, lead.id);
@@ -597,7 +597,7 @@ test("sender history resolves a Codex persisted client_id marker after restart",
   let runner = new NemoRunner(options);
   try {
     await runner.start();
-    const master = makeAgent(runner.store, marker.senderId, "master", null);
+    const master = makeAgent(runner.store, marker.senderId, "master", null, root);
     const team = runner.store.createTeam("codex-team", "Codex team");
     const lead = runner.store.createAgent({ id: marker.recipientId, name: "Codex lead", provider: "codex", role: "lead", teamId: team.id,
       workspace: root, providerConversationId: sessionId, permissionProfile: "command" });
@@ -638,7 +638,7 @@ test("outgoing native messages page newest-first and interleave chronologically 
   const runner = new NemoRunner({ dataDirectory: root, runtimes: { claude: runtime } });
   try {
     await runner.start();
-    const master = makeAgent(runner.store, "master", "master", null);
+    const master = makeAgent(runner.store, "master", "master", null, root);
     const team = runner.store.createTeam("team", "Team");
     const lead = runner.store.createAgent({ id: "lead", name: "lead", provider: "claude", role: "lead", teamId: team.id, workspace: root, providerConversationId: sessionId, permissionProfile: "command" });
     runner.store.setTeamLead(team.id, lead.id);
@@ -812,30 +812,43 @@ test("post-turn model cleanup failure does not reclassify a successful provider 
 
 test("legacy pending and uncertain messages remain history and are not replayed on restart", async () => {
   const root = await mkdtemp(path.join(os.tmpdir(), "nemo-legacy-message-history-"));
-  const seed = new AgentStore(path.join(root, "nemo.sqlite"));
-  const master = makeAgent(seed, "master", "master", null);
-  const worker = makeAgent(seed, "worker", "worker", null);
-  seed.updateAgent(worker.id, { status: "working" });
-  seed.close();
-  const legacyDb = new Database(path.join(root, "nemo.sqlite"));
-  legacyDb.exec("ALTER TABLE messages ADD COLUMN status TEXT NOT NULL DEFAULT 'pending'; ALTER TABLE messages ADD COLUMN delivered_at TEXT;");
-  legacyDb.prepare("INSERT INTO messages (sender_id, recipient_id, text, status) VALUES (?, ?, ?, ?)").run(master.id, worker.id, "legacy pending text", "pending");
-  legacyDb.prepare("INSERT INTO messages (sender_id, recipient_id, text, status) VALUES (?, ?, ?, ?)").run(master.id, worker.id, "legacy uncertain text", "uncertain");
-  legacyDb.close();
-  const calls: Array<{ provider: Provider; agentId: string; prompt: string }> = [];
-  const runner = new NemoRunner({ dataDirectory: root, runtimes: { claude: fakeRuntime("claude", calls), codex: fakeRuntime("codex", calls) } });
+  let runner: NemoRunner | undefined;
   try {
+    const workspace = path.join(root, "workspace");
+    await mkdir(workspace);
+    const seed = new AgentStore(path.join(root, "nemo.sqlite"));
+    let masterId: string; let workerId: string;
+    try {
+      const master = makeAgent(seed, "master", "master", null, workspace);
+      const worker = makeAgent(seed, "worker", "worker", null, workspace);
+      masterId = master.id; workerId = worker.id;
+      seed.updateAgent(worker.id, { status: "working", providerConversationId: "legacy-worker-session" });
+    } finally { seed.close(); }
+    const legacyDb = new Database(path.join(root, "nemo.sqlite"));
+    try {
+      legacyDb.exec("ALTER TABLE messages ADD COLUMN status TEXT NOT NULL DEFAULT 'pending'; ALTER TABLE messages ADD COLUMN delivered_at TEXT;");
+      legacyDb.prepare("INSERT INTO messages (sender_id, recipient_id, text, status) VALUES (?, ?, ?, ?)").run(masterId!, workerId!, "legacy pending text", "pending");
+      legacyDb.prepare("INSERT INTO messages (sender_id, recipient_id, text, status) VALUES (?, ?, ?, ?)").run(masterId!, workerId!, "legacy uncertain text", "uncertain");
+    } finally { legacyDb.close(); }
+    const calls: Array<{ provider: Provider; agentId: string; prompt: string }> = [];
+    const codex = fakeRuntime("codex", calls);
+    runner = new NemoRunner({ dataDirectory: root, runtimes: { claude: fakeRuntime("claude", calls), codex } });
     await runner.start();
-    await waitUntil(() => runner.store.getAgent(worker.id)?.status === "idle");
-    assert.notEqual(runner.store.getAgent(worker.id)?.status, "finished");
+    await waitUntil(() => runner!.store.getAgent(workerId)?.status === "idle");
+    assert.equal(codex.hasLiveSession(workerId!), true, "Codex restoration opened the worker's native session");
+    assert.equal(runner.dashboardLastErrors[workerId!], undefined, "workspace/session restoration completed without an error");
+    assert.notEqual(runner.store.getAgent(workerId!)?.status, "finished");
     const inspectDb = new Database(path.join(root, "nemo.sqlite"), { readonly: true });
-    assert.deepEqual((inspectDb.prepare("SELECT text, status FROM messages WHERE recipient_id = ? ORDER BY id").all(worker.id) as Array<{ text: string; status: string }>),
-      [{ text: "legacy pending text", status: "pending" }, { text: "legacy uncertain text", status: "uncertain" }]);
-    const columns = (inspectDb.prepare("PRAGMA table_info(messages)").all() as Array<{ name: string }>).map(column => column.name);
-    inspectDb.close();
-    assert.equal(columns.includes("status"), true);
-    assert.equal(calls.some(call => call.prompt.includes("legacy pending text") || call.prompt.includes("legacy uncertain text")), false);
-  } finally { await runner.close(); await rm(root, { recursive: true, force: true }); }
+    try {
+      assert.deepEqual((inspectDb.prepare("SELECT text, status FROM messages WHERE recipient_id = ? ORDER BY id").all(workerId!) as Array<{ text: string; status: string }>),
+        [{ text: "legacy pending text", status: "pending" }, { text: "legacy uncertain text", status: "uncertain" }]);
+      const columns = (inspectDb.prepare("PRAGMA table_info(messages)").all() as Array<{ name: string }>).map(column => column.name);
+      assert.equal(columns.includes("status"), true);
+      assert.equal(calls.some(call => call.prompt.includes("legacy pending text") || call.prompt.includes("legacy uncertain text")), false);
+    } finally { inspectDb.close(); }
+  } finally {
+    try { await runner?.close(); } finally { await rm(root, { recursive: true, force: true }); }
+  }
 });
 
 test("startup restores a persisted working seat from the provider session state", async () => {
@@ -1020,7 +1033,7 @@ test("read-only agents can message and report but cannot manage agents", async (
   const store = new AgentStore(path.join(root, "nemo.sqlite"));
   const master = store.createAgent({ id: "master", name: "master", provider: "claude", role: "master", teamId: null, workspace: root, providerConversationId: null, permissionProfile: "read-only" });
   const team = store.createTeam("team", "Team");
-  const lead = makeAgent(store, "lead", "lead", team.id);
+  const lead = makeAgent(store, "lead", "lead", team.id, root);
   store.setTeamLead(team.id, lead.id);
   const service = new LocalIpcServer(store);
   try {
@@ -1120,8 +1133,8 @@ test("runner attempts IPC and store cleanup after a provider close rejects", asy
   } finally { await rm(root, { recursive: true, force: true }); }
 });
 
-function makeAgent(store: AgentStore, id: string, role: "master" | "lead" | "worker", teamId: string | null) {
-  return store.createAgent({ id, name: id, provider: "codex", role, teamId, workspace: "/tmp",
+function makeAgent(store: AgentStore, id: string, role: "master" | "lead" | "worker", teamId: string | null, workspace: string) {
+  return store.createAgent({ id, name: id, provider: "codex", role, teamId, workspace,
     providerConversationId: null, permissionProfile: "command" });
 }
 
