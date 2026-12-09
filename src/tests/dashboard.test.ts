@@ -893,6 +893,74 @@ test("effort API validates harness choices and persists role inheritance and age
   }
 });
 
+test("effort cap API is same-origin guarded, validates levels, persists, and shows a user-set level above the cap flagged", async () => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "nemo-dashboard-effort-cap-"));
+  const codex = fakeRuntime("codex");
+  codex.listModels = async () => ({ defaultModel: "codex-effort", models: [
+    { value: "codex-effort", displayName: "Codex Effort", supportedEffortLevels: ["low", "medium", "high", "xhigh"], defaultEffortLevel: "medium" }] });
+  const runner = new NemoRunner({ dataDirectory: root, runtimes: { antigravity: fakeRuntime("antigravity"), claude: fakeRuntime("claude"), codex } });
+  const dashboard = new NemoDashboard(runner);
+  try {
+    await runner.start();
+    const worker = runner.store.createAgent({ id: "cap-worker", name: "Cap worker", provider: "codex", role: "worker", teamId: null,
+      assignedRole: "default-worker", workspace: root, providerConversationId: null, permissionProfile: "command", model: "codex-effort", modelOverride: true,
+      effort: "xhigh", effortOverride: true });
+    await dashboard.start();
+    const origin = new URL(dashboard.url).origin;
+    const page = await (await fetch(dashboard.url)).text();
+    const token = /<meta name="nemo-session" content="([A-Za-z0-9_-]+)">/.exec(page)?.[1];
+    assert.ok(token);
+    const capUrl = new URL("api/settings/effort-cap", dashboard.url);
+    const body = JSON.stringify({ effortCap: "medium" });
+    // Same-origin session check, table-driven: no session and a wrong Origin are refused and change nothing.
+    for (const [label, headers, status] of [
+      ["no session", { "Content-Type": "application/json", Origin: origin }, 403],
+      ["wrong origin", { "Content-Type": "application/json", Origin: "http://evil.example", "X-Nemo-Session": token }, 403],
+      ["correct", { "Content-Type": "application/json", Origin: origin, "X-Nemo-Session": token }, 200],
+    ] as const) {
+      const response = await fetch(capUrl, { method: "POST", headers, body });
+      assert.equal(response.status, status, label);
+      assert.equal(runner.store.getGlobalEffortCap(), status === 200 ? "medium" : null, label);
+    }
+    const headers = { "Content-Type": "application/json", Origin: origin, "X-Nemo-Session": token };
+    const invalid = await fetch(capUrl, { method: "POST", headers, body: JSON.stringify({ effortCap: "ludicrous" }) });
+    assert.equal(invalid.status, 400);
+    assert.equal(runner.store.getGlobalEffortCap(), "medium", "an invalid level changes nothing");
+
+    // The user-set xhigh stays as chosen and is flagged, never clamped.
+    const state = await (await fetch(new URL("api/state", dashboard.url))).json() as { globalEffortCap: string | null;
+      agents: Array<{ id: string; effort: string | null; effortCap: string | null; effortAboveCapByUser: boolean; effortMode: string }> };
+    assert.equal(state.globalEffortCap, "medium");
+    const shown = state.agents.find(agent => agent.id === worker.id);
+    assert.deepEqual([shown?.effort, shown?.effortCap, shown?.effortAboveCapByUser, shown?.effortMode], ["xhigh", "medium", true, "fixed"]);
+    assert.equal(runner.store.getAgent(worker.id)?.effort, "xhigh");
+
+    // A role cap is saved with the role, kept when a later save omits it, and cleared with null.
+    const roleUrl = new URL("api/roles/default-worker", dashboard.url);
+    const saveRole = (extra: Record<string, unknown>) => fetch(roleUrl, { method: "POST", headers,
+      body: JSON.stringify({ codexModel: "", codexEffort: "", claudeModel: "", claudeEffort: "", instructions: "", ...extra }) });
+    assert.equal((await saveRole({ effortCap: "low" })).status, 200);
+    assert.equal(runner.store.getRoleDefinition("default-worker")?.effortCap, "low");
+    assert.equal((await saveRole({})).status, 200);
+    assert.equal(runner.store.getRoleDefinition("default-worker")?.effortCap, "low", "omitting the cap keeps it");
+    assert.equal((await saveRole({ effortCap: null })).status, 200);
+    assert.equal(runner.store.getRoleDefinition("default-worker")?.effortCap, null);
+    assert.equal((await saveRole({ effortCap: "ludicrous" })).status, 400);
+
+    // Clearing the global cap.
+    assert.equal((await fetch(capUrl, { method: "POST", headers, body: JSON.stringify({ effortCap: null }) })).status, 200);
+    assert.equal(runner.store.getGlobalEffortCap(), null);
+    // The shared ladder is served to the page.
+    const ladder = await fetch(new URL("effort-levels.js", dashboard.url));
+    assert.equal(ladder.status, 200);
+    assert.match(await ladder.text(), /xhigh/);
+  } finally {
+    await dashboard.close();
+    await runner.close();
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
 test("HTTP and runner message limits preserve raw and trimmed boundary checks", async () => {
   const root = await mkdtemp(path.join(os.tmpdir(), "nemo-message-limit-api-"));
   const runner = new NemoRunner({ dataDirectory: root, runtimes: { antigravity: fakeRuntime("antigravity"), claude: fakeRuntime("claude"), codex: fakeRuntime("codex") } });

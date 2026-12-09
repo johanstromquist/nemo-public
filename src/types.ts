@@ -20,6 +20,8 @@ export interface RoleDefinition {
   providerModels?: Partial<Record<ProviderId, string>>;
   providerEfforts?: Partial<Record<ProviderId, string>>;
   instructions: string;
+  /** Optional maximum for agent-selected effort and Auto mode; a level the user set explicitly is flagged when above it, not clamped. Null means no role cap. */
+  effortCap?: string | null;
 }
 /** Provider catalog choice. Resolved aliases and optional effort choices come from the harness. */
 export interface ProviderModelOption {
@@ -193,6 +195,10 @@ export interface AgentRecord {
   modelOverride?: boolean;
   effort?: string | null;
   effortOverride?: boolean;
+  /** True when a supervisor selected this fixed level; those selections are subject to effort caps at launch. */
+  effortAgentSelected?: boolean;
+  /** Level an Auto-effort seat currently runs at; null uses the model default. Meaningful only while the seat's effort mode is "auto". */
+  autoEffort?: string | null;
   reportedModel: string | null;
   teamId: string | null;
   /** Derived supervisor. Leads report to Nemo Control and workers report to their current team lead. */

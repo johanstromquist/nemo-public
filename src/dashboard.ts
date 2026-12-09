@@ -18,7 +18,8 @@ import { fullModelId, setupConfirmationsMatch, setupRolesReady } from "./setup-w
 import { MAX_PDF_BYTES } from "./chat-attachments.js";
 import type { Provider, RoleDefinition } from "./types.js";
 import { providerMetadata, isRuntimeProvider, RUNTIME_PROVIDER_IDS } from "./provider/metadata.js";
-import { effortForRole } from "./roles.js";
+import { AUTO_EFFORT, effortForRole } from "./roles.js";
+import { EFFORT_LEVELS } from "./effort-levels.js";
 import { openExternalUrl } from "./open-browser.js";
 import { pickFolder } from "./pick-folder.js";
 import { CodexGuardUnavailableError } from "./provider/codex-project-guard.js";
@@ -275,6 +276,11 @@ export class NemoDashboard {
       if (request.method === "GET" && url.pathname === "/dashboard-settings.js") {
         response.setHeader("Content-Type", "text/javascript; charset=utf-8");
         response.end(await readFile(path.join(here, "dashboard-settings.js"))); return;
+      }
+      // Static module with the effort ladder, shared with the settings panel's cap choices.
+      if (request.method === "GET" && url.pathname === "/effort-levels.js") {
+        response.setHeader("Content-Type", "text/javascript; charset=utf-8");
+        response.end(await readFile(path.join(here, "effort-levels.js"))); return;
       }
       if (request.method === "GET" && url.pathname === "/composer-drafts.js") {
         response.setHeader("Content-Type", "text/javascript; charset=utf-8");
@@ -563,12 +569,21 @@ export class NemoDashboard {
           if (typeof body.name !== "string" || !body.name.trim()) { this.fail(response, 400, "Team name is required."); return; }
           this.json(response, 201, this.runner.createDashboardTeam(body.name)); return;
         }
+        // POST /api/settings/effort-cap stores the installation-wide maximum for agent-selected effort; null removes it. The cap is unset by default.
+        if (url.pathname === "/api/settings/effort-cap") {
+          if (body.effortCap !== null && (typeof body.effortCap !== "string" || !(EFFORT_LEVELS as readonly string[]).includes(body.effortCap))) {
+            this.fail(response, 400, "Effort cap must be No cap or a supported level."); return;
+          }
+          this.runner.store.setGlobalEffortCap(body.effortCap as string | null);
+          this.json(response, 200, { effortCap: this.runner.store.getGlobalEffortCap() }); return;
+        }
         // POST /api/roles creates one custom worker role from its model and instruction settings.
         if (url.pathname === "/api/roles") {
           const role = roleInput(body);
           if (!role.key || !role.name) { this.fail(response, 400, "Custom role name is required."); return; }
           const previous = this.runner.store.getRoleDefinition(role.key);
-          const mergedRole = previous ? { ...role, providerModels: { ...previous.providerModels, ...role.providerModels }, providerEfforts: { ...previous.providerEfforts, ...role.providerEfforts } } : role;
+          const { effortCapSpecified: _effortCapSpecified, ...roleValues } = role;
+          const mergedRole = previous ? { ...roleValues, providerModels: { ...previous.providerModels, ...role.providerModels }, providerEfforts: { ...previous.providerEfforts, ...role.providerEfforts } } : roleValues;
           await validateRoleEfforts(this.runner, mergedRole, role.key);
           const effortResets = await roleModelEffortFallbacks(this.runner, mergedRole, previous);
           const saved = this.runner.store.saveCustomRole(mergedRole, effortResets);
@@ -583,11 +598,15 @@ export class NemoDashboard {
           await validateRoleEfforts(this.runner, values, current.key);
           const savedValues = { ...values, key: current.key, providerModels: { ...current.providerModels, ...values.providerModels }, providerEfforts: { ...current.providerEfforts, ...values.providerEfforts } };
           const effortResets = await roleModelEffortFallbacks(this.runner, savedValues, current);
+          // A save that omits effortCap leaves the role's cap as it was; null clears it.
+          const { effortCapSpecified: _effortCapSpecified, ...roleValues } = values;
           const saved = current.kind === "custom-worker"
-            ? this.runner.store.saveCustomRole({ ...values, key: current.key, name: values.name || current.name }, effortResets)
+            ? this.runner.store.saveCustomRole({ ...roleValues, key: current.key, name: values.name || current.name,
+              effortCap: values.effortCapSpecified ? values.effortCap : current.effortCap ?? null }, effortResets)
             : this.runner.store.updateBuiltinRole({ key: current.key, claudeModel: values.claudeModel, codexModel: values.codexModel,
               claudeEffort: values.claudeEffort, codexEffort: values.codexEffort, providerModels: savedValues.providerModels,
               providerEfforts: savedValues.providerEfforts, instructions: values.instructions,
+              effortCap: values.effortCapSpecified ? values.effortCap : current.effortCap ?? null,
               ...(values.defaultProvider ? { defaultProvider: values.defaultProvider } : {}) }, effortResets);
           this.json(response, 200, saved); return;
         }
@@ -912,7 +931,7 @@ async function readBinaryBody(request: IncomingMessage, maximum: number): Promis
   return Buffer.concat(chunks, size);
 }
 
-function roleInput(body: Record<string, unknown>): { key: string; name: string; claudeModel: string; codexModel: string; claudeEffort: string; codexEffort: string; providerModels: Record<string, string>; providerEfforts: Record<string, string>; instructions: string; defaultProvider?: Provider } {
+function roleInput(body: Record<string, unknown>): { key: string; name: string; claudeModel: string; codexModel: string; claudeEffort: string; codexEffort: string; providerModels: Record<string, string>; providerEfforts: Record<string, string>; instructions: string; effortCap: string | null; effortCapSpecified?: boolean; defaultProvider?: Provider } {
   const key = typeof body.key === "string" ? body.key.trim() : "";
   const name = typeof body.name === "string" ? body.name.trim() : "";
   const claudeModel = typeof body.claudeModel === "string" ? body.claudeModel.trim() : "";
@@ -922,6 +941,10 @@ function roleInput(body: Record<string, unknown>): { key: string; name: string; 
   const providerModels = readProviderRoleValues(body.providerModels, { claude: claudeModel, codex: codexModel });
   const providerEfforts = readProviderRoleValues(body.providerEfforts, { claude: claudeEffort, codex: codexEffort });
   const instructions = typeof body.instructions === "string" ? body.instructions : "";
+  const effortCap = body.effortCap === undefined || body.effortCap === null || body.effortCap === "" ? null : body.effortCap;
+  if (effortCap !== null && (typeof effortCap !== "string" || !(EFFORT_LEVELS as readonly string[]).includes(effortCap))) {
+    throw new DashboardClientError(400, "Role effort cap must be No cap or a supported level.");
+  }
   if ((key && !/^[a-z0-9][a-z0-9-]{1,63}$/.test(key)) || name.length > 80 || claudeModel.length > 200 || codexModel.length > 200
     || claudeEffort.length > 40 || codexEffort.length > 40 || instructions.length > 20_000) {
     throw new DashboardClientError(400, "Role key, name, model or instructions exceed the supported format.");
@@ -938,7 +961,7 @@ function roleInput(body: Record<string, unknown>): { key: string; name: string; 
   }
   return { key, name, claudeModel: providerModels.claude ?? claudeModel, codexModel: providerModels.codex ?? codexModel,
     claudeEffort: providerEfforts.claude ?? claudeEffort, codexEffort: providerEfforts.codex ?? codexEffort,
-    providerModels, providerEfforts, instructions, ...(defaultProvider ? { defaultProvider } : {}) };
+    providerModels, providerEfforts, instructions, effortCap, effortCapSpecified: Object.hasOwn(body, "effortCap"), ...(defaultProvider ? { defaultProvider } : {}) };
 }
 
 function readProviderRoleValues(value: unknown, legacy: Record<string, string>): Record<string, string> {
@@ -963,6 +986,8 @@ async function supportsEffort(runner: NemoRunner, provider: Provider, modelValue
   const selectedModel = modelValue?.trim() || catalog.defaultModel;
   if (!selectedModel) return false;
   const model = catalog.models.find(item => item.value === selectedModel || item.resolvedModel === selectedModel || fullModelId(provider, item) === selectedModel);
+  // Auto is a mode rather than a provider level, so any model that exposes effort levels can run it.
+  if (effort === AUTO_EFFORT) return Boolean(model?.supportedEffortLevels?.length);
   return Boolean(model?.supportedEffortLevels?.includes(effort));
 }
 

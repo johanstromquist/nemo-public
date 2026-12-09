@@ -8,7 +8,7 @@ import { fullModelId, preselectedModels, setupSelectionsReady, type SetupChoiceC
 import { loadProviderModelCatalog, modelCatalogChoices, modelForSelection, type ModelSelectChoice } from "./dashboard-model-options.js";
 import { ComposerDraftState } from "./composer-drafts.js";
 import { DashboardSettings, type DashboardRemoteStatus } from "./dashboard-settings.js";
-import { rolesAvailableForAgent, modelForRole } from "./roles.js";
+import { AUTO_EFFORT, rolesAvailableForAgent, modelForRole } from "./roles.js";
 import { providerMetadata, RUNTIME_PROVIDER_IDS, isRuntimeProvider } from "./provider/metadata.js";
 
 const session = document.querySelector<HTMLMetaElement>('meta[name="nemo-session"]')?.content ?? "";
@@ -805,6 +805,20 @@ function inspectorRow(label: string, value: string): HTMLElement {
   const row = node("div"); row.className = "inspector-row"; row.append(node("span", label), node("span", value)); row.lastElementChild!.className = "inspector-value"; return row;
 }
 
+/** Overview's read-only effort line: the mode, the level in force, the cap, and a flag when a level the user set is above the cap. */
+function effortStatusRow(agent: DashboardAgent): HTMLElement {
+  const level = agent.effectiveEffort ?? "model default";
+  const cap = agent.effortCap ? ` · cap ${agent.effortCap}` : "";
+  const row = inspectorRow("Effort", agent.effortMode === "auto" ? `Auto · ${level}${cap}`
+    : agent.effortAboveCapByUser ? `${level} · above the ${agent.effortCap} cap` : `${level}${cap}`);
+  row.dataset.effortMode = agent.effortMode;
+  if (agent.effortAboveCapByUser) {
+    row.classList.add("effort-flag");
+    row.title = "You set this level above the effort cap. Nemo keeps it as chosen; the cap limits only what agents choose for themselves.";
+  }
+  return row;
+}
+
 function renderOverview(current: DashboardState, agent: DashboardAgent | undefined): void {
   const root = document.querySelector<HTMLElement>('[data-section="overview"]')!;
   let counts = root.querySelector<HTMLElement>(".overview-counts");
@@ -832,7 +846,7 @@ function renderOverviewAgent(workspace: HTMLElement, current: DashboardState, ag
     if (agent.lastError) {
       const lastError = node("p", `Last error: ${agent.lastError}`); lastError.className = "notice-line"; workspace.append(lastError);
     }
-    workspace.append(inspectorRow("Name", dashboardAgentDisplayName(agent)));
+    workspace.append(inspectorRow("Name", dashboardAgentDisplayName(agent)), effortStatusRow(agent));
     const roleField = node("label"); roleField.className = "field"; roleField.append(node("span", "Role"));
     const roleSelect = node("select");
     for (const role of rolesAvailableForAgent(agent.role, current.roles)) {
@@ -909,11 +923,11 @@ function renderOverviewAgent(workspace: HTMLElement, current: DashboardState, ag
       effortField.hidden = levels.length === 0;
       if (!levels.length) { effortSelect.replaceChildren(); return; }
       const inherited = { value: "", label: selectedAgent.effortOverride && !selectedAgent.effort ? "Use model default" : "Use role’s effort" };
-      const choicesWithSaved = [inherited, ...levels.map(level => ({ value: level, label: level }))];
+      const choicesWithSaved = [inherited, { value: AUTO_EFFORT, label: "Auto (agent decides)" }, ...levels.map(level => ({ value: level, label: level }))];
       const currentEffectiveModel = selectedAgent.reportedModel ?? selectedAgent.model ?? (roleModel || catalog.defaultModel);
       const sameModel = provider === selectedAgent.provider && effectiveModel === currentEffectiveModel;
       const selectedEffort = sameModel && selectedAgent.effortOverride ? selectedAgent.effort ?? "" : "";
-      if (selectedEffort && !levels.includes(selectedEffort)) choicesWithSaved.push({ value: selectedEffort, label: `${selectedEffort} (saved)` });
+      if (selectedEffort && selectedEffort !== AUTO_EFFORT && !levels.includes(selectedEffort)) choicesWithSaved.push({ value: selectedEffort, label: `${selectedEffort} (saved)` });
       effortSelect.replaceChildren(...choicesWithSaved.map(choice => { const option = node("option", choice.label); option.value = choice.value; return option; }));
       effortSelect.value = selectedEffort;
     };
@@ -1017,7 +1031,7 @@ function renderOverviewAgent(workspace: HTMLElement, current: DashboardState, ag
 
 function agentInspectorValues(agent: DashboardAgent | undefined): unknown {
   return agent ? [agent.id, agent.name, agent.provider, agent.role, agent.assignedRole, agent.model,
-    agent.modelOverride, agent.effort, agent.effortOverride, agent.reportedModel, agent.permissionProfile, agent.workspace, agent.status, agent.lastError] : null;
+    agent.modelOverride, agent.effort, agent.effortOverride, agent.autoEffort, agent.effortMode, agent.effectiveEffort, agent.effortCap, agent.effortAboveCapByUser, agent.reportedModel, agent.permissionProfile, agent.workspace, agent.status, agent.lastError] : null;
 }
 
 function renderInspectorPart(key: string, root: HTMLElement, values: unknown, draw: () => void, preserveFocus = false): void {

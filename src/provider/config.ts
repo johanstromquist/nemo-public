@@ -39,7 +39,7 @@ export async function prepareRuntimeConfig(agent: AgentRecord, appData: string, 
     hooks: { PreToolUse: [{ matcher: ".*", hooks: [{ type: "command", command: hookCommand, timeout: 4 }] }] },
   };
   if (agent.permissionProfile === "read-only") {
-    settings.permissions = { allow: ["Read", "Glob", "Grep", "mcp__nemo__list_agents", "mcp__nemo__list_channels", "mcp__nemo__send_message", "mcp__nemo__list_messages", "mcp__nemo__read_agent_history", "mcp__nemo__report_result"], deny: ["Bash", "Edit", "Write", "NotebookEdit"] };
+    settings.permissions = { allow: ["Read", "Glob", "Grep", "mcp__nemo__list_agents", "mcp__nemo__list_channels", "mcp__nemo__send_message", "mcp__nemo__list_messages", "mcp__nemo__read_agent_history", "mcp__nemo__report_result", "mcp__nemo__set_effort"], deny: ["Bash", "Edit", "Write", "NotebookEdit"] };
     settings.defaultMode = "dontAsk";
   }
   await writeFile(hookConfigPath, JSON.stringify(settings, null, 2), { mode: 0o600 });

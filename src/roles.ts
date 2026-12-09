@@ -22,10 +22,34 @@ function legacyRoleValue(provider: ProviderId, claudeValue: string | undefined, 
   }
 }
 
-export function configuredEffortForAgent(agent: Pick<AgentRecord, "provider" | "assignedRole" | "effort" | "effortOverride">,
+/**
+ * Stored in an agent's `effort` (with `effortOverride`), or in a role's effort, when the agent manages its own effort level.
+ * It is a mode, not a provider level: it never reaches a harness, which receives `autoEffort` instead.
+ * Nothing selects it by default; the user must choose it for a seat or a role.
+ */
+export const AUTO_EFFORT = "auto";
+
+/**
+ * The effort an agent is configured with: its own override, else its role's. May be the "auto" mode.
+ * An agent that inherits its role's effort does not reliably carry that value on its own record, so callers decide from here.
+ */
+export function configuredEffortSetting(agent: Pick<AgentRecord, "provider" | "assignedRole" | "effort" | "effortOverride">,
   role: RoleDefinition | undefined): string | null {
   if (agent.effortOverride) return agent.effort ?? null;
   return role?.key === agent.assignedRole ? effortForRole(agent.provider, role) : null;
+}
+
+/** True when the agent manages its own effort, whether chosen for the seat or inherited from its role. */
+export function isAutoEffortAgent(agent: Pick<AgentRecord, "provider" | "assignedRole" | "effort" | "effortOverride">,
+  role: RoleDefinition | undefined): boolean {
+  return configuredEffortSetting(agent, role) === AUTO_EFFORT;
+}
+
+/** The level a harness receives: a fixed setting as saved, or for Auto the level last chosen for the agent (null until one is, meaning the model default). */
+export function configuredEffortForAgent(agent: Pick<AgentRecord, "provider" | "assignedRole" | "effort" | "effortOverride" | "autoEffort">,
+  role: RoleDefinition | undefined): string | null {
+  const setting = configuredEffortSetting(agent, role);
+  return setting === AUTO_EFFORT ? agent.autoEffort ?? null : setting;
 }
 
 export function configuredModelForAgent(agent: Pick<AgentRecord, "provider" | "assignedRole" | "model" | "modelOverride">,

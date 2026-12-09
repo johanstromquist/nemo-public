@@ -6,7 +6,8 @@ const DatabaseRuntime = loadBetterSqlite(() => createRequire(import.meta.url)("b
 import { mkdirSync } from "node:fs";
 import path from "node:path";
 import type { AgentRecord, AgentRole, ArtifactRecord, AssignmentRecord, AssignmentStatus, ChatAttachmentInput, ChatAttachmentSummary, ConversationNotice, NativeMessageLocator, NativeSessionReference, Provider, ProviderPlanStatus, RoleDefinition, RoleKind, ScheduledPromptRecord, TeamRecord, TokenUsage } from "./types.js";
-import { canAssignRoleToAgent, effortForRole, modelForRole } from "./roles.js";
+import { AUTO_EFFORT, canAssignRoleToAgent, effortForRole, isAutoEffortAgent, modelForRole } from "./roles.js";
+import { EFFORT_LEVELS } from "./effort-levels.js";
 import { RUNTIME_PROVIDER_IDS } from "./provider/metadata.js";
 import { isAccent, type Accent } from "./accent.js";
 import { initializeStoreSchema } from "./store-schema.js";
@@ -29,7 +30,7 @@ export class DuplicateAgentNameError extends Error {
 /** Internal store record retaining the private path used to serve an artefact. */
 export interface StoredArtifact extends ArtifactRecord { storagePath: string; }
 type AgentCreateInput = Omit<AgentRecord, "status" | "finishedReason" | "parentId" | "assignedRole" | "model" | "reportedModel" | "modelOverride">
-  & Partial<Pick<AgentRecord, "assignedRole" | "model" | "reportedModel" | "modelOverride" | "effort" | "effortOverride">>;
+  & Partial<Pick<AgentRecord, "assignedRole" | "model" | "reportedModel" | "modelOverride" | "effort" | "effortOverride" | "effortAgentSelected">>;
 const masterAgentIdQuery = "SELECT id FROM agents WHERE role = 'master' ORDER BY created_at, name, id LIMIT 1";
 
 // The team table owns worker supervision, so team moves and lead changes take effect on the next read.
@@ -252,16 +253,29 @@ export class AgentStore {
   }
 
   listRoleDefinitions(): RoleDefinition[] {
-    return (this.db.prepare("SELECT role_key, name, kind, claude_model, codex_model, claude_effort, codex_effort, provider_models_json, provider_efforts_json, instructions, default_provider FROM role_definitions ORDER BY CASE kind WHEN 'nemo-control' THEN 0 WHEN 'team-lead' THEN 1 WHEN 'default-worker' THEN 2 ELSE 3 END, name").all() as RoleDefinitionRow[]).map(roleFromRow);
+    return (this.db.prepare("SELECT role_key, name, kind, claude_model, codex_model, claude_effort, codex_effort, provider_models_json, provider_efforts_json, instructions, default_provider, effort_cap FROM role_definitions ORDER BY CASE kind WHEN 'nemo-control' THEN 0 WHEN 'team-lead' THEN 1 WHEN 'default-worker' THEN 2 ELSE 3 END, name").all() as RoleDefinitionRow[]).map(roleFromRow);
   }
 
   getRoleDefinition(key: string): RoleDefinition | undefined {
-    const row = this.db.prepare("SELECT role_key, name, kind, claude_model, codex_model, claude_effort, codex_effort, provider_models_json, provider_efforts_json, instructions, default_provider FROM role_definitions WHERE role_key = ?").get(key) as RoleDefinitionRow | undefined;
+    const row = this.db.prepare("SELECT role_key, name, kind, claude_model, codex_model, claude_effort, codex_effort, provider_models_json, provider_efforts_json, instructions, default_provider, effort_cap FROM role_definitions WHERE role_key = ?").get(key) as RoleDefinitionRow | undefined;
     return row ? roleFromRow(row) : undefined;
   }
 
   getProjectRoot(): string | undefined {
     return (this.db.prepare("SELECT setting_value FROM app_settings WHERE setting_key = 'project_root'").get() as { setting_value: string } | undefined)?.setting_value;
+  }
+
+  /** Returns the installation-wide maximum for agent-selected effort, or null when uncapped (the default). */
+  getGlobalEffortCap(): string | null {
+    const value = (this.db.prepare("SELECT setting_value FROM app_settings WHERE setting_key = 'effort_cap'").get() as { setting_value: string } | undefined)?.setting_value;
+    return value && (EFFORT_LEVELS as readonly string[]).includes(value) ? value : null;
+  }
+
+  /** Stores the installation-wide effort cap; null removes it. */
+  setGlobalEffortCap(value: string | null): void {
+    if (value !== null && !(EFFORT_LEVELS as readonly string[]).includes(value)) throw new Error("Effort cap must be a supported level or null.");
+    this.db.prepare("INSERT INTO app_settings (setting_key, setting_value) VALUES ('effort_cap', ?) ON CONFLICT(setting_key) DO UPDATE SET setting_value = excluded.setting_value").run(value ?? "");
+    this.publish();
   }
 
   getStartFailureCounts(): Record<string, number> {
@@ -302,15 +316,15 @@ export class AgentStore {
     this.publish();
   }
 
-  saveCustomRole(role: Pick<RoleDefinition, "key" | "name" | "claudeModel" | "codexModel" | "instructions"> & Partial<Pick<RoleDefinition, "claudeEffort" | "codexEffort" | "providerModels" | "providerEfforts">>,
+  saveCustomRole(role: Pick<RoleDefinition, "key" | "name" | "claudeModel" | "codexModel" | "instructions"> & Partial<Pick<RoleDefinition, "claudeEffort" | "codexEffort" | "providerModels" | "providerEfforts" | "effortCap">>,
     effortResets: ReadonlyMap<string, string | null> = new Map()): RoleDefinition {
     const saved = this.batch(() => this.db.transaction(() => {
     const current = this.getRoleDefinition(role.key);
-    this.db.prepare(`INSERT INTO role_definitions (role_key, name, kind, claude_model, codex_model, claude_effort, codex_effort, provider_models_json, provider_efforts_json, instructions, built_in)
-      VALUES (@key, @name, 'custom-worker', @claudeModel, @codexModel, @claudeEffort, @codexEffort, @providerModelsJson, @providerEffortsJson, @instructions, 0)
+    this.db.prepare(`INSERT INTO role_definitions (role_key, name, kind, claude_model, codex_model, claude_effort, codex_effort, provider_models_json, provider_efforts_json, instructions, built_in, effort_cap)
+      VALUES (@key, @name, 'custom-worker', @claudeModel, @codexModel, @claudeEffort, @codexEffort, @providerModelsJson, @providerEffortsJson, @instructions, 0, @effortCap)
       ON CONFLICT(role_key) DO UPDATE SET name = excluded.name, claude_model = excluded.claude_model,
         codex_model = excluded.codex_model, claude_effort = excluded.claude_effort, codex_effort = excluded.codex_effort, provider_models_json = excluded.provider_models_json, provider_efforts_json = excluded.provider_efforts_json,
-        instructions = excluded.instructions WHERE role_definitions.built_in = 0`).run({ ...role, claudeEffort: role.claudeEffort ?? "", codexEffort: role.codexEffort ?? "",
+        instructions = excluded.instructions, effort_cap = excluded.effort_cap WHERE role_definitions.built_in = 0`).run({ ...role, claudeEffort: role.claudeEffort ?? "", codexEffort: role.codexEffort ?? "", effortCap: role.effortCap ?? "",
       providerModelsJson: JSON.stringify({ ...role.providerModels, claude: role.claudeModel, codex: role.codexModel }),
       providerEffortsJson: JSON.stringify({ ...role.providerEfforts, claude: role.claudeEffort ?? "", codex: role.codexEffort ?? "" }) });
     const saved = this.getRoleDefinition(role.key);
@@ -332,16 +346,16 @@ export class AgentStore {
     this.publish();
   }
 
-  updateBuiltinRole(role: Pick<RoleDefinition, "key" | "claudeModel" | "codexModel" | "instructions" | "defaultProvider"> & Partial<Pick<RoleDefinition, "claudeEffort" | "codexEffort" | "providerModels" | "providerEfforts">>,
+  updateBuiltinRole(role: Pick<RoleDefinition, "key" | "claudeModel" | "codexModel" | "instructions" | "defaultProvider"> & Partial<Pick<RoleDefinition, "claudeEffort" | "codexEffort" | "providerModels" | "providerEfforts" | "effortCap">>,
     effortResets: ReadonlyMap<string, string | null> = new Map()): RoleDefinition {
     const saved = this.batch(() => this.db.transaction(() => {
-      const result = this.db.prepare(`UPDATE role_definitions SET claude_model = @claudeModel, codex_model = @codexModel, claude_effort = @claudeEffort, codex_effort = @codexEffort, provider_models_json = @providerModelsJson, provider_efforts_json = @providerEffortsJson, instructions = @instructions, default_provider = CASE COALESCE(@defaultProvider, default_provider)
+      const result = this.db.prepare(`UPDATE role_definitions SET claude_model = @claudeModel, codex_model = @codexModel, claude_effort = @claudeEffort, codex_effort = @codexEffort, provider_models_json = @providerModelsJson, provider_efforts_json = @providerEffortsJson, instructions = @instructions, effort_cap = @effortCap, default_provider = CASE COALESCE(@defaultProvider, default_provider)
           WHEN 'claude' THEN CASE WHEN @claudeModel <> '' THEN 'claude' END
           WHEN 'codex' THEN CASE WHEN @codexModel <> '' THEN 'codex' END
           WHEN 'antigravity' THEN CASE WHEN json_extract(@providerModelsJson, '$.antigravity') <> '' THEN 'antigravity' END END WHERE role_key = @key AND built_in = 1`)
         .run({ ...role, claudeEffort: role.claudeEffort ?? "", codexEffort: role.codexEffort ?? "",
           providerModelsJson: JSON.stringify({ ...role.providerModels, claude: role.claudeModel, codex: role.codexModel }),
-          providerEffortsJson: JSON.stringify({ ...role.providerEfforts, claude: role.claudeEffort ?? "", codex: role.codexEffort ?? "" }), defaultProvider: role.defaultProvider ?? null });
+          providerEffortsJson: JSON.stringify({ ...role.providerEfforts, claude: role.claudeEffort ?? "", codex: role.codexEffort ?? "" }), defaultProvider: role.defaultProvider ?? null, effortCap: role.effortCap ?? "" });
       if (result.changes !== 1) throw new Error("Built-in role was not found.");
       const saved = this.getRoleDefinition(role.key)!;
       this.propagateRoleModels(saved, effortResets);
@@ -354,12 +368,16 @@ export class AgentStore {
   private propagateRoleModels(role: RoleDefinition, effortResets: ReadonlyMap<string, string | null> = new Map()): void {
     for (const provider of RUNTIME_PROVIDER_IDS) {
       const model = modelForRole(provider, role) ?? "";
+      // A level chosen under the previous model may not exist on the new one, so Auto seats start over at the model default.
+      this.db.prepare("UPDATE agents SET auto_effort = NULL WHERE assigned_role = ? AND provider = ? AND model_override = 0 AND model IS NOT ?")
+        .run(role.key, provider, model.trim() || null);
       this.db.prepare("UPDATE agents SET model = ? WHERE assigned_role = ? AND provider = ? AND model_override = 0")
         .run(model.trim() || null, role.key, provider);
-      this.db.prepare("UPDATE agents SET effort = ? WHERE assigned_role = ? AND provider = ? AND effort_override = 0")
-        .run(effortForRole(provider, role), role.key, provider);
+      // Seats inheriting the role keep the level they chose only while the role stays on Auto.
+      this.db.prepare("UPDATE agents SET effort = @effort, auto_effort = CASE WHEN @effort = 'auto' THEN auto_effort ELSE NULL END WHERE assigned_role = @role AND provider = @provider AND effort_override = 0")
+        .run({ effort: effortForRole(provider, role), role: role.key, provider });
     }
-    const resetAgentEffort = this.db.prepare(`UPDATE agents SET effort = ?, effort_override = 0
+    const resetAgentEffort = this.db.prepare(`UPDATE agents SET effort = ?, effort_override = 0, auto_effort = NULL, effort_agent_selected = 0
       WHERE id = ? AND assigned_role = ? AND model_override = 0 AND effort_override = 1`);
     for (const [agentId, effort] of effortResets) resetAgentEffort.run(effort, agentId, role.key);
   }
@@ -757,18 +775,19 @@ export class AgentStore {
 
   /**
    * Moves a seat to another provider session and resets reported model state. Effort is cleared (the role's effort for the new
-   * provider applies) unless `effortState` supplies the saved effort and whether it is a user override to carry across.
+   * provider applies) unless `effortState` supplies the saved effort, whether it is a user override, and the level an Auto seat runs at.
    */
   switchAgentRuntime(id: string, provider: Provider, model: string | null, providerConversationId: string | null = null, modelOverride?: boolean,
-    effortState?: { effort: string | null; effortOverride: boolean }): AgentRecord {
+    effortState?: { effort: string | null; effortOverride: boolean; autoEffort?: string | null; effortAgentSelected?: boolean }): AgentRecord {
     const saved = this.db.transaction(() => {
       const current = this.getAgent(id);
       if (!current) throw new Error("Nemo agent was not found.");
       if (current.providerConversationId) this.recordNativeSession(id, current.provider, current.providerConversationId, current.workspace);
       if (providerConversationId) this.recordNativeSession(id, provider, providerConversationId, current.workspace);
       this.db.prepare(`UPDATE agents SET provider = ?, conversation_id = ?, model = ?, reported_model = NULL,
-        status = 'idle', finished_reason = NULL, model_override = ?, effort = ?, effort_override = ? WHERE id = ?`)
-        .run(provider, providerConversationId, model, Number(modelOverride ?? current.modelOverride), effortState?.effort ?? null, Number(effortState?.effortOverride ?? false), id);
+        status = 'idle', finished_reason = NULL, model_override = ?, effort = ?, effort_override = ?, auto_effort = ?, effort_agent_selected = ? WHERE id = ?`)
+        .run(provider, providerConversationId, model, Number(modelOverride ?? current.modelOverride), effortState?.effort ?? null, Number(effortState?.effortOverride ?? false),
+          effortState?.autoEffort ?? null, Number(effortState?.effortAgentSelected ?? false), id);
       return this.getAgent(id)!;
     })();
     this.publish(id);
@@ -780,7 +799,26 @@ export class AgentStore {
     this.publish(id);
   }
 
-  updateAgentPreferences(id: string, update: { assignedRole?: string; model?: string | null; effort?: string | null }): AgentRecord {
+  /**
+   * Records the level an Auto-effort seat runs at from its next turn; null selects the model default.
+   * Returns false without changing anything when the seat is missing or is not on Auto, by its own choice or its role's.
+   */
+  setAgentAutoEffort(id: string, level: string | null): boolean {
+    const agent = this.getAgent(id);
+    if (!agent || !isAutoEffortAgent(agent, this.getRoleDefinition(agent.assignedRole))) return false;
+    this.db.prepare("UPDATE agents SET auto_effort = ? WHERE id = ?").run(level, id);
+    this.publish(id);
+    return true;
+  }
+
+  /** Records a supervisor-selected fixed effort, distinct from a user's uncapped override. */
+  setAgentSelectedEffort(id: string, level: string | null): boolean {
+    const changed = this.db.prepare("UPDATE agents SET effort = ?, effort_override = 1, effort_agent_selected = 1 WHERE id = ?").run(level, id).changes > 0;
+    if (changed) this.publish(id);
+    return changed;
+  }
+
+  updateAgentPreferences(id: string, update: { assignedRole?: string; model?: string | null; effort?: string | null }, effortSource: "user" | "agent" = "user"): AgentRecord {
     const saved = this.db.transaction(() => {
       const agent = this.getAgent(id);
       if (!agent) throw new Error("Nemo agent was not found.");
@@ -795,6 +833,9 @@ export class AgentStore {
       let modelOverride = Boolean(agent.modelOverride);
       let effort = agent.effort ?? null;
       let effortOverride = Boolean(agent.effortOverride);
+      let effortAgentSelected = Boolean(agent.effortAgentSelected);
+      let autoEffort = agent.autoEffort ?? null;
+      const wasAuto = isAutoEffortAgent(agent, this.getRoleDefinition(agent.assignedRole));
       if (update.model !== undefined) {
         if (update.model === null) {
           modelOverride = false;
@@ -804,13 +845,16 @@ export class AgentStore {
           if (!selected || selected.length > 200) throw new Error("Model must be a non-empty model name up to 200 characters.");
           model = selected;
           modelOverride = true;
-          if (update.effort === undefined) { effort = null; effortOverride = false; }
+          if (update.effort === undefined) { effort = null; effortOverride = false; effortAgentSelected = false; }
+          // The levels a model supports differ, so an Auto choice made for the old model no longer applies.
+          autoEffort = null;
         }
       } else if (update.assignedRole !== undefined && !modelOverride) {
         model = modelForRole(agent.provider, role);
       }
 
       if (update.effort !== undefined) {
+        effortAgentSelected = effortSource === "agent";
         if (update.effort === null) {
           effortOverride = false;
           effort = effortForRole(agent.provider, role);
@@ -820,6 +864,8 @@ export class AgentStore {
         } else {
           const selected = update.effort.trim();
           if (selected.length > 40) throw new Error("Effort must be a supported level.");
+          // Selecting Auto when the seat already runs on Auto (its own choice or its role's) keeps its level unless the model changed above.
+          if (selected !== AUTO_EFFORT || !wasAuto) autoEffort = null;
           effort = selected;
           effortOverride = true;
         }
@@ -827,8 +873,11 @@ export class AgentStore {
         effort = effortForRole(agent.provider, role);
       }
 
-      this.db.prepare("UPDATE agents SET assigned_role = ?, model = ?, model_override = ?, effort = ?, effort_override = ? WHERE id = ?")
-        .run(assignedRole, model, modelOverride ? 1 : 0, effort, effortOverride ? 1 : 0, id);
+      // The chosen level only has meaning while the seat runs on Auto, whether by its own choice or its role's.
+      if ((effortOverride ? effort : effortForRole(agent.provider, role)) !== AUTO_EFFORT) autoEffort = null;
+
+      this.db.prepare("UPDATE agents SET assigned_role = ?, model = ?, model_override = ?, effort = ?, effort_override = ?, auto_effort = ?, effort_agent_selected = ? WHERE id = ?")
+        .run(assignedRole, model, modelOverride ? 1 : 0, effort, effortOverride ? 1 : 0, autoEffort, effortAgentSelected ? 1 : 0, id);
       return this.getAgent(id)!;
     })();
     this.publish(id);
@@ -954,9 +1003,9 @@ export class AgentStore {
 interface AgentRow {
   id: string; name: string; provider: Provider; role: AgentRole; team_id: string | null; effective_parent_id: string | null;
   workspace: string; status: AgentRecord["status"]; conversation_id: string | null;
-  permission_profile: AgentRecord["permissionProfile"]; finished_reason: string | null; assigned_role: string; model: string | null; model_override: number; effort: string | null; effort_override: number; reported_model: string | null;
+  permission_profile: AgentRecord["permissionProfile"]; finished_reason: string | null; assigned_role: string; model: string | null; model_override: number; effort: string | null; effort_override: number; effort_agent_selected: number; auto_effort: string | null; reported_model: string | null;
 }
-interface RoleDefinitionRow { default_provider: Provider | null; role_key: string; name: string; kind: RoleKind; claude_model: string; codex_model: string; claude_effort: string; codex_effort: string; provider_models_json: string; provider_efforts_json: string; instructions: string; }
+interface RoleDefinitionRow { default_provider: Provider | null; role_key: string; name: string; kind: RoleKind; claude_model: string; codex_model: string; claude_effort: string; codex_effort: string; provider_models_json: string; provider_efforts_json: string; instructions: string; effort_cap: string; }
 interface NativeMessageLocatorRow { id: number; message_id: string; sender_id: string; recipient_id: string; session_id: string; created_at: string;
   history_scan_cursor: string | null; history_record_cursor: string | null; history_located: number; }
 interface NativeSessionReferenceRow { id: number; agent_id: string; provider: Provider; session_id: string; workspace: string; created_at: string; }
@@ -1003,7 +1052,7 @@ function artifactFromRow(row: ArtifactRow): StoredArtifact {
 }
 function fromRow(row: AgentRow): AgentRecord {
   return { id: row.id, name: row.name, provider: row.provider, role: row.role, teamId: row.team_id, parentId: row.effective_parent_id,
-    assignedRole: row.assigned_role, model: row.model, modelOverride: Boolean(row.model_override), effort: row.effort, effortOverride: Boolean(row.effort_override), reportedModel: row.reported_model,
+    assignedRole: row.assigned_role, model: row.model, modelOverride: Boolean(row.model_override), effort: row.effort, effortOverride: Boolean(row.effort_override), effortAgentSelected: Boolean(row.effort_agent_selected), autoEffort: row.auto_effort, reportedModel: row.reported_model,
     workspace: row.workspace, status: row.status, providerConversationId: row.conversation_id,
     permissionProfile: row.permission_profile, finishedReason: row.finished_reason };
 }
@@ -1012,7 +1061,7 @@ function roleFromRow(row: RoleDefinitionRow): RoleDefinition {
   const providerEfforts = parseProviderValues(row.provider_efforts_json, { claude: row.claude_effort, codex: row.codex_effort });
   return { key: row.role_key, name: row.name, kind: row.kind, claudeModel: providerModels.claude ?? row.claude_model,
     codexModel: providerModels.codex ?? row.codex_model, claudeEffort: providerEfforts.claude ?? row.claude_effort,
-    codexEffort: providerEfforts.codex ?? row.codex_effort, providerModels, providerEfforts, instructions: row.instructions,
+    codexEffort: providerEfforts.codex ?? row.codex_effort, providerModels, providerEfforts, instructions: row.instructions, effortCap: row.effort_cap || null,
     ...(row.default_provider ? { defaultProvider: row.default_provider } : {}) };
 }
 function parseProviderValues(value: string, legacy: Record<string, string>): Record<string, string> {

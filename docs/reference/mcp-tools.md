@@ -10,7 +10,7 @@ None.
 
 ### Result
 
-Returns the agents visible to the caller. Nemo Control sees all agents. Other agents see themselves, their supervisor, and their teammates. The returned `parentId` is derived from the hierarchy. Leads report to Nemo Control, and workers report to their current team lead. A seat without a supervisor has a null `parentId`.
+Returns the agents visible to the caller. Nemo Control sees all agents. Other agents see themselves, their supervisor, and their teammates. Each record also reports `effortMode` (`auto` or `fixed`), the `effortCap` in force (or null), and `effortAboveCapByUser` when a level you set exceeds the cap. An Auto seat's record shows the level it runs at as `autoEffort`. The returned `parentId` is derived from the hierarchy. Leads report to Nemo Control, and workers report to their current team lead. A seat without a supervisor has a null `parentId`.
 
 ### Errors
 
@@ -103,13 +103,13 @@ Call with `{"agentId":"<agent-id>","teamId":"<team-id>"}`.
 - `teamId` (string or null): required team for the new lead or worker.
 - `provider` (optional `claude`, `codex`, or `antigravity`): explicit harness override. Omit unless the user authorized the override.
 - `workspace` (optional string): explicit workspace override; by default Nemo uses the saved Nemo Control project root.
-- `effort` (optional string): an effort level the new seat's model supports, or `default` for the model's default. When the role sets no effort for the seat's harness, it becomes the seat's own effort, as if the user had chosen it on the seat. It never replaces an effort the user set on the role: the request is refused with a reason and the role's effort stays.
+- `effort` (optional string): an effort level the new seat's model supports, or `default` for the model's default. When the role sets no effort for the seat's harness, it becomes the seat's own effort, as if the user had chosen it on the seat. It never replaces an effort the user set on the role: the request is refused with a reason and the role's effort stays. When the user put the role on Auto, it sets the level the seat starts at and the seat stays on Auto. Nemo clamps every level an agent selects to the effective cap before the seat is created.
 
 ### Result
 
 Returns the created agent record. A lead is assigned to its team; a worker is created under its team lead. The agent starts through Nemo's runner.
 
-When `effort` is passed, the record also carries `effortApplication`: `{applied, level, requested, reason?}`. `level` is the effort the seat has (`default` means the model default). `applied: false` comes with a `reason` and the role's level.
+When `effort` is passed, the record also carries `effortApplication`: `{applied, level, requested, clamped?, cap?, capSource?, reason?}`. `level` is the effort the seat has (`default` means the model default). `clamped` is true when the effective cap lowered the request, and `capSource` is `global` or `role`. `applied: false` comes with a `reason` and the role's level.
 
 ### Errors
 
@@ -127,7 +127,7 @@ Call with `{"name":"Atlas","role":"worker","teamId":"<team-id>"}` from the team 
 - `text` (string): nonblank message.
 - `expectsResult` (optional boolean): set true only for a team lead assigning work to a worker in the same team that must report back.
 - `clientKey` (optional string): idempotency key of 1-128 characters from `A-Z`, `a-z`, `0-9`, `.`, `_`, `:` and `-`. Reuse the same key when retrying a send after a timeout. Keys are remembered per sender for 24 hours; expired keys are removed the next time a key is reserved. Without a key every call delivers, even an identical message.
-- `effort` (optional string): an effort level the recipient's model supports, or `default` for the model's default. Only the recipient's supervisor can set it: a team lead for its workers, and Nemo Control for its leads. When applied it becomes the recipient's own effort, as if the user had chosen it on the seat.
+- `effort` (optional string): an effort level the recipient's model supports, or `default` for the model's default. Only the recipient's supervisor can set it: a team lead for its workers, and Nemo Control for its leads. When the recipient is on Auto it becomes the level the recipient runs at; otherwise it becomes the recipient's own effort, as if the user had chosen it on the seat. Nemo clamps it to the effective cap.
 
 ### Result
 
@@ -141,7 +141,7 @@ A repeat of a `clientKey` is answered before anything is delivered or any result
 
 A failure that confirms the recipient did not accept the message releases the key, so retrying with the same key delivers.
 
-When `effort` is passed, the record also carries `effort`: `{applied, level, requested?, reason?}`. `level` is the effort the recipient has (`default` means the model default). A caller that is not the recipient's supervisor gets `applied: false` with a `reason`, and the message is still delivered. An applied level takes effect from the next turn that starts while the recipient is idle: a recipient that is working finishes its current turn with its current effort and is not restarted, and a message sent to it meanwhile is delivered unchanged.
+When `effort` is passed, the record also carries `effort`: `{applied, level, requested?, clamped?, cap?, capSource?, reason?}`. `level` is the effort the recipient has (`default` means the model default), and `clamped` is true when the effective cap lowered the request. A caller that is not the recipient's supervisor gets `applied: false` with a `reason`, and the message is still delivered. An applied level takes effect from the next turn that starts while the recipient is idle: a recipient that is working finishes its current turn with its current effort and is not restarted, and a message sent to it meanwhile is delivered unchanged.
 
 ### Errors
 
@@ -151,8 +151,25 @@ The caller and recipient must be related by Nemo's parent/team messaging rules. 
 
 Call with `{"recipientId":"<worker-id>","text":"Research the migration options.","expectsResult":true,"clientKey":"migration-research-1","effort":"high"}` from that worker's team lead. If the call times out, repeat it with the same `clientKey`; Nemo returns the earlier result with `duplicate: true` instead of delivering twice. The requested effort is applied only when authorized and supported.
 
+## `set_effort`
+
+Changes the caller's own effort level while its effort is Auto.
+
+### Inputs
+
+- `effort` (string): a level the caller's model supports, or `default` to use the model default.
+
+### Result
+
+Returns `{applied, level, requested, clamped, cap, capSource, appliesFrom}`. `level` is the level recorded after clamping to the effective cap, `clamped` is true when the cap lowered the request, and `capSource` is `global` or `role`. `appliesFrom` is `the next turn that starts while the seat is idle`.
+
+### Errors
+
+A seat whose effort the user set returns an MCP error. An unsupported level returns an error that lists the supported levels. Cap defaults are described in [Set effort caps](../how-to/set-effort-caps.md).
+
 ### Example
 
+Call with `{"effort":"low"}` after a hard step when routine work follows.
 
 ## `schedule_prompt`
 

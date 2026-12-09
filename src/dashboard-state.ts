@@ -2,6 +2,8 @@ import type { Accent } from "./accent.js";
 import type { AgentRecord, AgentStatus, ArtifactRecord, Provider, ProviderPlanStatus, RoleDefinition, TeamRecord, TokenUsage } from "./types.js";
 import { AgentStore, isDecommissioned } from "./store.js";
 import { RUNTIME_PROVIDER_IDS, providerMetadata } from "./provider/metadata.js";
+import { clampEffort, effectiveCap, isAboveCap } from "./effort-levels.js";
+import { AUTO_EFFORT, configuredEffortForAgent, configuredEffortSetting } from "./roles.js";
 
 export interface AgentCounts {
   total: number;
@@ -20,6 +22,16 @@ export interface DashboardAgent {
   modelOverride: boolean;
   effort: string | null;
   effortOverride: boolean;
+  /** Level an Auto seat runs at; null is the model default. */
+  autoEffort: string | null;
+  /** "auto" when the seat or its role is on Auto, otherwise "fixed". */
+  effortMode: "auto" | "fixed";
+  /** The level the seat is configured to run at after the cap: the Auto level, or the fixed level, or null for the model default. */
+  effectiveEffort: string | null;
+  /** The effort cap that applies to this seat (the stricter of the global and role caps), or null. */
+  effortCap: string | null;
+  /** True when a fixed level the user set is above the cap. The level is kept as chosen. */
+  effortAboveCapByUser: boolean;
   reportedModel: string | null;
   teamId: string | null;
   parentId: string | null;
@@ -44,6 +56,8 @@ export interface DashboardState {
   providerModelNames: Record<Provider, Record<string, string>>;
   /** The saved accent tone, or null when none was chosen (the dashboard then shows the default tone). */
   accent: Accent | null;
+  /** Installation-wide maximum for agent-selected effort, or null when uncapped (the default). */
+  globalEffortCap: string | null;
 }
 
 export type DashboardStatePatch = Partial<DashboardState>;
@@ -82,8 +96,18 @@ export function readDashboardState(store: AgentStore, providerDefaults: Record<P
 
   return {
     counts: countAgents(agents),
-    agents: agents.map(({ id, name, provider, role, assignedRole, model, modelOverride, effort, effortOverride, reportedModel, teamId, parentId, workspace, status, permissionProfile, finishedReason }) =>
-      ({ id, name, provider, role, assignedRole, model, modelOverride: Boolean(modelOverride), effort: effort ?? null, effortOverride: Boolean(effortOverride), reportedModel, teamId, parentId, workspace, status, permissionProfile, finishedReason, lastError: lastErrors[id] ?? null })),
+    agents: agents.map(agent => {
+      const { id, name, provider, role, assignedRole, model, modelOverride, effort, effortOverride, autoEffort, reportedModel, teamId, parentId, workspace, status, permissionProfile, finishedReason } = agent;
+      const roleDefinition = store.getRoleDefinition(assignedRole);
+      const cap = effectiveCap(store.getGlobalEffortCap(), roleDefinition?.effortCap).cap;
+      const configured = configuredEffortSetting(agent, roleDefinition);
+      const effortMode = configured === AUTO_EFFORT ? "auto" : "fixed";
+      const effortAboveCapByUser = effortMode === "fixed" && isAboveCap(configured, cap);
+      // The catalog is not read here, so an Auto level is shown clamped only when it names a level above the cap; launch clamps with the model's own levels.
+      const effectiveEffort = effortMode === "auto" ? clampEffort(configuredEffortForAgent(agent, roleDefinition), [], null, cap).applied : configured;
+      return { id, name, provider, role, assignedRole, model, modelOverride: Boolean(modelOverride), effort: effort ?? null, effortOverride: Boolean(effortOverride), autoEffort: autoEffort ?? null,
+        effortMode, effectiveEffort, effortCap: cap, effortAboveCapByUser, reportedModel, teamId, parentId, workspace, status, permissionProfile, finishedReason, lastError: lastErrors[id] ?? null };
+    }),
     teams: store.listTeams().filter(team => !occupiedTeamIds.has(team.id) || activeTeamIds.has(team.id)),
     usage,
     plans,
@@ -92,5 +116,6 @@ export function readDashboardState(store: AgentStore, providerDefaults: Record<P
     providerDefaults,
     providerModelNames,
     accent: store.getAccent(),
+    globalEffortCap: store.getGlobalEffortCap(),
   };
 }
