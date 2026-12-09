@@ -22,7 +22,7 @@ Select a published artefact to preview it. The list shows files published by age
 
 ## Usage
 
-View reported input, output, and cache tokens for Claude Code and Codex. Antigravity does not currently report usage totals, so Nemo shows that usage is unavailable for it. Provider limits, reset times, and the last update appear when the provider supplies them. Nemo collects token totals for the current app run.
+View reported input, output, and cache tokens for Claude Code and Codex. Antigravity does not currently report usage totals, so Nemo shows that usage is unavailable for it. Provider limits, reset times, and the last update appear when the provider supplies them. Token totals are all-time for the Nemo data directory: Nemo stores one record per provider turn in its SQLite database, so the totals survive a restart and a repeated provider turn is counted once. The provider's last reported plan status is also saved and shown again after a restart until a newer report replaces it; a report that carries no plan data does not overwrite it.
 
 ## Settings
 

@@ -739,7 +739,7 @@ test("failed native turns show sanitized conversation errors and fail only their
   }
 });
 
-test("successful native turns aggregate usage in memory without duplicating transcript or usage rows", async () => {
+test("successful native turns store one usage row per provider turn without duplicating transcript, plan or result rows", async () => {
   const root = await mkdtemp(path.join(os.tmpdir(), "nemo-result-persistence-"));
   const pending: Array<{ resolve(result: TurnResult): void }> = [];
   let live = false;
@@ -770,14 +770,14 @@ test("successful native turns aggregate usage in memory without duplicating tran
     await waitUntil(() => runner.dashboardUsage.claude?.input === 1);
     assert.deepEqual(errors, []);
     assert.equal(runner.store.getAgent(agent.id)?.status, "working", "the other accepted submission remains active");
-    assert.deepEqual(nativeTranscriptWriteCounts(root, agent.id), { messages: 0, entries: 0, usage: 0, plans: 0, results: 0 });
+    assert.deepEqual(nativeTranscriptWriteCounts(root, agent.id), { messages: 0, entries: 0, usage: 1, plans: 0, results: 0 });
 
     pending[1]!.resolve({ turnId: "recorded", conversationId: "persistence-thread", text: "second result", usage: { input: 2, output: 3, cacheRead: 4, cacheWrite: 5 },
       plan, guardEvidence: { evaluations: 0, denials: 0, failures: 0 }, exitCode: 0 });
     await waitUntil(() => runner.store.getAgent(agent.id)?.status === "idle" && runner.dashboardUsage.claude?.input === 3);
     assert.deepEqual(runner.dashboardUsage.claude, { input: 3, output: 4, cacheRead: 4, cacheWrite: 5 });
     assert.deepEqual(runner.dashboardPlans.claude, plan);
-    assert.deepEqual(nativeTranscriptWriteCounts(root, agent.id), { messages: 0, entries: 0, usage: 0, plans: 0, results: 0 });
+    assert.deepEqual(nativeTranscriptWriteCounts(root, agent.id), { messages: 0, entries: 0, usage: 2, plans: 0, results: 0 });
   } finally { await runner.close(); await rm(root, { recursive: true, force: true }); }
 });
 
