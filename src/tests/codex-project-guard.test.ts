@@ -303,12 +303,19 @@ test("concurrent agents automatically install and trust one workspace exactly on
   const workspace = path.join(root, "workspace"); const statePath = path.join(root, "data", "setups.json");
   await mkdir(workspace);
   const api = new FakeCodexApi(); const guardHookPath = fileURLToPath(new URL("../guard-hook.js", import.meta.url));
+  const shimAdapter = new FakeGuardShimAdapter();
+  const platformDescriptor = Object.getOwnPropertyDescriptor(process, "platform");
   try {
-    const results = await Promise.all(Array.from({ length: 4 }, () => ensureCodexProjectGuard(api, { workspace, guardHookPath, statePath })));
+    // This test covers the in-process lock; windows-mutex.test.ts covers the cross-process Windows mutex.
+    if (process.platform === "win32") Object.defineProperty(process, "platform", { ...platformDescriptor, value: "darwin" });
+    const results = await Promise.all(Array.from({ length: 4 }, () => ensureCodexProjectGuard(api, { workspace, guardHookPath, statePath, shimAdapter })));
     assert.equal(results.filter(result => result.installed).length, 1);
     assert.equal(api.writes.filter(write => write.keyPath.includes("trust_level")).length, 1);
     assert.equal(api.writes.filter(write => write.keyPath === "hooks.state").length, 1);
-  } finally { await rm(root, { recursive: true, force: true }); }
+  } finally {
+    if (platformDescriptor && process.platform !== platformDescriptor.value) Object.defineProperty(process, "platform", platformDescriptor);
+    await rm(root, { recursive: true, force: true });
+  }
 });
 
 test("Codex guard uninstall preserves trust that already belonged to the workspace", async () => {
