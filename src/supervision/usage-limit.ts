@@ -19,7 +19,7 @@ interface LimitPattern {
 export const USAGE_LIMIT_PATTERNS: Partial<Record<Provider, readonly LimitPattern[]>> = {
   claude: [
     { pattern: /\byou(?:'|’)ve hit your (?:[\w-]+ )?limit\b/i,
-      source: "Claude Code CLI, current wording: \"You've hit your limit · resets 3pm (Europe/London)\"; also \"…your session/weekly/Opus limit\"." },
+      source: "Claude Code CLI, current wording. Observed live from Claude Code on 2026-12-08: \"You've hit your 5-hour limit · resets 12:10am (Europe/London)\"; also \"You've hit your limit · resets 3pm\" and \"…your session/weekly/Opus limit\"." },
     { pattern: /\bclaude (?:ai )?usage limit reached\b/i,
       source: "Claude Code CLI, older wording: \"Claude AI usage limit reached|1760000000\" (reset time as epoch seconds after the pipe)." },
     { pattern: /\b(?:5-hour|session|weekly|opus|sonnet) limit reached\b/i,

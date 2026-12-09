@@ -97,6 +97,15 @@ test("a clock time with a named zone means the next occurrence in that zone", ()
   assert.equal(parseResetsAt("resets 3pm (Europe/London)", Date.UTC(2026, 6, 5, 12, 0, 0)), "2026-07-05T14:00:00.000Z", "summer time shifts the offset");
 });
 
+test("a live Claude Code 5-hour limit message is a usage limit that resets at the next 00:10 in London", () => {
+  // Real message from a worker's failed turn, observed 2026-12-08. Fixed now: 2026-12-08 22:00Z (22:00 London in winter), so 00:10 is on the 9th.
+  const live = "You've hit your 5-hour limit · resets 12:10am (Europe/London)";
+  const signal = classifyUsageLimitText("claude", live, Date.UTC(2026, 11, 8, 22, 0, 0));
+  assert.deepEqual(signal, { resetsAt: "2026-12-09T00:10:00.000Z" });
+  // Just after 00:10 London the next occurrence is a day later.
+  assert.equal(parseResetsAt(live, Date.UTC(2026, 11, 9, 0, 11, 0)), "2026-12-10T00:10:00.000Z");
+});
+
 test("a plan with status rejected is a usage limit; the reset time is the latest exhausted window", () => {
   const window = (usedPercent: number, resetsAt: string | null) => ({ label: "w", usedPercent, resetsAt, updatedAt: "x", cap: null });
   assert.equal(classifyUsageLimitPlan({ status: "allowed", windows: [window(100, "2026-01-01T00:00:00Z")] }), null);
