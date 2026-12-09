@@ -3,10 +3,13 @@ import assert from "node:assert/strict";
 import { mkdtemp, rm } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
+import Database from "better-sqlite3";
 import { AgentStore } from "../store.js";
+import { NemoRunner } from "../runner.js";
+import type { RuntimeAdapter } from "../types.js";
 import { LocalIpcServer, callLocalService } from "../ipc.js";
 import { DefiniteDeliveryError } from "../supervision/episode-gate.js";
-import { ScheduledPromptScheduler } from "../supervision/scheduled-prompts.js";
+import { MAX_SCHEDULED_PROMPTS_PER_CREATOR, MIN_SCHEDULE_INTERVAL_SECONDS, ScheduledPromptScheduler } from "../supervision/scheduled-prompts.js";
 
 test("one-shot prompts claim before delivery and do not repeat after overlap, success, or restart", async () => {
   const fixture = await createFixture();
@@ -140,10 +143,10 @@ test("scheduled prompt MCP methods default to caller, enforce ownership, and sup
     assert.equal(once.targetAgentId, "master");
     assert.equal(once.scheduleKind, "once");
     const recurring = await callLocalService(ipc.endpoint, masterToken, "master", "schedule_prompt", {
-      prompt: "Review progress", intervalSeconds: 60, targetAgentId: lead.id,
+      prompt: "Review progress", intervalSeconds: MIN_SCHEDULE_INTERVAL_SECONDS, targetAgentId: lead.id,
     }) as Record<string, unknown>;
     assert.equal(recurring.targetAgentId, lead.id);
-    assert.equal(recurring.intervalMs, 60_000);
+    assert.equal(recurring.intervalMs, MIN_SCHEDULE_INTERVAL_SECONDS * 1000);
     assert.equal((await callLocalService(ipc.endpoint, leadToken, lead.id, "list_scheduled_prompts") as unknown[]).length, 0);
     assert.equal((await callLocalService(ipc.endpoint, masterToken, "master", "list_scheduled_prompts") as unknown[]).length, 2);
     await assert.rejects(callLocalService(ipc.endpoint, leadToken, lead.id, "cancel_scheduled_prompt", { id: once.id }), /not found or is not owned/);
@@ -166,3 +169,82 @@ function createPrompt(store: AgentStore, options: { id: string; now: number; kin
   return store.createScheduledPrompt({ id: options.id, targetAgentId: "master", createdByAgentId: "master", prompt: `scheduled ${options.id}`,
     scheduleKind: options.kind, intervalMs: options.intervalMs ?? null, nextRunAt: options.now, createdAt: options.now });
 }
+
+test("recurring prompts skip busy targets without accumulating or failing; one-shots stay due", async () => {
+  const fixture = await createFixture();
+  const interval = MIN_SCHEDULE_INTERVAL_SECONDS * 1000;
+  let now = 1_000_000; let calls = 0; let busy = true;
+  const recurring = createPrompt(fixture.store, { id: "recurring", now, kind: "interval", intervalMs: interval });
+  const once = createPrompt(fixture.store, { id: "once", now, kind: "once" });
+  const scheduler = new ScheduledPromptScheduler({ store: fixture.store, now: () => now, deliverSystemNotice: () => { calls++; }, shouldDefer: () => busy });
+  try {
+    now += 3_600_000; // an hour of missed ticks must collapse into one future run
+    await scheduler.tick();
+    assert.equal(calls, 0);
+    const after = fixture.store.listScheduledPrompts("master");
+    assert.equal(after.find(item => item.id === recurring.id)?.nextRunAt, now + interval);
+    assert.equal(after.find(item => item.id === recurring.id)?.consecutiveFailures, 0);
+    assert.equal(after.find(item => item.id === once.id)?.enabled, true, "one-shot remains due");
+    assert.equal(after.find(item => item.id === once.id)?.consecutiveFailures, 0);
+    busy = false;
+    await scheduler.tick();
+    assert.equal(calls, 1, "only the one-shot runs; the recurring prompt waits its interval");
+    now += interval;
+    await scheduler.tick();
+    assert.equal(calls, 2);
+  } finally { fixture.store.close(); await rm(fixture.root, { recursive: true, force: true }); }
+});
+
+test("a legacy table gains disabled_reason and its short intervals are raised on load; creators are capped", async () => {
+  const fixture = await createFixture();
+  const file = path.join(fixture.root, "nemo.sqlite");
+  const open: Array<{ close(): void | Promise<void> }> = [];
+  const min = MIN_SCHEDULE_INTERVAL_SECONDS; const max = MAX_SCHEDULED_PROMPTS_PER_CREATOR;
+  try {
+    createPrompt(fixture.store, { id: "fast", now: 5, kind: "interval", intervalMs: 1_000 });
+    fixture.store.close();
+    // Rebuild the pre-upgrade shape: a scheduled_prompts table without disabled_reason, holding a 1-second interval.
+    const legacy = new Database(file);
+    legacy.exec("ALTER TABLE scheduled_prompts DROP COLUMN disabled_reason");
+    assert.equal((legacy.prepare("PRAGMA table_info(scheduled_prompts)").all() as Array<{ name: string }>).some(column => column.name === "disabled_reason"), false);
+    legacy.close();
+    const reopened = new AgentStore(file); open.push(reopened);
+    assert.equal(reopened.listScheduledPrompts("master")[0]?.intervalMs, min * 1000, "migrated, not deleted");
+    assert.equal(reopened.listScheduledPrompts("master")[0]?.disabledReason, null, "the added column reads as no reason");
+    reopened.close();
+    const store = new AgentStore(file); open.push(store);
+    const server = new LocalIpcServer(store); open.push(server);
+    await server.start();
+    const token = server.registerAgent("master");
+    // The messages interpolate the constants, so retuning them needs no test or message edits.
+    await assert.rejects(callLocalService(server.endpoint, token, "master", "schedule_prompt", { prompt: "x", intervalSeconds: min - 1 }), new RegExp(`at least ${min} seconds`));
+    await callLocalService(server.endpoint, token, "master", "schedule_prompt", { prompt: "x", delaySeconds: 1 });
+    for (let i = 0; i < max - 3; i++) await callLocalService(server.endpoint, token, "master", "schedule_prompt", { prompt: `p${i}`, intervalSeconds: min });
+    assert.equal(store.countEnabledScheduledPrompts("master"), max - 1, "the migrated prompt counts too");
+    await callLocalService(server.endpoint, token, "master", "schedule_prompt", { prompt: "last", delaySeconds: 60 });
+    await assert.rejects(callLocalService(server.endpoint, token, "master", "schedule_prompt", { prompt: "over", delaySeconds: 60 }), new RegExp(`at most ${max} enabled`));
+  } finally { for (const item of open.reverse()) await item.close(); await rm(fixture.root, { recursive: true, force: true }); }
+});
+
+test("runner.stopAgent disables the prompts the stopped seat created or is targeted by, keeping the reason", async () => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "nemo-scheduled-stop-"));
+  const runtime = { stop: async () => {}, hasLiveSession: () => false } as unknown as RuntimeAdapter;
+  const runner = new NemoRunner({ dataDirectory: root, runtimes: { claude: runtime } });
+  try {
+    for (const [id, name, role] of [["master", "Nemo Control", "master"], ["worker", "Worker", "worker"]] as const) {
+      runner.store.createAgent({ id, name, provider: "claude", role, teamId: null, workspace: root, providerConversationId: null, permissionProfile: "command" });
+    }
+    const schedule = (id: string, createdBy: string, target: string) => runner.store.createScheduledPrompt({ id, targetAgentId: target, createdByAgentId: createdBy,
+      prompt: id, scheduleKind: "interval", intervalMs: MIN_SCHEDULE_INTERVAL_SECONDS * 1000, nextRunAt: 1, createdAt: 1 });
+    schedule("by-worker", "worker", "master");
+    schedule("for-worker", "master", "worker");
+    schedule("unrelated", "master", "master");
+    await runner.stopAgent("worker");
+    const byId = new Map(runner.store.listScheduledPrompts("master").concat(runner.store.listScheduledPrompts("worker")).map(item => [item.id, item]));
+    assert.equal(byId.get("by-worker")?.enabled, false);
+    assert.equal(byId.get("by-worker")?.disabledReason, "Worker was stopped");
+    assert.equal(byId.get("for-worker")?.enabled, false);
+    assert.equal(byId.get("for-worker")?.disabledReason, "Worker was stopped");
+    assert.equal(byId.get("unrelated")?.enabled, true, "prompts between other seats keep running");
+  } finally { runner.store.close(); await rm(root, { recursive: true, force: true }); } // never started, so only the store is open
+});

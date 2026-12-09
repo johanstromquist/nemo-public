@@ -3,11 +3,21 @@ import type { AgentStore } from "../store.js";
 import { safeDiagnostic } from "../provider/safe-diagnostic.js";
 import { DefiniteDeliveryError } from "./episode-gate.js";
 
+/**
+ * Scheduled-prompt limits. These two constants are the tunables: change them here and the validation,
+ * error messages, store migration and MCP tool description follow (docs state the current values).
+ */
+/** Shortest accepted interval for a recurring scheduled prompt; shorter saved intervals are raised to it on load. */
+export const MIN_SCHEDULE_INTERVAL_SECONDS = 300;
+/** Most enabled scheduled prompts one agent may have created at a time. */
+export const MAX_SCHEDULED_PROMPTS_PER_CREATOR = 5;
 const ONE_SHOT_RETRY_MS = 30_000;
 const FAILURE_LIMIT = 3;
 
 export interface ScheduledPromptSchedulerOptions {
-  store: Pick<AgentStore, "getDueScheduledPrompts" | "claimScheduledPrompt" | "completeScheduledPrompt" | "failScheduledPrompt" | "getAgent" | "getMaster">;
+  store: Pick<AgentStore, "getDueScheduledPrompts" | "claimScheduledPrompt" | "completeScheduledPrompt" | "failScheduledPrompt" | "deferScheduledPrompt" | "getAgent" | "getMaster">;
+  /** Returns true when the target must not receive input now (it is busy). Deferral is never a failure. */
+  shouldDefer?: (target: AgentRecord) => boolean;
   deliverSystemNotice: (targetAgentId: string | undefined, message: string) => void | Promise<void>;
   now?: () => number;
   onError?: (error: unknown) => void;
@@ -33,6 +43,12 @@ export class ScheduledPromptScheduler {
     try {
       for (const prompt of this.options.store.getDueScheduledPrompts(this.now())) {
         if (this.stopped) return;
+        const target = this.options.store.getAgent(prompt.targetAgentId);
+        if (target && this.options.shouldDefer?.(target)) {
+          // Interval prompts skip this tick and re-arm one interval ahead so missed ticks never pile up; one-shots stay due and retry on the next sweep.
+          if (prompt.scheduleKind === "interval") this.options.store.deferScheduledPrompt(prompt.id, this.now());
+          continue;
+        }
         const claimedAt = this.now();
         if (!this.options.store.claimScheduledPrompt(prompt.id, claimedAt)) continue;
         try {

@@ -5,6 +5,7 @@ import { chmod, mkdtemp, rm, unlink } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { AgentStore } from "./store.js";
+import { MAX_SCHEDULED_PROMPTS_PER_CREATOR, MIN_SCHEDULE_INTERVAL_SECONDS } from "./supervision/scheduled-prompts.js";
 import type { AgentRecord, ArtifactRecord, ConversationTimelinePage, MessageRecord, Provider } from "./types.js";
 
 interface ServiceRequest { token: string; agentId: string; method: string; params?: Record<string, unknown>; }
@@ -195,8 +196,14 @@ export class LocalIpcServer {
       if (typeof secondsValue !== "number" || !Number.isSafeInteger(secondsValue) || secondsValue < 1 || secondsValue > 31_536_000) {
         throw new Error("Schedule seconds must be a positive integer no greater than one year.");
       }
+      if (hasInterval && secondsValue < MIN_SCHEDULE_INTERVAL_SECONDS) {
+        throw new Error(`intervalSeconds must be at least ${MIN_SCHEDULE_INTERVAL_SECONDS} seconds.`);
+      }
       const prompt = requireString(params.prompt, "Prompt");
       if (prompt.length > 1_000_000) throw new Error("Prompt exceeds the local service size limit.");
+      if (this.store.countEnabledScheduledPrompts(caller.id) >= MAX_SCHEDULED_PROMPTS_PER_CREATOR) {
+        throw new Error(`An agent may have at most ${MAX_SCHEDULED_PROMPTS_PER_CREATOR} enabled scheduled prompts; cancel one first.`);
+      }
       const targetId = params.targetAgentId === undefined ? caller.id : requireString(params.targetAgentId, "Target agent id");
       const target = this.requireAgent(targetId);
       if (target.status === "finished") throw new Error("Resurrect the target agent before scheduling a prompt.");

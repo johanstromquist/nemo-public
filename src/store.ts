@@ -480,6 +480,22 @@ export class AgentStore {
     return this.getScheduledPrompt(id);
   }
 
+  /** Counts a creator's enabled scheduled prompts, which the per-creator cap limits. */
+  countEnabledScheduledPrompts(createdByAgentId: string): number {
+    return (this.db.prepare("SELECT COUNT(*) AS count FROM scheduled_prompts WHERE created_by_agent_id = ? AND enabled = 1").get(createdByAgentId) as { count: number }).count;
+  }
+
+  /** Re-arms an interval prompt one full interval after `now` without recording a run or a failure, so skipped ticks never accumulate. */
+  deferScheduledPrompt(id: string, now: number): void {
+    this.db.prepare("UPDATE scheduled_prompts SET next_run_at = ? + interval_ms WHERE id = ? AND enabled = 1 AND schedule_kind = 'interval'").run(now, id);
+  }
+
+  /** Disables every enabled prompt an agent created or that targets it, recording why. Returns how many were disabled. */
+  cancelScheduledPromptsForAgent(agentId: string, reason: string): number {
+    return this.db.prepare("UPDATE scheduled_prompts SET enabled = 0, cancelled = 1, disabled_reason = ? WHERE enabled = 1 AND (created_by_agent_id = ? OR target_agent_id = ?)")
+      .run(reason, agentId, agentId).changes;
+  }
+
   cancelScheduledPrompt(createdByAgentId: string, id: string): ScheduledPromptRecord | undefined {
     this.db.prepare("UPDATE scheduled_prompts SET enabled = 0, cancelled = 1 WHERE id = ? AND created_by_agent_id = ?").run(id, createdByAgentId);
     const row = this.db.prepare("SELECT * FROM scheduled_prompts WHERE id = ? AND created_by_agent_id = ?")
@@ -852,12 +868,12 @@ interface ConversationNoticeRow { agent_id: string; session_id: string; text: st
 interface ScheduledPromptRow {
   id: string; target_agent_id: string; created_by_agent_id: string; prompt: string; schedule_kind: ScheduledPromptRecord["scheduleKind"];
   interval_ms: number | null; next_run_at: number; enabled: number; cancelled: number; last_run_at: number | null; last_error: string | null;
-  consecutive_failures: number; created_at: number;
+  consecutive_failures: number; created_at: number; disabled_reason?: string | null;
 }
 function scheduledPromptFromRow(row: ScheduledPromptRow): ScheduledPromptRecord {
   return { id: row.id, targetAgentId: row.target_agent_id, createdByAgentId: row.created_by_agent_id, prompt: row.prompt,
     scheduleKind: row.schedule_kind, intervalMs: row.interval_ms, nextRunAt: row.next_run_at, enabled: Boolean(row.enabled), cancelled: Boolean(row.cancelled),
-    lastRunAt: row.last_run_at, lastError: row.last_error, consecutiveFailures: row.consecutive_failures, createdAt: row.created_at };
+    lastRunAt: row.last_run_at, lastError: row.last_error, consecutiveFailures: row.consecutive_failures, createdAt: row.created_at, disabledReason: row.disabled_reason ?? null };
 }
 interface ChatAttachmentRow { id: string; agent_id: string; name: string; media_type: string; kind: "image" | "document"; size_bytes: number; storage_path: string; extracted_text: string | null; page_count: number; }
 function chatAttachmentFromRow(row: ChatAttachmentRow): ChatAttachmentInput {

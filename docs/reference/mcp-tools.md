@@ -141,10 +141,14 @@ Call with `{"recipientId":"<worker-id>","text":"Research the migration options."
 ### Inputs
 
 - `prompt` (string): nonblank prompt, up to the local service size limit.
-- Exactly one of `delaySeconds` (one-shot) or `intervalSeconds` (recurring): positive integer from 1 second to one year.
+- Exactly one of `delaySeconds` (one-shot) or `intervalSeconds` (recurring): positive integer up to one year. `delaySeconds` starts at 1 second; `intervalSeconds` starts at 300 seconds.
 - `targetAgentId` (optional string): permitted recipient. Defaults to the calling agent.
 
-Only command-enabled agents may create schedules. A caller may target itself or an agent it may message. Finished targets must be resurrected first.
+Only command-enabled agents may create schedules, and an agent may have at most five enabled scheduled prompts. A caller may target itself or an agent it may message. Finished targets must be resurrected first.
+
+The minimum interval and the per-agent cap are the constants `MIN_SCHEDULE_INTERVAL_SECONDS` and `MAX_SCHEDULED_PROMPTS_PER_CREATOR` in `src/supervision/scheduled-prompts.ts`. When Nemo loads saved schedules, it raises any recurring interval below the minimum to the minimum instead of deleting it.
+
+While the target seat is busy, Nemo does not deliver. A recurring prompt skips that run and waits one full interval, so missed runs never accumulate; a one-shot stays due and retries on the next sweep. Neither counts as a failure. Stopping an agent disables the prompts it created and those that target it, and keeps the reason on the schedule.
 
 ### Result
 
@@ -152,7 +156,7 @@ Returns the stored schedule, including its ID, target, next due time and current
 
 ### Errors
 
-Supplying both or neither schedule interval, an invalid interval, blank or oversized text, an unauthorized target, or a finished target returns an MCP error. A one-shot schedule retries only after a failure that confirms the provider did not accept the input and is disabled after three consecutive definite failures. Nemo Control receives a notice when that limit is reached.
+Supplying both or neither schedule interval, an interval under 300 seconds, a sixth enabled prompt, an invalid interval, blank or oversized text, an unauthorized target, or a finished target returns an MCP error. A one-shot schedule retries only after a failure that confirms the provider did not accept the input and is disabled after three consecutive definite failures. Nemo Control receives a notice when that limit is reached.
 
 ### Example
 

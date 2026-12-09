@@ -135,6 +135,8 @@ export class NemoRunner {
     this.ipc = new LocalIpcServer(this.store);
     this.runtimes = { ...createRuntimeRegistry({ dataDirectory: this.data }), ...options.runtimes };
     this.scheduledPromptScheduler = new ScheduledPromptScheduler({ store: this.store,
+      // Only a busy seat defers delivery; deferral never counts as a failure.
+      shouldDefer: target => this.isSeatActiveForSupervision(target),
       deliverSystemNotice: (targetAgentId, message) => this.deliverSystemNotice(targetAgentId, message),
       onError: error => { const master = this.store.getMaster(); if (master) this.onError?.(master, error instanceof Error ? error : new Error(String(error))); } });
     this.teamIdleMonitor = new TeamIdleMonitor({ store: this.store, isSeatActive: agent => this.isSeatActiveForSupervision(agent),
@@ -1042,6 +1044,8 @@ export class NemoRunner {
       if (this.runtimes[agent.provider].hasLiveSession(agentId)) throw new Error("The provider session did not stop.");
       this.cancelArchiveCheck(agentId);
       this.store.updateAgent(agentId, { status: "finished", finishedReason: "Decommissioned" });
+      // A stopped seat can neither create nor receive scheduled prompts; disable them quietly and keep the reason.
+      this.store.cancelScheduledPromptsForAgent(agentId, `${agent.name} was stopped`);
     } finally { this.lifecycleOperations.delete(agentId); this.blockedSubmissions.delete(agentId); }
   }
 

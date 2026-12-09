@@ -7,6 +7,7 @@ import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 import { AgentStore } from "../store.js";
 import { LocalIpcServer } from "../ipc.js";
+import { MIN_SCHEDULE_INTERVAL_SECONDS } from "../supervision/scheduled-prompts.js";
 
 test("MCP read, fixed-success and service-error responses retain their tool envelopes", async () => {
   const root = await mkdtemp(path.join(os.tmpdir(), "nemo-mcp-entry-"));
@@ -38,6 +39,8 @@ test("MCP read, fixed-success and service-error responses retain their tool enve
     assert.ok(spawn);
     assert.equal(spawn.inputSchema.required?.includes("workspace"), false, "workspace may default to the persisted project root");
     assert.ok(tools.tools.some(tool => tool.name === "change_runtime"));
+    const schedule = tools.tools.find(tool => tool.name === "schedule_prompt") as { inputSchema: { properties: Record<string, { minimum?: number }> } } | undefined;
+    assert.equal(schedule?.inputSchema.properties.intervalSeconds?.minimum, MIN_SCHEDULE_INTERVAL_SECONDS, "clients see the interval minimum in the tool schema");
 
     const read = textResponse(await client.callTool({ name: "list_agents", arguments: {} }));
     assert.equal(read.isError, undefined);
