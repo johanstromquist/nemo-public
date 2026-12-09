@@ -162,7 +162,7 @@ export class NemoRunner {
     this.ipc.onRuntimeSwitch = (agentId, to, dryRun) => this.changeAgentRuntime(agentId, to, dryRun);
     this.ipc.onPublishArtifact = (agent, fileName) => publishWorkspaceArtifact(agent, fileName, this.data, this.store);
     this.ipc.onEffortLevels = (provider, model) => this.effortLevelsFor(provider, model);
-    this.ipc.onSetEffort = (agentId, effort) => this.updateAgentPreferences(agentId, { effort });
+    this.ipc.onSetEffort = (agentId, effort) => this.updateAgentPreferences(agentId, { effort }, "agent");
     this.ipc.onEffortDefault = async (provider, model) => (await this.modelEffortInfo(provider, model)).defaultLevel;
   }
 
@@ -408,14 +408,14 @@ export class NemoRunner {
     });
   }
 
-  async updateAgentPreferences(id: string, update: { assignedRole?: string; model?: string | null; effort?: string | null }): Promise<AgentRecord> {
+  async updateAgentPreferences(id: string, update: { assignedRole?: string; model?: string | null; effort?: string | null }, effortSource: "user" | "agent" = "user"): Promise<AgentRecord> {
     this.ensureStarted();
     if (this.runtimeSwitching.has(id) || this.runtimeSwitchLocks.has(id) || this.lifecycleOperations.has(id) || this.archivingAgents.has(id)) throw new Error("This Nemo agent is changing runtime state.");
     this.lifecycleOperations.add(id);
     this.blockedSubmissions.add(id);
     try {
       const previous = this.store.getAgent(id);
-      const agent = this.store.updateAgentPreferences(id, update);
+      const agent = this.store.updateAgentPreferences(id, update, effortSource);
       const runtime = this.runtimes[agent.provider];
       const expectedModel = configuredModelForAgent(agent, this.store.getRoleDefinition(agent.assignedRole));
       if (agent.status === "working" && previous?.model !== expectedModel) this.pendingModelChanges.add(id);
@@ -492,7 +492,7 @@ export class NemoRunner {
             throw new Error(diagnostic);
           }
           this.store.switchAgentRuntime(agentId, original.provider, original.model, original.providerConversationId, original.modelOverride,
-            { effort: original.effort ?? null, effortOverride: Boolean(original.effortOverride), autoEffort: original.autoEffort ?? null });
+            { effort: original.effort ?? null, effortOverride: Boolean(original.effortOverride), autoEffort: original.autoEffort ?? null, effortAgentSelected: Boolean(original.effortAgentSelected) });
           const restored = this.store.getAgent(agentId)!;
           let recoveryFailure: string | null = null;
           try {
@@ -1269,29 +1269,31 @@ export class NemoRunner {
    * rather than sending a level the harness might reject.
    */
   private async mapRuntimeEffort(agent: AgentRecord, provider: Provider, model: string | null): Promise<{
-    state: { effort: string | null; effortOverride: boolean; autoEffort: string | null };
-    summary: { mode: "role" | "user" | "auto"; previous: string | null; applied: string | null; cap?: string | null } }> {
+    state: { effort: string | null; effortOverride: boolean; autoEffort: string | null; effortAgentSelected: boolean };
+    summary: { mode: "role" | "user" | "agent" | "auto"; previous: string | null; applied: string | null; cap?: string | null } }> {
     const role = this.store.getRoleDefinition(agent.assignedRole);
     if (isAutoEffortAgent(agent, role)) {
       const targetRoleEffort = role && role.key === agent.assignedRole ? effortForRole(provider, role) : null;
       // A seat inheriting Auto from its role follows that role on the target harness, where Auto may be off.
       const stillAuto = agent.effortOverride || targetRoleEffort === AUTO_EFFORT;
       const previous = agent.autoEffort ?? null;
-      const state = { effort: agent.effortOverride ? AUTO_EFFORT : null, effortOverride: Boolean(agent.effortOverride) };
-      if (!stillAuto) return { state: { effort: null, effortOverride: false, autoEffort: null }, summary: { mode: "role", previous, applied: null } };
+      const state = { effort: agent.effortOverride ? AUTO_EFFORT : null, effortOverride: Boolean(agent.effortOverride), effortAgentSelected: false };
+      if (!stillAuto) return { state: { effort: null, effortOverride: false, autoEffort: null, effortAgentSelected: false }, summary: { mode: "role", previous, applied: null } };
       const info = await this.modelEffortInfo(provider, model).catch(() => ({ levels: [] as string[], defaultLevel: null }));
       const cap = effectiveCap(this.store.getGlobalEffortCap(), role?.effortCap).cap;
       const mapped = mapEffortNearest(previous, info.levels);
       const applied = clampEffort(mapped, info.levels, info.defaultLevel, cap).applied;
       return { state: { ...state, autoEffort: applied }, summary: { mode: "auto", previous, applied, cap } };
     }
-    if (!agent.effortOverride) return { state: { effort: null, effortOverride: false, autoEffort: null }, summary: { mode: "role", previous: null, applied: null } };
+    if (!agent.effortOverride) return { state: { effort: null, effortOverride: false, autoEffort: null, effortAgentSelected: false }, summary: { mode: "role", previous: null, applied: null } };
     const previous = agent.effort ?? null;
     // An explicit "model default" (override with no level) has nothing to map and stays explicit.
-    if (previous === null) return { state: { effort: null, effortOverride: true, autoEffort: null }, summary: { mode: "user", previous, applied: null } };
+    if (previous === null) return { state: { effort: null, effortOverride: true, autoEffort: null, effortAgentSelected: Boolean(agent.effortAgentSelected) }, summary: { mode: agent.effortAgentSelected ? "agent" : "user", previous, applied: null } };
     const levels = await this.effortLevelsFor(provider, model).catch(() => []);
     const mapped = mapEffortNearest(previous, levels);
-    return { state: { effort: mapped, effortOverride: mapped !== null, autoEffort: null }, summary: { mode: "user", previous, applied: mapped } };
+    const cap = effectiveCap(this.store.getGlobalEffortCap(), role?.effortCap).cap;
+    const applied = agent.effortAgentSelected ? clampEffort(mapped, levels, null, cap).applied : mapped;
+    return { state: { effort: applied, effortOverride: agent.effortAgentSelected ? true : applied !== null, autoEffort: null, effortAgentSelected: Boolean(agent.effortAgentSelected) }, summary: { mode: agent.effortAgentSelected ? "agent" : "user", previous, applied, ...(agent.effortAgentSelected ? { cap } : {}) } };
   }
 
   /** Effort levels the provider catalog lists for a model, and the level it runs at when none is requested; for the catalog default model when the model is null. */
@@ -1442,11 +1444,15 @@ export class NemoRunner {
     // The cap is enforced here as well as when a level is requested, so lowering a cap, changing a role or a model takes effect at the next launch.
     // Only an Auto level is clamped; a level the user set above the cap is left as chosen and flagged in the dashboard.
     const cap = effectiveCap(this.store.getGlobalEffortCap(), roleDefinition?.effortCap).cap;
-    if (cap && configuredEffortSetting(currentAgent, roleDefinition) === AUTO_EFFORT) {
+    const autoEffort = configuredEffortSetting(currentAgent, roleDefinition) === AUTO_EFFORT;
+    if (cap && (autoEffort || currentAgent.effortAgentSelected)) {
       const info = await this.modelEffortInfo(currentAgent.provider, configuredModel).catch(() => ({ levels: [] as string[], defaultLevel: null }));
       const result = clampEffort(configuredEffort, info.levels, info.defaultLevel, cap);
       configuredEffort = result.applied;
-      if (result.clamped) this.store.setAgentAutoEffort(currentAgent.id, result.applied);
+      if (result.clamped) {
+        if (autoEffort) this.store.setAgentAutoEffort(currentAgent.id, result.applied);
+        else this.store.setAgentSelectedEffort(currentAgent.id, result.applied);
+      }
     }
     if (!currentAgent.modelOverride && runtime.hasLiveSession(currentAgent.id)
       && currentAgent.reportedModel && currentAgent.reportedModel !== configuredModel) {

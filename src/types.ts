@@ -195,6 +195,8 @@ export interface AgentRecord {
   modelOverride?: boolean;
   effort?: string | null;
   effortOverride?: boolean;
+  /** True when a supervisor selected this fixed level; those selections are subject to effort caps at launch. */
+  effortAgentSelected?: boolean;
   /** Level an Auto-effort seat currently runs at; null uses the model default. Meaningful only while the seat's effort mode is "auto". */
   autoEffort?: string | null;
   reportedModel: string | null;

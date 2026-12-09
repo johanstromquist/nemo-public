@@ -91,6 +91,32 @@ test("the cap is enforced again at launch: a stored Auto level is clamped, a use
   });
 });
 
+test("launch clamps supervisor-selected fixed effort after a cap is lowered but preserves a user-set override", async () => {
+  await withRunner(async ({ runner, workspace, launches }) => {
+    seat(runner, workspace, "master", "master");
+    seat(runner, workspace, "supervisor-selected");
+    seat(runner, workspace, "user-selected");
+    runner.store.updateAgentPreferences("supervisor-selected", { effort: "high" }, "agent");
+    runner.store.updateAgentPreferences("user-selected", { effort: "high" });
+    assert.equal(runner.store.getAgent("supervisor-selected")?.effortAgentSelected, true);
+    assert.equal(runner.store.getAgent("user-selected")?.effortAgentSelected, false);
+
+    // Lower the cap after both fixed choices have been saved.
+    runner.store.setGlobalEffortCap("medium");
+    await runner.start();
+    const launchOf = async (id: string, prompt: string): Promise<TurnOptions> => {
+      await runner.talkToAgent(id, prompt);
+      await waitFor(() => launches.some(options => options.agentId === id && options.prompt.endsWith(prompt)));
+      return launches.find(options => options.agentId === id && options.prompt.endsWith(prompt))!;
+    };
+
+    assert.equal((await launchOf("supervisor-selected", "Supervisor choice after cap change")).effort, "medium");
+    assert.equal(runner.store.getAgent("supervisor-selected")?.effort, "medium", "the effective capped level is saved for later turns");
+    assert.equal((await launchOf("user-selected", "User choice after cap change")).effort, "high");
+    assert.equal(runner.store.getAgent("user-selected")?.effort, "high");
+  });
+});
+
 test("a model default above the cap is clamped for an Auto seat at launch", async () => {
   await withRunner(async ({ runner, workspace, launches, runtime }) => {
     runtime.defaultLevel = "high";

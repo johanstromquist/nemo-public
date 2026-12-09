@@ -21,6 +21,7 @@ When both a global and a role cap exist, the lower one applies and a tie is attr
 
 - In **Overview**, an Auto seat shows **Auto**, the level it runs at, and the cap in force.
 - A seat whose level you set above the cap shows the level flagged **above the … cap** and keeps running at that level. Nemo never lowers a level you chose.
+- If a supervisor-selected fixed level is above a cap that is later lowered, Nemo clamps it on the next turn. Your dashboard-set override remains unchanged.
 - Ask a lead to call `set_effort` or `send_message` with an effort above the cap. The reply reports `clamped: true`, the `cap`, and its `capSource` (`global` or `role`).
 
 ## Troubleshooting
