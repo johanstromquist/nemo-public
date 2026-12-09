@@ -34,6 +34,8 @@ import { DeliveryOutcomeUnknownError } from "./supervision/delivery-outcome.js";
 import { MAX_CONSECUTIVE_START_FAILURES, ProviderStartFailureError, START_BREAKER_OPEN_MESSAGE, StartCircuitBreaker } from "./supervision/start-breaker.js";
 import { ScheduledPromptScheduler } from "./supervision/scheduled-prompts.js";
 import { ASSIGNMENT_REMINDER_TEXT, assignmentTaskExcerpt, planAssignmentReminders } from "./supervision/assignments.js";
+import { describeHoldEnd, ProviderHeldError, ProviderHoldTracker } from "./supervision/provider-hold.js";
+import { classifyUsageLimitPlan, classifyUsageLimitText } from "./supervision/usage-limit.js";
 import { PluginManager } from "./plugins/manager.js";
 import type { NemoPlugin } from "./plugins/types.js";
 
@@ -127,6 +129,7 @@ export class NemoRunner {
   private readonly lastErrors = new Map<string, string>();
   private readonly liveConversationEntries = new Map<string, Map<string, ConversationEntry>>();
   private readonly scheduledPromptScheduler: ScheduledPromptScheduler;
+  private readonly providerHolds: ProviderHoldTracker;
   private readonly teamIdleMonitor: TeamIdleMonitor;
   private readonly pluginManager: PluginManager;
   private remoteIngressShutdown?: () => Promise<void>;
@@ -159,6 +162,7 @@ export class NemoRunner {
     this.runtimes = { ...createRuntimeRegistry({ dataDirectory: this.data }), ...options.runtimes };
     this.healthChecks = options.seatHealth && typeof options.seatHealth === "object" ? options.seatHealth
       : options.seatHealth ? defaultSeatHealthChecks({ codexHome: codexHomeDirectory(this.data), runtimes: this.runtimes }) : null;
+    this.providerHolds = new ProviderHoldTracker(this.store);
     this.scheduledPromptScheduler = new ScheduledPromptScheduler({ store: this.store,
       // Only a busy seat defers delivery; deferral never counts as a failure.
       shouldDefer: target => this.isSeatActiveForSupervision(target),
@@ -958,6 +962,7 @@ export class NemoRunner {
       if (status) this.applyProviderStatus(agent.id, status);
       else if (!providerReportedState) this.applyProviderStatus(agent.id, "idle");
     } catch (error) {
+      this.noteProviderFailure(agent.provider, error);
       // Providers mark only spawn errors and non-zero exits before session acceptance; timeouts and turn failures do not count.
       if (error instanceof ProviderStartFailureError) {
         const failures = this.startBreaker.recordFailure(agent.id);
@@ -1049,6 +1054,7 @@ export class NemoRunner {
     } catch (error) {
       // A failed resume (no live session) may mean the CLI, sign-in, transcript or workspace changed, so look again.
       if (!this.runtimes[agent.provider].hasLiveSession(agent.id)) this.track(this.checkSeat(agent.id));
+      this.noteProviderFailure(agent.provider, error);
       if (error instanceof ProviderStartFailureError) {
         const failures = this.startBreaker.recordFailure(agent.id);
         this.lastErrors.set(agent.id, failures >= MAX_CONSECUTIVE_START_FAILURES
@@ -1346,6 +1352,8 @@ export class NemoRunner {
   private async deliverSystemNotice(targetAgentId: string | undefined, message: string): Promise<void> {
     const target = targetAgentId ? this.store.getAgent(targetAgentId) : undefined;
     if (!target || target.status === "finished") return;
+    // Notices are agent-originated, so a held provider refuses them (a DefiniteDeliveryError) before anything is submitted.
+    this.assertProviderAvailable(target);
     await this.submitNativeInput(target, message, {}, true);
   }
 
@@ -1426,6 +1434,48 @@ export class NemoRunner {
     return parts.length ? parts.join("\n\n") : null;
   }
 
+
+  /** Refuses agent-originated input to a seat whose provider is held at its usage limit. The user's own dashboard messages never call this, so the user can test the provider. */
+  private assertProviderAvailable(agent: AgentRecord): void {
+    const hold = this.providerHolds.get(agent.provider);
+    if (hold) throw new ProviderHeldError(agent.provider, providerMetadata(agent.provider)?.displayName ?? agent.provider, hold);
+  }
+
+  /** Holds the provider when a failure's text is a usage-limit report; other failures (rate limits, auth, network) are left alone. */
+  private noteProviderFailure(provider: Provider, error: unknown): void {
+    if (error instanceof ProviderHeldError) return;
+    const message = error instanceof Error ? error.message : String(error);
+    const signal = classifyUsageLimitText(provider, message);
+    if (signal) this.holdProvider(provider, safeDiagnostic(message), signal.resetsAt);
+  }
+
+  private holdProvider(provider: Provider, reason: string, resetsAt: string | null): void {
+    this.providerHolds.record(provider, reason, resetsAt ?? this.providerHolds.get(provider)?.resetsAt ?? null);
+    if (this.providerHolds.get(provider)?.noticeSentAt === null) void this.notifyProviderHold(provider).catch(error => { const master = this.store.getMaster(); if (master) this.onError?.(master, error instanceof Error ? error : new Error(String(error))); });
+  }
+
+  /** Tells Nemo Control once per hold. Nemo never switches a seat's provider; the notice asks the user to decide. */
+  private async notifyProviderHold(provider: Provider): Promise<void> {
+    // Persist the notice before delivery so a restart or a second failure cannot repeat it.
+    if (!this.providerHolds.claimNotice(provider)) return;
+    const master = this.store.getMaster();
+    // Nemo Control on the held provider cannot be told; the dashboard banner is the user's signal.
+    if (!master || master.status === "finished" || master.provider === provider) return;
+    const name = providerMetadata(provider)?.displayName ?? provider;
+    const seats = this.store.listAgents().filter(agent => agent.provider === provider && agent.status !== "finished").map(agent => agent.name);
+    const message = `${name} usage limit reached (resets ${describeHoldEnd(this.providerHolds.get(provider)!)}). Affected seats: ${seats.length ? seats.join(", ") : "none"}. `
+      + "Agent messages to those seats will be refused until it resets. Nemo will not switch provider automatically; ask the user whether another model should take over.";
+    try { await this.deliverSystemNotice(master.id, message); }
+    catch (error) {
+      this.providerHolds.releaseNotice(provider);
+      this.onError?.(master, error instanceof Error ? error : new Error(String(error)));
+    }
+  }
+
+  /** Dashboard action: the user says the provider is usable again. Returns false when no hold was in force. */
+  markProviderAvailable(provider: Provider): boolean { return this.providerHolds.clear(provider); }
+
+
   private async runtimeSwitchPlan(agent: AgentRecord, to: Provider, ownsSwitchLock = false, selectedModel?: string | null): Promise<Record<string, unknown>> {
     const reasons: string[] = [];
     if (agent.provider === to) reasons.push("The agent already uses that provider.");
@@ -1497,6 +1547,7 @@ export class NemoRunner {
     const sender = this.store.getAgent(senderId);
     const recipient = this.store.getAgent(recipientId);
     if (!sender || !recipient || recipient.status === "finished") throw new Error("Message recipient is unavailable.");
+    this.assertProviderAvailable(recipient);
     const message = `Message from ${sender.name}: ${text}`;
     const messageId = randomUUID();
     let submission: NativeMessageSubmission;
@@ -1603,6 +1654,7 @@ export class NemoRunner {
       const error = outcome.error instanceof Error ? outcome.error : new Error(String(outcome.error));
       const diagnostic = safeDiagnostic(error.message) || "The provider ended the turn without an error message.";
       this.lastErrors.delete(agent.id);
+      this.noteProviderFailure(agent.provider, error);
       const failureText = turnFailureText(diagnostic);
       const entries = this.liveConversationEntries.get(agent.id);
       for (const key of liveEntryIds) {
@@ -1647,6 +1699,10 @@ export class NemoRunner {
         if (result.usage) this.recordUsage(current.id, current.provider, result.turnId, result.usage);
         this.plansByProvider[current.provider] = structuredClone(result.plan);
         if (result.plan.available) { try { this.store.savePlan(current.provider, result.plan); } catch { /* a failed save only loses the plan across a restart */ } }
+        // A rejected plan holds the provider; any other completed turn proves it accepts work again and ends a hold.
+        const planLimit = classifyUsageLimitPlan(result.plan);
+        if (planLimit) this.holdProvider(current.provider, result.plan.reason ?? "The provider plan reports its usage limit is reached.", planLimit.resetsAt);
+        else this.providerHolds.clear(current.provider);
         completedResult = true;
         shouldCheckPendingModel = true;
         try { this.onTurn?.(current, result); }

@@ -12,6 +12,7 @@ import { RUNTIME_PROVIDER_IDS } from "./provider/metadata.js";
 import { isAccent, type Accent } from "./accent.js";
 import { initializeStoreSchema } from "./store-schema.js";
 import type { SupervisionEpisode } from "./supervision/episode-gate.js";
+import type { ProviderHold, ProviderHoldMap } from "./supervision/provider-hold.js";
 
 /** Signals that the requested team name is already in use. */
 export class DuplicateTeamNameError extends Error {
@@ -300,6 +301,25 @@ export class AgentStore {
       return Object.fromEntries(Object.entries(parsed).filter((entry): entry is [string, number] =>
         typeof entry[0] === "string" && Number.isInteger(entry[1]) && Number(entry[1]) > 0));
     } catch { return {}; }
+  }
+
+  /** Returns the persisted provider usage-limit holds exactly as stored, expired ones included; malformed storage reads as none. */
+  getProviderHolds(): ProviderHoldMap {
+    const value = (this.db.prepare("SELECT setting_value FROM app_settings WHERE setting_key = 'provider_usage_holds'").get() as { setting_value: string } | undefined)?.setting_value;
+    if (!value) return {};
+    try {
+      const parsed: unknown = JSON.parse(value);
+      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return {};
+      return Object.fromEntries(Object.entries(parsed).filter(([provider, item]) => RUNTIME_PROVIDER_IDS.includes(provider as Provider) && item && typeof item === "object"
+        && typeof (item as ProviderHold).since === "string" && typeof (item as ProviderHold).reason === "string" && Number.isFinite(Date.parse((item as ProviderHold).expiresAt))));
+    } catch { return {}; }
+  }
+
+  /** Replaces the persisted usage-limit holds and notifies dashboard subscribers. */
+  saveProviderHolds(value: ProviderHoldMap): void {
+    this.db.prepare("INSERT INTO app_settings (setting_key, setting_value) VALUES ('provider_usage_holds', ?) ON CONFLICT(setting_key) DO UPDATE SET setting_value = excluded.setting_value")
+      .run(JSON.stringify(value));
+    this.publish();
   }
 
   setStartFailureCounts(counts: Record<string, number>): void {
@@ -616,6 +636,14 @@ export class AgentStore {
   /** Marks the worker's live assignments from one assigner as reported. */
   markAssignmentsReported(workerId: string, assignerId: string, now = Date.now()): void {
     this.db.prepare("UPDATE assignments SET status = 'reported', last_event_at = ? WHERE worker_id = ? AND assigner_id = ? AND status IN ('open', 'turn_done', 'failed')").run(now, workerId, assignerId);
+  }
+
+  /**
+   * Undoes a claim whose delivery was refused because the target's provider is held, without counting a run or a failure.
+   * A one-shot becomes due again; an interval prompt keeps the next run claim already set one interval ahead. A cancelled prompt stays disabled.
+   */
+  deferClaimedScheduledPrompt(id: string, previousLastRunAt: number | null): void {
+    this.db.prepare("UPDATE scheduled_prompts SET last_run_at = ?, enabled = CASE WHEN cancelled = 1 THEN 0 ELSE 1 END WHERE id = ?").run(previousLastRunAt, id);
   }
 
   cancelScheduledPrompt(createdByAgentId: string, id: string): ScheduledPromptRecord | undefined {

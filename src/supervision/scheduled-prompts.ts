@@ -2,6 +2,7 @@ import type { AgentRecord, ScheduledPromptRecord } from "../types.js";
 import type { AgentStore } from "../store.js";
 import { safeDiagnostic } from "../provider/safe-diagnostic.js";
 import { DefiniteDeliveryError } from "./episode-gate.js";
+import { ProviderHeldError } from "./provider-hold.js";
 
 /**
  * Scheduled-prompt limits. These two constants are the tunables: change them here and the validation,
@@ -15,7 +16,7 @@ const ONE_SHOT_RETRY_MS = 30_000;
 const FAILURE_LIMIT = 3;
 
 export interface ScheduledPromptSchedulerOptions {
-  store: Pick<AgentStore, "getDueScheduledPrompts" | "claimScheduledPrompt" | "completeScheduledPrompt" | "failScheduledPrompt" | "deferScheduledPrompt" | "getAgent" | "getMaster">;
+  store: Pick<AgentStore, "getDueScheduledPrompts" | "claimScheduledPrompt" | "completeScheduledPrompt" | "failScheduledPrompt" | "deferScheduledPrompt" | "deferClaimedScheduledPrompt" | "getAgent" | "getMaster">;
   /** Returns true when the target must not receive input now (it is busy). Deferral is never a failure. */
   shouldDefer?: (target: AgentRecord) => boolean;
   deliverSystemNotice: (targetAgentId: string | undefined, message: string) => void | Promise<void>;
@@ -55,6 +56,8 @@ export class ScheduledPromptScheduler {
           await this.options.deliverSystemNotice(prompt.targetAgentId, prompt.prompt);
           this.options.store.completeScheduledPrompt(prompt.id);
         } catch (error) {
+          // A held provider is a wait, not a failure: it does not count toward the three-failure disable and is not reported.
+          if (error instanceof ProviderHeldError) { this.options.store.deferClaimedScheduledPrompt(prompt.id, prompt.lastRunAt); continue; }
           const definite = error instanceof DefiniteDeliveryError;
           const updated = this.options.store.failScheduledPrompt(prompt.id, safeDiagnostic(error instanceof Error ? error.message : String(error)),
             this.now(), definite, ONE_SHOT_RETRY_MS, FAILURE_LIMIT);

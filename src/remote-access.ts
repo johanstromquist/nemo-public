@@ -282,6 +282,7 @@ export function isDesktopOnlyRoute(method: string, pathname: string): boolean {
   if (verb === "POST" && ["/api/remote/pair/start", "/api/remote/pair/approve/challenge", "/api/remote/pair/approve"].includes(pathname)) return false;
   return /^\/api\/remote(?:\/|$)/.test(pathname) || (verb === "POST" && (/^\/api\/setup\/(?:finish|project-root|codex-login)$/.test(pathname)
     || /^\/api\/pick-folder$/.test(pathname) || /^\/api\/settings\/(?:accent|effort-cap)$/.test(pathname)
+    || /^\/api\/providers\/[^/]+\/available$/.test(pathname)
     || /^\/api\/agents\/[^/]+\/(?:workspace|team|name|archive-history|startup-turn)$/.test(pathname)
     || /^\/api\/roles\/[^/]+\/startup-turn$/.test(pathname) || /^\/api\/teams\/[^/]+\/lead$/.test(pathname)));
 }
