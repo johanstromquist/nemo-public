@@ -8,7 +8,7 @@ Claude Code and Codex persist conversations in different native formats. Antigra
 
 ## Design
 
-The conversation view loads a bounded first page and offers **Load older history** when more records are available. The cursor continues within the current session and then across saved session references. Each session keeps its provider-native order; transcript timestamps are display metadata and do not reorder records across different native sessions. Nemo decodes conversation messages and tool activity while filtering provider bookkeeping that is not part of the visible conversation.
+The conversation view loads a bounded first page and offers **Load older history** when more records are available. The cursor continues within the current session and then across saved session references. Each session keeps its provider-native order; transcript timestamps are display metadata and do not reorder records across different native sessions. Nemo decodes conversation messages and tool activity while filtering provider bookkeeping that is not part of the visible conversation. Message cards that the seat sent to other seats are merged among its native records by send time, so each card sits before the reply that followed it. Native history never waits on those cards: Nemo reserves at least one provider read per request for the transcript, so after a restart the newest replies show at once and cards that need extra reads can fill in over the first few refreshes.
 
 If Codex reports that a saved thread's rollout is missing, Nemo starts a replacement thread and records an inline notice at the start of that session's history. Other resume failures are reported without opening a replacement thread.
 

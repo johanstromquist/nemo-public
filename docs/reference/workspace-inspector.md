@@ -1,6 +1,8 @@
 # Workspace inspector
 
-Use the right-hand panel in the Nemo dashboard to inspect your workspace and manage the selected seat. Open it with the workspace button in the chat header. Select a seat in the sidebar to see its settings.
+Use the right-hand panel in the Nemo dashboard to inspect your workspace and manage the selected seat. Open it with the workspace button in the chat header. Select a seat in the sidebar to see its settings. Opening a seat scrolls its conversation to the latest reply. Each seat row shows two compact badges: the model in short form (for example `sonnet-5.5`) and the effort it runs at (for example `high`, or `default` when the model default applies). The effort is the seat’s own override when it has one and otherwise its role’s level for the seat’s harness.
+
+While a save or similar request is in flight, its button shows the wait cursor. A disabled button that is not waiting on a request shows the not-allowed cursor.
 
 ## Overview
 

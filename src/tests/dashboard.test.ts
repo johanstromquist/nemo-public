@@ -70,6 +70,8 @@ test("dashboard matches the web-shell passkey wire contract for session and pair
     const page = await fetch(dashboard.url);
     const html = await page.text();
     assert.match(html, /name="nemo-remote-session" content="false"/);
+    // Only a request in flight (aria-busy) shows the wait cursor; any other disabled button reads as unavailable.
+    assert.match(html, /button:disabled\{cursor:not-allowed;opacity:\.62\}\s*button\[aria-busy="true"\]:disabled\{cursor:wait\}/);
     const session = /name="nemo-session" content="([^"]+)"/.exec(html)?.[1];
     assert.ok(session);
     const ingress = bridge!;

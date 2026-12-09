@@ -229,3 +229,22 @@ function normalizeStoredFailureEntry(item: ConversationTimelineItem): Conversati
     || (item.entry.status !== "failed" && !/^Turn failed:/i.test(item.entry.text))) return item;
   return { kind: "entry", entry: { ...item.entry, text: turnFailureText(item.entry.text) } };
 }
+
+/**
+ * Places outgoing-message cards (oldest-first) among the chronologically ordered native items by createdAt, so each card sits before
+ * the reply that followed it. Native items without a usable time inherit the previous item's time; ties keep the native item first.
+ */
+export function mergeOutgoingByTime(native: readonly ConversationTimelineItem[], outgoing: readonly ConversationTimelineItem[]): ConversationTimelineItem[] {
+  const timeOf = (item: ConversationTimelineItem): number => Date.parse(item.kind === "entry" ? item.entry.createdAt : item.message.createdAt);
+  const result: ConversationTimelineItem[] = [];
+  let next = 0;
+  let previousTime = Number.NEGATIVE_INFINITY;
+  for (const item of native) {
+    const time = timeOf(item);
+    const effective = Number.isFinite(time) && time > 0 ? time : previousTime;
+    while (next < outgoing.length && timeOf(outgoing[next]!) < effective) result.push(outgoing[next++]!);
+    result.push(item);
+    previousTime = effective;
+  }
+  return [...result, ...outgoing.slice(next)];
+}

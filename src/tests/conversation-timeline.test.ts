@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { chronologicalConversationTimeline, ConversationRequestOwner, hideInternalStartupChecks, INTERNAL_STARTUP_CHECK_PROMPT, turnFailureText } from "../conversation-timeline.js";
+import { chronologicalConversationTimeline, ConversationRequestOwner, hideInternalStartupChecks, INTERNAL_STARTUP_CHECK_PROMPT, mergeOutgoingByTime, turnFailureText } from "../conversation-timeline.js";
 import type { ConversationEntry, ConversationTimelineItem, ConversationTimelinePage } from "../types.js";
 
 function entry(id: string, role: ConversationEntry["role"], text: string, options: Partial<ConversationEntry> = {}): ConversationTimelineItem {
@@ -179,4 +179,15 @@ test("conversation requests serialize by agent and coalesce adjacent refreshes",
   assert.equal(maximumAgentA, 1);
   assert.equal(owner.isPending("agent-a", "older"), false);
   assert.equal(owner.isPending("agent-a", "refresh"), false);
+});
+
+test("outgoing message cards sit before the reply that followed them and the newest reply stays last", () => {
+  const entry = (id: number, createdAt: string): ConversationTimelineItem => ({ kind: "entry", entry: { id, agentId: "a", role: "assistant", text: `r${id}`, status: "complete", createdAt, kind: "message", toolCall: null } });
+  const card = (id: number, createdAt: string): ConversationTimelineItem => ({ kind: "message", message: { id, senderId: "a", recipientId: "b", text: `m${id}`, createdAt } });
+  const label = (items: ConversationTimelineItem[]) => items.map(item => item.kind === "entry" ? `r${item.entry.id}` : `m${item.message.id}`);
+  const native = [entry(1, "2026-01-01T21:00:00Z"), entry(2, "2026-01-01T21:10:00Z"), entry(3, "2026-01-01T21:20:00Z")];
+  assert.deepEqual(label(mergeOutgoingByTime(native, [card(10, "2026-01-01T21:05:00Z"), card(11, "2026-01-01T21:15:00Z")])), ["r1", "m10", "r2", "m11", "r3"]);
+  assert.deepEqual(label(mergeOutgoingByTime(native, [card(12, "2026-01-01T22:00:00Z")])), ["r1", "r2", "r3", "m12"], "a card newer than every native item goes last");
+  assert.deepEqual(label(mergeOutgoingByTime(native, [card(13, "2026-01-01T21:10:00Z")])), ["r1", "r2", "m13", "r3"], "ties keep the native item first");
+  assert.deepEqual(label(mergeOutgoingByTime([], [card(14, "2026-01-01T21:00:00Z")])), ["m14"]);
 });
