@@ -170,6 +170,14 @@ test("pairing API limits redemption and persists a device only after same-owner 
     assert.equal(desktopStart.status, 200, "desktop pairing accepts an empty JSON body too");
     const startResponse = await fetch(new URL("api/remote/pair/start", bridgeUrl), { method: "POST", headers: remoteHeaders });
     assert.equal(startResponse.status, 200);
+    // Startup-turn defaults are desktop-only: an authenticated paired session is refused and nothing changes.
+    const roleStartupBefore = runner.store.getRoleDefinition("default-worker")?.startupTurn;
+    for (const route of ["api/agents/any-seat/startup-turn", "api/roles/default-worker/startup-turn"]) {
+      const remoteStartup = await fetch(new URL(route, bridgeUrl), { method: "POST", headers: remoteHeaders, body: JSON.stringify({ enabled: true }) });
+      assert.equal(remoteStartup.status, 403, `${route} is refused for a paired session`);
+      assert.deepEqual(await remoteStartup.json(), { error: "desktop-only" });
+    }
+    assert.equal(runner.store.getRoleDefinition("default-worker")?.startupTurn, roleStartupBefore, "a refused remote request leaves the role default unchanged");
     const started = await startResponse.json() as { pairingCode: string; expiresAt: number };
     assert.match(started.pairingCode, /^[A-HJ-NP-Z2-9]{8}$/);
     const malformedStart = await fetch(new URL("api/remote/pair/start", bridgeUrl), { method: "POST", headers: remoteHeaders, body: "{" });

@@ -281,7 +281,9 @@ export function isDesktopOnlyRoute(method: string, pathname: string): boolean {
   if (verb === "GET" && pathname === "/api/remote/pair/pending") return false;
   if (verb === "POST" && ["/api/remote/pair/start", "/api/remote/pair/approve/challenge", "/api/remote/pair/approve"].includes(pathname)) return false;
   return /^\/api\/remote(?:\/|$)/.test(pathname) || (verb === "POST" && (/^\/api\/setup\/(?:finish|project-root|codex-login)$/.test(pathname)
-    || /^\/api\/pick-folder$/.test(pathname) || /^\/api\/settings\/(?:accent|effort-cap)$/.test(pathname) || /^\/api\/agents\/[^/]+\/workspace$/.test(pathname)));
+    || /^\/api\/pick-folder$/.test(pathname) || /^\/api\/settings\/(?:accent|effort-cap)$/.test(pathname) || /^\/api\/agents\/[^/]+\/workspace$/.test(pathname)
+    // Startup-turn defaults decide which seats spend a model turn at every restart, so only the desktop may change them.
+    || /^\/api\/agents\/[^/]+\/startup-turn$/.test(pathname) || /^\/api\/roles\/[^/]+\/startup-turn$/.test(pathname)));
 }
 
 function decodeSessionToken(value: string | undefined): Buffer {
