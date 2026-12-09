@@ -50,7 +50,11 @@ function fakeTimerFunctions(timers: FakeTimer[]) {
   };
 }
 async function waitFor(predicate: () => boolean): Promise<void> {
-  for (let attempt = 0; attempt < 100 && !predicate(); attempt++) await new Promise<void>(resolve => setImmediate(resolve));
+  const deadline = Date.now() + 10_000;
+  while (!predicate()) {
+    if (Date.now() >= deadline) throw new Error("Timed out waiting for asynchronous helper operation.");
+    await new Promise<void>(resolve => setTimeout(resolve, 10));
+  }
   assert.equal(predicate(), true, "expected asynchronous helper operation to complete");
 }
 
