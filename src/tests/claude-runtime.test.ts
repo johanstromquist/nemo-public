@@ -64,6 +64,33 @@ test("Claude forwards effort and restarts an idle session with the same conversa
   } finally { await runtime.close(); }
 });
 
+test("Claude never restarts a busy session for a new effort; the change applies from the next message sent while it is idle", async () => {
+  const launches: SpawnSpec[] = [];
+  const fakes = [createFakeClaude("two-inputs"), createFakeClaude("success")];
+  let spawnIndex = 0;
+  const runtime = new ClaudeRuntime({ findExecutable: async () => "/test/claude", spawn: spec => {
+    launches.push(spec);
+    return fakes[spawnIndex++]!.child as unknown as ChildProcess;
+  } });
+  const effortOf = (spec: SpawnSpec | undefined) => { const index = spec?.args.indexOf("--effort") ?? -1; return index < 0 ? null : spec!.args[index + 1]; };
+  try {
+    // The first message starts a session at "low" and is still running when a second one arrives with a higher effort.
+    const first = await runtime.submitMessage("agent-1", "first message", undefined, "message-1", [], { ...turnOptions(null), effort: "low" });
+    const second = await runtime.submitMessage("agent-1", "second message", undefined, "message-2", [], { ...turnOptions("session-1"), effort: "high" });
+    assert.equal(launches.length, 1, "a busy session is not restarted, so the message in flight is not interrupted");
+    assert.equal(effortOf(launches[0]), "low");
+    // Both messages are acknowledged and completed by the same session, once each.
+    const [firstResult, secondResult] = await Promise.all([first.completion, second.completion]);
+    assert.equal(firstResult, secondResult);
+    assert.deepEqual(firstResult.clientMessageIds, ["message-1", "message-2"]);
+    // The next message sent while the session is idle restarts it with the new effort and the same conversation.
+    await runtime.submitMessage("agent-1", "third message", undefined, "message-3", [], { ...turnOptions("session-1"), effort: "high" });
+    assert.equal(launches.length, 2);
+    assert.equal(effortOf(launches[1]), "high");
+    assert.deepEqual(launches[1]?.args.slice(-2), ["--resume", "session-1"]);
+  } finally { await runtime.close(); }
+});
+
 test("Claude runtime reports a nonzero exit and captured stderr after closing stdin", async () => {
   const fake = createFakeClaude("nonzero");
   const runtime = new ClaudeRuntime({ findExecutable: async () => "/test/claude", spawn: () => fake.child as unknown as ChildProcess });
