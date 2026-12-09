@@ -126,7 +126,7 @@ Call with `{"name":"Atlas","role":"worker","teamId":"<team-id>"}` from the team 
 
 ### Result
 
-Returns the accepted message record after native provider submission. A result-expected assignment arms Nemo's result reporting behavior.
+Returns the accepted message record after native provider submission. A result-expected message also saves a durable assignment. Nemo reminds the worker after each turn that ends without a `report_result`, up to two reminders, then tells the lead once that the worker has not reported. It also tells the lead when the worker's turn fails or the worker is stopped, and it resumes after a restart. See [Durable assignments](../explanation/durable-assignments.md) for every event.
 
 ### Errors
 
@@ -320,7 +320,7 @@ Preview with `{"agentId":"<agent-id>","to":"codex"}`. To execute after reviewing
 
 ### Result
 
-Returns the fixed text `Result recorded.` Nemo sends the result to the caller's parent when one exists.
+Returns the fixed text `Result recorded.` Nemo sends the result to the caller's parent when one exists. It also marks the caller's open assignments from that parent as reported, which stops further reminders.
 
 ### Errors
 

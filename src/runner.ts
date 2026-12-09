@@ -19,7 +19,7 @@ import { resolveTrustedCodexWorkspace } from "./provider/codex-workspace.js";
 import { hasUnsetBuiltinRoleModels } from "./setup-wizard.js";
 import { markNemoMessage } from "./message-marker.js";
 import { MAX_MESSAGE_LENGTH } from "./message-limits.js";
-import type { AgentRecord, ChatAttachmentInput, ChatAttachmentSummary, ConversationEntry, ConversationNotice, ConversationTimelineItem, ConversationTimelinePage, MessageRecord, NativeHistoryItem, NativeMessageLocator, NativeMessageSubmission, NativeSessionRecovery, Provider, ProviderAccountStatus, ProviderModelCatalog, ProviderPlanStatus, ProviderSessionStatus, RuntimeAdapter, TokenUsage, ToolCallUpdate, TurnOptions, TurnResult } from "./types.js";
+import type { AgentRecord, AssignmentRecord, ChatAttachmentInput, ChatAttachmentSummary, ConversationEntry, ConversationNotice, ConversationTimelineItem, ConversationTimelinePage, MessageRecord, NativeHistoryItem, NativeMessageLocator, NativeMessageSubmission, NativeSessionRecovery, Provider, ProviderAccountStatus, ProviderModelCatalog, ProviderPlanStatus, ProviderSessionStatus, RuntimeAdapter, TokenUsage, ToolCallUpdate, TurnOptions, TurnResult } from "./types.js";
 import { sanitizeToolCallData } from "./tool-call-data.js";
 import { recoverAllTranscriptArchiveRotations, rotateTranscriptArchive, transcriptArchiveIndexPath } from "./provider/transcript-archive.js";
 import { enforceAttachmentBatch, validateChatAttachment } from "./chat-attachments.js";
@@ -30,6 +30,7 @@ import { TeamIdleMonitor } from "./supervision/team-idle-monitor.js";
 import { DefiniteDeliveryError } from "./supervision/episode-gate.js";
 import { MAX_CONSECUTIVE_START_FAILURES, ProviderStartFailureError, START_BREAKER_OPEN_MESSAGE, StartCircuitBreaker } from "./supervision/start-breaker.js";
 import { ScheduledPromptScheduler } from "./supervision/scheduled-prompts.js";
+import { ASSIGNMENT_REMINDER_TEXT, assignmentTaskExcerpt, planAssignmentReminders } from "./supervision/assignments.js";
 import { PluginManager } from "./plugins/manager.js";
 import type { NemoPlugin } from "./plugins/types.js";
 
@@ -98,7 +99,8 @@ export class NemoRunner {
   private readonly nativeTurnCounts = new Map<string, number>();
   private readonly archivingAgents = new Set<string>();
   private readonly recordedNativeResults = new WeakSet<TurnResult>();
-  private readonly resultNudges = new Map<string, { agentId: string; assignerId: string; relevantTurnCompleted: boolean; consumed: boolean }>();
+  // Client message ids of startup-check turns; their end is not a worker turn that should trigger assignment reminders.
+  private readonly startupCheckMessageIds = new Set<string>();
   private readonly modelCatalogs = new Map<Provider, Promise<ProviderModelCatalog>>();
   private readonly modelCatalogListeners = new Set<() => void>();
   private readonly lastErrors = new Map<string, string>();
@@ -151,7 +153,7 @@ export class NemoRunner {
     this.ipc.onReadAgentHistory = (agentId, cursor) => this.conversationHistoryPage(agentId, cursor, 20, { nativeOnly: true });
     this.ipc.onArchiveHistory = (callerId, agentId) => this.archiveAgentHistory(callerId, agentId);
     this.ipc.onResultReported = (reporterId, assignerId) => {
-      for (const [messageId, arm] of this.resultNudges) if (arm.agentId === reporterId && arm.assignerId === assignerId) this.resultNudges.delete(messageId);
+      this.store.markAssignmentsReported(reporterId, assignerId);
     };
     this.ipc.onResurrectAgent = agentId => this.resurrectAgent(agentId);
     this.ipc.onStopAgent = agentId => this.stopAgent(agentId);
@@ -237,6 +239,7 @@ export class NemoRunner {
         void startup.catch(error => this.onError?.(agent, error instanceof Error ? error : new Error(String(error))));
       }
     }
+    this.recoverAssignments();
   }
 
   private async discardUnsentChatAttachments(): Promise<void> {
@@ -910,6 +913,7 @@ export class NemoRunner {
       }
       if (!runtime.hasLiveSession(current.id)) throw new Error(`${current.provider} did not open a native session for this agent.`);
       const clientMessageId = options.delivery?.id ?? randomUUID();
+      if (text === INTERNAL_STARTUP_CHECK_PROMPT) this.startupCheckMessageIds.add(clientMessageId);
       const attachmentIds = (options.attachments ?? []).map(item => item.id);
       const liveEntryIds = new Set<string>();
       if (attachmentIds.length) this.store.reserveChatAttachments(current.id, attachmentIds, clientMessageId);
@@ -942,9 +946,8 @@ export class NemoRunner {
         ...(options.attachments?.length ? { attachments: options.attachments.map(({ id, name, mediaType, kind, sizeBytes }) => ({ id, name, mediaType, kind, sizeBytes })) } : {}) };
       if (options.attachments?.length) this.store.associateChatAttachments(current.id, options.attachments.map(item => item.id), clientMessageId);
       this.setLiveEntry(current.id, clientMessageId, entry);
-      if (options.expectsResultFrom) this.resultNudges.set(submission.clientMessageId, {
-        agentId: current.id, assignerId: options.expectsResultFrom, relevantTurnCompleted: false, consumed: false,
-      });
+      // Recorded before the turn is tracked so a turn that ends at once finds its assignment.
+      if (options.expectsResultFrom) this.recordAssignment(current.id, submission.clientMessageId, options.expectsResultFrom, prompt);
       this.trackNativeCompletion(current, submission.completion, liveEntryIds, clientMessageId, prepared.cleanupPaths);
       return { submission, entry };
     } catch (error) {
@@ -957,6 +960,10 @@ export class NemoRunner {
           this.store.updateAgent(agent.id, { status: "idle" });
         }
         this.store.notifyAgentChanged(agent.id);
+      }
+      // An uncertain delivery (the provider may have accepted it) still expects a result; a definite rejection creates no assignment.
+      if (options.expectsResultFrom && options.delivery && submitAttempted && !(error instanceof NativeMessageSubmissionRejectedError)) {
+        this.recordAssignment(agent.id, options.delivery.id, options.expectsResultFrom, text.trim());
       }
       if (systemNoticeDelivery && (!submitAttempted || error instanceof NativeMessageSubmissionRejectedError)) {
         throw new DefiniteDeliveryError(error instanceof Error ? error.message : String(error));
@@ -1010,7 +1017,11 @@ export class NemoRunner {
     if (status === "idle" && (this.nativeTurnCounts.get(agentId) ?? 0) > 0) return;
     if (status === "working") this.cancelArchiveCheck(agentId);
     this.store.updateAgent(agentId, { status });
-    if (status === "idle" && agent.status === "working") this.track(this.scheduleArchiveCheck(agentId));
+    if (status === "idle" && agent.status === "working") {
+      // A seat restored after a restart that goes idle has finished a turn Nemo never observed, so it is treated as ended without a result.
+      if (!this.pendingNativeInputs.has(agentId)) this.onWorkerTurnEnded(agentId, true);
+      this.track(this.scheduleArchiveCheck(agentId));
+    }
   }
 
   /** Reopens a decommissioned seat under the same Nemo identity and prior native conversation. */
@@ -1046,6 +1057,7 @@ export class NemoRunner {
       this.store.updateAgent(agentId, { status: "finished", finishedReason: "Decommissioned" });
       // A stopped seat can neither create nor receive scheduled prompts; disable them quietly and keep the reason.
       this.store.cancelScheduledPromptsForAgent(agentId, `${agent.name} was stopped`);
+      this.onWorkerStopped(agentId, agent.name);
     } finally { this.lifecycleOperations.delete(agentId); this.blockedSubmissions.delete(agentId); }
   }
 
@@ -1410,6 +1422,7 @@ export class NemoRunner {
       this.store.notifyAgentChanged(agent.id);
       if (current && current.status !== "finished") this.store.updateAgent(agent.id, { status: remaining ? "working" : "idle", ...(remaining ? {} : { finishedReason: diagnostic }) });
       this.onError?.(agent, error);
+      if (!this.startupCheckMessageIds.delete(clientMessageId)) this.onWorkerTurnFailed(agent.id, diagnostic);
       if (remaining === 0) {
         if (this.pendingModelChanges.has(agent.id)) await this.applyIdleModelChange(agent.id);
         await this.scheduleArchiveCheck(agent.id);
@@ -1421,10 +1434,8 @@ export class NemoRunner {
     if (result.sessionRecovery) this.recordCodexHistoryReset(agent.id, result.sessionRecovery);
     const current = this.store.getAgent(agent.id);
     if (!current) return;
-    for (const messageId of result.clientMessageIds ?? []) {
-      const nudge = this.resultNudges.get(messageId);
-      if (nudge?.agentId === agent.id) nudge.relevantTurnCompleted = true;
-    }
+    this.store.markAssignmentsTurnDone(agent.id, result.clientMessageIds ?? []);
+    const startupCheck = this.startupCheckMessageIds.delete(clientMessageId);
     let completedResult = false;
     let shouldCheckPendingModel = false;
     try {
@@ -1466,7 +1477,7 @@ export class NemoRunner {
       this.store.notifyAgentChanged(agent.id);
     }
     if (remaining === 0) {
-      this.maybeSendResultNudge(current.id);
+      if (!startupCheck) this.onWorkerTurnEnded(current.id, false);
       if (completedResult) await this.scheduleArchiveCheck(current.id);
     }
   }
@@ -1513,16 +1524,74 @@ export class NemoRunner {
     } : { ...usage };
   }
 
-  private maybeSendResultNudge(agentId: string): void {
-    if ((this.nativeTurnCounts.get(agentId) ?? 0) !== 0) return;
-    const arms = [...this.resultNudges.values()].filter(arm => arm.agentId === agentId && arm.relevantTurnCompleted && !arm.consumed);
-    if (!arms.length) return;
-    for (const arm of arms) arm.consumed = true;
-    const agent = this.store.getAgent(agentId);
-    if (!agent || agent.status === "finished") return;
-    void this.submitNativeInput(agent, "Your assigned task turn is complete. Report your result or blocker to your lead now using report_result.").catch(error => {
-      this.onError?.(agent, error instanceof Error ? error : new Error(String(error)));
-    });
+  /** Saves a task whose result is expected; the table in supervision/assignments.ts lists every event that later acts on it. */
+  private recordAssignment(workerId: string, messageId: string, assignerId: string, text: string): void {
+    const task = assignmentTaskExcerpt(text.replace(/^Message from [^:]*: /, ""));
+    this.store.createAssignment({ messageId, workerId, assignerId, task });
+  }
+
+  /**
+   * Event: a worker turn ended and the worker is idle. Live assignments earn another reminder, or escalate once the reminder count
+   * is spent. `includeOpen` also covers assignments no finished turn has consumed, which restart recovery needs. State is saved
+   * before anything is delivered so a restart cannot repeat a reminder or notice.
+   */
+  private onWorkerTurnEnded(workerId: string, includeOpen: boolean): void {
+    if ((this.nativeTurnCounts.get(workerId) ?? 0) !== 0) return;
+    const worker = this.store.getAgent(workerId);
+    if (!worker || worker.status === "finished") return;
+    const live = this.store.listLiveAssignments(workerId).filter(assignment => includeOpen || assignment.status !== "open");
+    const { remind, escalate } = planAssignmentReminders(live);
+    for (const assignment of remind) this.store.recordAssignmentReminder(assignment.id);
+    const escalated = escalate.filter(assignment => this.store.setAssignmentStatus(assignment.id, "escalated"));
+    if (remind.length) {
+      void this.submitNativeInput(worker, ASSIGNMENT_REMINDER_TEXT).catch(error => {
+        this.onError?.(worker, error instanceof Error ? error : new Error(String(error)));
+      });
+    }
+    this.notifyAssigners(escalated, assignment => `Worker ${worker.name} finished its turn but hasn't reported after ${assignment.reminderCount} reminder${assignment.reminderCount === 1 ? "" : "s"}.`);
+  }
+
+  /** Event: a worker turn failed. Live assignments become failed and each assigner hears each distinct diagnostic once. */
+  private onWorkerTurnFailed(workerId: string, diagnostic: string): void {
+    const worker = this.store.getAgent(workerId);
+    if (!worker || worker.status === "finished") return;
+    const fresh = this.store.listLiveAssignments(workerId).filter(assignment => this.store.recordAssignmentFailure(assignment.id, diagnostic));
+    this.notifyAssigners(fresh, () => `Worker ${worker.name}'s turn failed before it reported a result: ${diagnostic}`);
+  }
+
+  /** Event: a worker was stopped. Its live assignments close and each assigner is told once. */
+  private onWorkerStopped(workerId: string, workerName: string): void {
+    const closed = this.store.listLiveAssignments(workerId).filter(assignment => this.store.setAssignmentStatus(assignment.id, "closed"));
+    this.notifyAssigners(closed, () => `Worker ${workerName} was stopped without reporting a result.`);
+  }
+
+  /** Event: the runner started. Assignments of missing or stopped workers close; an idle worker is handled as a turn that ended without a result. */
+  private recoverAssignments(): void {
+    const workerIds = new Set(this.store.listLiveAssignments().map(assignment => assignment.workerId));
+    for (const workerId of workerIds) {
+      const worker = this.store.getAgent(workerId);
+      if (!worker || worker.status === "finished") {
+        const closed = this.store.listLiveAssignments(workerId).filter(assignment => this.store.setAssignmentStatus(assignment.id, "closed"));
+        this.notifyAssigners(closed, () => `Worker ${worker?.name ?? workerId} is no longer available and did not report a result.`);
+      } else if (worker.status === "idle") {
+        // Wait for the seat's startup check so the reminder does not race it; a working seat is handled when it next goes idle.
+        const startup = this.startupTurns.get(workerId);
+        const recover = () => { if (!this.closing) this.onWorkerTurnEnded(workerId, true); };
+        if (startup) void startup.then(recover, recover); else recover();
+      }
+    }
+  }
+
+  /** Sends one system notice per assigner and assignment after the assignment's new state is already saved. */
+  private notifyAssigners(assignments: readonly AssignmentRecord[], text: (assignment: AssignmentRecord) => string): void {
+    for (const assignment of assignments) {
+      const assigner = this.store.getAgent(assignment.assignerId);
+      if (!assigner || assigner.status === "finished") continue;
+      const message = `${text(assignment)} Task: ${assignment.task}`;
+      this.track(this.deliverSystemNotice(assigner.id, message).catch(error => {
+        this.onError?.(assigner, error instanceof Error ? error : new Error(String(error)));
+      }));
+    }
   }
 
   private track(work: Promise<unknown>): void {

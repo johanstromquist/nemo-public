@@ -157,6 +157,19 @@ export function initializeStoreSchema(db: Database.Database): void {
       revision INTEGER NOT NULL DEFAULT 1,
       PRIMARY KEY (monitor_key, scope_id)
     );
+    CREATE TABLE IF NOT EXISTS assignments (
+      id TEXT PRIMARY KEY,
+      message_id TEXT NOT NULL UNIQUE,
+      worker_id TEXT NOT NULL,
+      assigner_id TEXT NOT NULL,
+      task TEXT NOT NULL,
+      status TEXT NOT NULL DEFAULT 'open' CHECK (status IN ('open', 'turn_done', 'failed', 'reported', 'escalated', 'closed')),
+      reminder_count INTEGER NOT NULL DEFAULT 0,
+      last_failure TEXT,
+      created_at INTEGER NOT NULL,
+      last_event_at INTEGER NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS assignments_worker_status_idx ON assignments(worker_id, status);
     CREATE TABLE IF NOT EXISTS scheduled_prompts (
       id TEXT PRIMARY KEY,
       target_agent_id TEXT NOT NULL REFERENCES agents(id) ON DELETE CASCADE,
