@@ -28,6 +28,8 @@ Select a published artefact to preview it. The list shows files published by age
 
 View reported input, output, and cache tokens for Claude Code and Codex. Antigravity does not currently report usage totals, so Nemo shows that usage is unavailable for it. Provider limits, reset times, and the last update appear when the provider supplies them. Token totals are all-time for the Nemo data directory: Nemo stores one record per provider turn in its SQLite database, so the totals survive a restart and a repeated provider turn is counted once. The provider's last reported plan status is also saved and shown again after a restart until a newer report replaces it; a report that carries no plan data does not overwrite it.
 
+When a provider has reached its usage limit, its card shows an amber banner with the reason and the reset time (or "unknown" with the time Nemo will recheck) and a **Mark available** button that ends the hold early. See [Handle a provider usage limit](../how-to/handle-provider-usage-limits.md).
+
 ## Settings
 
 Settings contains Nemo-wide setup and role configuration. Reopen setup with **Open setup wizard**. Under **Roles**, configure model and effort choices and instructions for built-in roles and add or edit custom worker roles. Each role also has **Startup turn on restart**, which is off by default and saves as soon as you change it; it is the default for seats with that role. Effort choices are available only for models that support them. These choices apply to seats using the role’s model unless an agent has an explicit override. Use **Overview** to inspect or change an individual seat.

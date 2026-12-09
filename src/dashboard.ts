@@ -573,6 +573,13 @@ export class NemoDashboard {
           this.runner.store.setAccent(body.accent);
           this.json(response, 200, { accent: this.runner.store.getAccent() }); return;
         }
+        // POST /api/providers/:provider/available clears a provider's usage-limit hold so agent messages resume; "cleared" is false when none was in force.
+        const available = /^\/api\/providers\/([^/]+)\/available$/.exec(url.pathname);
+        if (available) {
+          const provider = decodeURIComponent(available[1]!);
+          if (!(RUNTIME_PROVIDER_IDS as readonly string[]).includes(provider)) { this.fail(response, 400, "Provider is not supported."); return; }
+          this.json(response, 200, { cleared: this.runner.markProviderAvailable(provider as Provider) }); return;
+        }
         // POST /api/teams creates an unassigned team and returns 409 if the name is taken.
         if (url.pathname === "/api/teams") {
           if (typeof body.name !== "string" || !body.name.trim()) { this.fail(response, 400, "Team name is required."); return; }

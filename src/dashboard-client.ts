@@ -1231,8 +1231,21 @@ function renderActiveInspector(current: DashboardState): void {
   const agent = current.agents.find(value => value.id === selectedAgentId);
   if (activePanel === "overview") renderOverview(current, agent);
   else if (activePanel === "artifacts") renderInspectorPart("artifacts", byId("artifacts"), current.artifacts, () => renderArtifacts(current.artifacts));
-  else if (activePanel === "usage") renderInspectorPart("usage", byId("usage"), [current.usage, current.plans], () => renderUsage(current));
+  else if (activePanel === "usage") renderInspectorPart("usage", byId("usage"), [current.usage, current.plans, current.providerHolds], () => renderUsage(current));
   else if (activePanel === "settings") settingsPanel.render(current);
+}
+
+/** Shows the usage-limit banner for a held provider with the user's "Mark available" override. A hold past its end time is not shown. */
+function renderProviderHold(card: HTMLElement, provider: Provider, hold: DashboardState["providerHolds"][Provider]): void {
+  if (!hold || Date.parse(hold.expiresAt) <= Date.now()) return;
+  const name = providerMetadata(provider)?.displayName ?? provider;
+  const ends = hold.resetsAt ? new Date(hold.resetsAt).toLocaleString() : `unknown (rechecks at ${new Date(hold.expiresAt).toLocaleString()})`;
+  const banner = node("p", `${name} usage limit reached, resets ${ends}. Agent messages to its seats are held; your own messages still go through. Nemo will not switch provider.`);
+  banner.className = "usage-held"; banner.setAttribute("role", "status");
+  const button = node("button", "Mark available"); button.className = "button";
+  button.addEventListener("click", () => { void request(`/api/providers/${encodeURIComponent(provider)}/available`, { method: "POST", body: "{}" })
+    .then(() => notice(`${name} marked available.`)).catch(error => notice(error instanceof Error ? error.message : String(error))); });
+  card.append(banner, button);
 }
 
 function renderUsage(current: DashboardState): void {
@@ -1242,6 +1255,7 @@ function renderUsage(current: DashboardState): void {
     card.append(node("h4", providerMetadata(provider)?.displayName ?? provider));
     if (values) card.append(node("p", `Input ${values.input.toLocaleString()} · output ${values.output.toLocaleString()}`), node("p", `Cache read ${values.cacheRead.toLocaleString()} · cache write ${values.cacheWrite.toLocaleString()}`));
     else card.append(node("p", "No usage reported."));
+    renderProviderHold(card, provider, current.providerHolds?.[provider]);
     renderPlan(card, provider, current.plans[provider]); usage.append(card);
   }
 }

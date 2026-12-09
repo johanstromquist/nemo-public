@@ -1,3 +1,4 @@
+import { activeProviderHolds, type ProviderHoldMap } from "./supervision/provider-hold.js";
 import type { Accent } from "./accent.js";
 import type { AgentRecord, AgentStatus, ArtifactRecord, Provider, ProviderPlanStatus, RestartCard, RoleDefinition, TeamRecord, TokenUsage } from "./types.js";
 import { AgentStore, isDecommissioned } from "./store.js";
@@ -67,6 +68,8 @@ export interface DashboardState {
   accent: Accent | null;
   /** Installation-wide maximum for agent-selected effort, or null when uncapped (the default). */
   globalEffortCap: string | null;
+  /** Providers currently held at their usage limit, with the reset time (or recheck time) each hold ends at. */
+  providerHolds: ProviderHoldMap;
 }
 
 export type DashboardStatePatch = Partial<DashboardState>;
@@ -131,5 +134,6 @@ export function readDashboardState(store: AgentStore, providerDefaults: Record<P
     providerModelNames,
     accent: store.getAccent(),
     globalEffortCap: store.getGlobalEffortCap(),
+    providerHolds: activeProviderHolds(store.getProviderHolds()),
   };
 }
