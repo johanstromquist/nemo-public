@@ -6,7 +6,6 @@ const DatabaseRuntime = loadBetterSqlite(() => createRequire(import.meta.url)("b
 import { mkdirSync } from "node:fs";
 import path from "node:path";
 import type { AgentRecord, AgentRole, ArtifactRecord, AssignmentRecord, AssignmentStatus, ChatAttachmentInput, ChatAttachmentSummary, ConversationNotice, NativeMessageLocator, NativeSessionReference, Provider, ProviderPlanStatus, RoleDefinition, RoleKind, ScheduledPromptRecord, TeamRecord, TokenUsage } from "./types.js";
-import { canAssignRoleToAgent, effortForRole, modelForRole } from "./roles.js";
 import { AUTO_EFFORT, canAssignRoleToAgent, effortForRole, isAutoEffortAgent, modelForRole } from "./roles.js";
 import { EFFORT_LEVELS } from "./effort-levels.js";
 import { RUNTIME_PROVIDER_IDS } from "./provider/metadata.js";
