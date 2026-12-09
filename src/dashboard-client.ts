@@ -1174,6 +1174,7 @@ function parseDelimited(source: string, delimiter: string): string[][] {
 
 function render(current: DashboardState): void {
   state = current;
+  settingsPanel.syncAccent(current.accent);
   if (!current.agents.some(agent => agent.id === selectedAgentId)) {
     selectedAgentId = current.agents.find(agent => agent.role === "master")?.id ?? current.agents[0]?.id ?? null;
   }

@@ -1,17 +1,47 @@
 import { providerMetadata, RUNTIME_PROVIDER_IDS } from "./provider/metadata.js";
+import { ACCENT_TONES, ACCENTS, ON_ACCENT, isAccent } from "./accent.js";
+import { HELMET_COLORS, helmetColor, helmetIconUrl, helmetSvg } from "./helmet-mark.js";
 
-export function dashboardPage(sessionToken: string, nonce: string, remoteSession = false): string {
+/**
+ * Accent layer appended after the base stylesheet. A tone sets --accent (and the values derived from it) per appearance, so it works in
+ * dark (the default) and light alike. It only applies once html[data-accent] is set, so a Nemo that never chose an accent keeps the base look.
+ * The derived values are declared on the same element as --accent because color-mix() resolves where it is declared.
+ */
+function accentCss(): string {
+  const tones = ACCENTS.map(name => {
+    const { dark, light } = ACCENT_TONES[name];
+    return `html[data-accent="${name}"]{--accent:${dark};--accent-strong:color-mix(in srgb,var(--accent) 80%,#fff);--accent-lift:color-mix(in srgb,var(--accent) 88%,#fff);--accent-soft:color-mix(in srgb,var(--accent) 16%,transparent);--on-accent:${ON_ACCENT.dark}}`
+      + `html[data-accent="${name}"] body[data-theme="light"]{--accent:${light};--accent-strong:color-mix(in srgb,var(--accent) 82%,#000);--accent-lift:color-mix(in srgb,var(--accent) 88%,#000);--accent-soft:color-mix(in srgb,var(--accent) 11%,transparent);--on-accent:${ON_ACCENT.light}}`
+      + `.swatch[data-accent="${name}"]{--accent:${dark}}body[data-theme="light"] .swatch[data-accent="${name}"]{--accent:${light}}`;
+  }).join("");
+  const fills = ".tree-avatar.master,.agent-avatar.master,.welcome-mark,.send-button,.button.primary";
+  return tones
+    // The filled surfaces use fixed indigo gradients in the base stylesheet; with an accent chosen they follow it.
+    + `html[data-accent] :is(${fills}){background:linear-gradient(145deg,var(--accent-lift),var(--accent));color:var(--on-accent);box-shadow:0 5px 15px color-mix(in srgb,var(--accent) 28%,transparent)}`
+    + `.accent-picker{display:flex;flex-wrap:wrap;gap:8px;padding:4px 2px 10px}.swatch{width:24px;height:24px;padding:0;border-radius:50%;border:2px solid var(--surface);outline:1px solid var(--line-strong);background:var(--accent)}`
+    + `.swatch[aria-checked="true"]{outline:2px solid var(--text)}.swatch:focus-visible{outline:2px solid var(--text);outline-offset:2px}`;
+}
+
+/**
+ * `accent` is the tone saved in Nemo's settings. It is rendered on <html> so the page paints in it from the first frame (no flash),
+ * and ignored unless it is one of the offered tones.
+ */
+export function dashboardPage(sessionToken: string, nonce: string, remoteSession = false, accent: string | null = null): string {
+  const accentAttribute = isAccent(accent) ? ` data-accent="${accent}"` : "";
+  // The helmet body follows the accent through --helmet, so the header mark changes the moment html[data-accent] does.
+  const helmetCss = `:root{--helmet:${helmetColor(null)}}${ACCENTS.map(name => `html[data-accent="${name}"]{--helmet:${HELMET_COLORS[name]}}`).join("")}`;
   const providerOptions = RUNTIME_PROVIDER_IDS.map(provider => `<option value="${provider}">${providerMetadata(provider)?.displayName ?? provider}</option>`).join("");
   return `<!doctype html>
-<html lang="en">
+<html lang="en"${accentAttribute}>
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="nemo-session" content="${sessionToken}">
 <meta name="nemo-remote-session" content="${remoteSession ? "true" : "false"}">
 <meta name="color-scheme" content="dark light">
-<link rel="icon" type="image/png" sizes="16x16" href="/icons/nemo-helmet-16.png">
-<link rel="icon" type="image/png" sizes="32x32" href="/icons/nemo-helmet-32.png">
+<link rel="alternate icon" type="image/png" sizes="16x16" href="/icons/nemo-helmet-16.png">
+<link rel="alternate icon" type="image/png" sizes="32x32" href="/icons/nemo-helmet-32.png">
+<link id="nemo-icon" rel="icon" type="image/svg+xml" sizes="any" href="${helmetIconUrl(accent)}">
 <title>Nemo</title>
 <script type="importmap" nonce="${nonce}">{"imports":{"three":"/vendor/three/build/three.module.js","three/addons/":"/vendor/three/examples/jsm/"}}</script>
 <style>
@@ -44,6 +74,7 @@ body[data-theme="light"] .tree-avatar.master,body[data-theme="light"] .agent-ava
   .conversation-scroll{flex:1 1 auto;min-width:0;min-height:0;overflow-x:hidden;overflow-y:auto;padding:17px 12px 10px;overscroll-behavior:contain}.conversation{min-width:0}.entry-text{overflow-wrap:anywhere}.composer-wrap{position:sticky;z-index:8;bottom:0;flex:none;width:100%;margin-top:auto;padding:8px 9px max(12px,env(safe-area-inset-bottom));background:linear-gradient(180deg,transparent,var(--page) 10%);}.composer{width:100%;max-width:none}.composer textarea{min-height:44px;max-height:28dvh;padding:11px 12px 7px}.composer-foot{gap:6px}.attach-button{min-height:44px;padding-inline:11px}.send-button{width:44px;height:44px;min-width:44px;min-height:44px}.composer-hint{display:none}
   .inspector{position:fixed;z-index:23;inset:0 0 0 auto;width:min(100vw,440px);height:100dvh;max-height:100dvh;transform:translateX(102%);opacity:1;visibility:hidden;transition:transform .2s ease,visibility .2s;background:var(--surface);box-shadow:-20px 0 60px #0007}.inspector-open .inspector{transform:translateX(0);opacity:1;visibility:visible}.inspector-head{height:auto;min-height:60px;padding:8px 12px}.inspector-tabs{gap:4px;margin:10px 10px 7px}.inspector-tab{min-height:44px;padding:8px 4px;font-size:11px}.inspector-body{padding:6px 13px max(18px,env(safe-area-inset-bottom))}.inspector-row{min-height:44px}
 }
+${helmetCss}svg.brand-mark{overflow:hidden;flex:none}${accentCss()}
 </style>
 <script type="module" src="/dashboard.js"></script>
 </head>
@@ -68,7 +99,7 @@ body[data-theme="light"] .tree-avatar.master,body[data-theme="light"] .agent-ava
 </svg>
 <div class="app" id="app">
   <aside class="sidebar">
-<div class="brand"><img class="brand-mark" src="/icons/nemo-helmet-header-1x.png" srcset="/icons/nemo-helmet-header-2x.png 2x" width="30" height="30" alt=""><span class="brand-name">Nemo</span><span class="workspace-tag">LOCAL WORKSPACE</span></div>
+<div class="brand">${helmetSvg("var(--helmet)", { className: "brand-mark" })}<span class="brand-name">Nemo</span><span class="workspace-tag">LOCAL WORKSPACE</span></div>
     <div class="sidebar-head"><span>Conversations</span></div>
     <nav id="agent-tree" class="tree" aria-label="Agents"></nav>
     <div class="sidebar-actions"><button class="side-action" id="new-agent"><svg class="icon"><use href="#i-plus"/></svg><span>New agent</span></button><button class="side-action" id="new-team"><svg class="icon"><use href="#i-team"/></svg><span>New team</span></button></div>

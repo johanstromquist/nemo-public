@@ -1007,9 +1007,10 @@ test("dashboard serves state and requires same-origin session authorization for 
     assert.match(page, /"three\/addons\/":"\/vendor\/three\/examples\/jsm\/"/);
     assert.match(page, /<script type="module" src="\/dashboard\.js"><\/script>/);
     assert.match(page, /\[hidden\]\{display:none!important\}/);
-    assert.match(page, /rel="icon" type="image\/png" sizes="16x16" href="\/icons\/nemo-helmet-16\.png"/);
-    assert.match(page, /rel="icon" type="image\/png" sizes="32x32" href="\/icons\/nemo-helmet-32\.png"/);
-    assert.match(page, /src="\/icons\/nemo-helmet-header-1x\.png" srcset="\/icons\/nemo-helmet-header-2x\.png 2x"/);
+    assert.match(page, /rel="alternate icon" type="image\/png" sizes="16x16" href="\/icons\/nemo-helmet-16\.png"/);
+    assert.match(page, /rel="alternate icon" type="image\/png" sizes="32x32" href="\/icons\/nemo-helmet-32\.png"/);
+    assert.match(page, /<link id="nemo-icon" rel="icon" type="image\/svg\+xml"/, "the live page icon is the accent-coloured SVG helmet");
+    assert.match(page, /<svg [^>]*class="brand-mark"/, "the header mark is the SVG helmet");
     for (const [iconPath, size] of [
       ["icons/nemo-helmet-16.png", 16], ["icons/nemo-helmet-32.png", 32],
       ["icons/nemo-helmet-header-1x.png", 30], ["icons/nemo-helmet-header-2x.png", 60],
