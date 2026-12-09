@@ -9,6 +9,7 @@ import test from "node:test";
 import Database from "better-sqlite3";
 import type { DashboardState } from "../dashboard-state.js";
 import { NemoDashboard } from "../dashboard.js";
+import { dashboardPage } from "../dashboard-page.js";
 import { isDesktopOnlyRoute } from "../remote-access.js";
 import { publishWorkspaceArtifact } from "../artifacts.js";
 import { NemoRunner } from "../runner.js";
@@ -21,6 +22,21 @@ import { createHash, generateKeyPairSync, sign } from "node:crypto";
 import { EventEmitter } from "node:events";
 import { PassThrough } from "node:stream";
 import { createTailscalePlugin } from "../plugins/tailscale/plugin.js";
+
+test("desktop workspace toggle keeps the mobile backdrop out of the three-column grid", () => {
+  const html = dashboardPage("session", "nonce");
+  const stylesheet = /<style>([\s\S]*?)<\/style>/.exec(html)?.[1];
+  assert.ok(stylesheet);
+  const desktopRules = stylesheet.slice(0, stylesheet.indexOf("@media"));
+  assert.match(desktopRules, /\.mobile-backdrop\s*\{\s*display:\s*none\s*\}/,
+    "showing the overlay must not add a grid item when the inspector opens on desktop");
+  assert.match(desktopRules, /\.app:not\(\.inspector-open\) \.inspector\s*\{\s*border-left:\s*0\s*\}/,
+    "a collapsed inspector must not leave a border sliver outside the zero-width grid track");
+  assert.match(stylesheet, /@media\(max-width:1050px\)\s*\{#active-model,#active-model-separator\s*\{display:none\}\}/,
+    "hide the secondary model label when it would truncate the active chat header");
+  assert.match(html, /<div class="app" id="app">\s*<aside class="sidebar">[\s\S]*?<\/aside>\s*<button class="mobile-backdrop" id="mobile-backdrop"[^>]*hidden><\/button>\s*<main class="main">[\s\S]*?<\/main>\s*<aside class="inspector" id="inspector"/,
+    "sidebar, mobile overlay, chat, and inspector must remain sibling grid items in that order");
+});
 
 function cosePublicKey(publicKey: JsonWebKey): string {
   const x = Buffer.from(publicKey.x!, "base64url"); const y = Buffer.from(publicKey.y!, "base64url");
