@@ -161,6 +161,8 @@ export class NemoRunner {
     this.ipc.onStopAgent = agentId => this.stopAgent(agentId);
     this.ipc.onRuntimeSwitch = (agentId, to, dryRun) => this.changeAgentRuntime(agentId, to, dryRun);
     this.ipc.onPublishArtifact = (agent, fileName) => publishWorkspaceArtifact(agent, fileName, this.data, this.store);
+    this.ipc.onEffortLevels = (provider, model) => this.effortLevelsFor(provider, model);
+    this.ipc.onSetEffort = (agentId, effort) => this.updateAgentPreferences(agentId, { effort });
   }
 
   /** Local IPC endpoint passed to provider-owned tool configuration. */

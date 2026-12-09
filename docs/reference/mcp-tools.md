@@ -103,18 +103,21 @@ Call with `{"agentId":"<agent-id>","teamId":"<team-id>"}`.
 - `teamId` (string or null): required team for the new lead or worker.
 - `provider` (optional `claude`, `codex`, or `antigravity`): explicit harness override. Omit unless the user authorized the override.
 - `workspace` (optional string): explicit workspace override; by default Nemo uses the saved Nemo Control project root.
+- `effort` (optional string): an effort level the new seat's model supports, or `default` for the model's default. When the role sets no effort for the seat's harness, it becomes the seat's own effort, as if the user had chosen it on the seat. It never replaces an effort the user set on the role: the request is refused with a reason and the role's effort stays.
 
 ### Result
 
 Returns the created agent record. A lead is assigned to its team; a worker is created under its team lead. The agent starts through Nemo's runner.
 
+When `effort` is passed, the record also carries `effortApplication`: `{applied, level, requested, reason?}`. `level` is the effort the seat has (`default` means the model default). `applied: false` comes with a `reason` and the role's level.
+
 ### Errors
 
-Only command-enabled agents may spawn. Nemo Control can create one lead for an existing team with no lead. A team lead can create workers only in its own team. A worker cannot spawn agents. Duplicate names, missing workspace/root, invalid provider/role/team, or provider startup errors return an MCP error.
+Only command-enabled agents may spawn. Nemo Control can create one lead for an existing team with no lead. A team lead can create workers only in its own team. A worker cannot spawn agents. Duplicate names, missing workspace/root, invalid provider/role/team, or provider startup errors return an MCP error. An `effort` the model does not list is rejected before the seat is created, with the supported levels in the error.
 
 ### Example
 
-Call with `{"name":"Atlas","role":"worker","teamId":"<team-id>"}` from the team lead.
+Call with `{"name":"Atlas","role":"worker","teamId":"<team-id>"}` from the team lead. To size the seat to its first task, add `"effort":"low"`.
 
 ## `send_message`
 
@@ -124,6 +127,7 @@ Call with `{"name":"Atlas","role":"worker","teamId":"<team-id>"}` from the team 
 - `text` (string): nonblank message.
 - `expectsResult` (optional boolean): set true only for a team lead assigning work to a worker in the same team that must report back.
 - `clientKey` (optional string): idempotency key of 1-128 characters from `A-Z`, `a-z`, `0-9`, `.`, `_`, `:` and `-`. Reuse the same key when retrying a send after a timeout. Keys are remembered per sender for 24 hours; expired keys are removed the next time a key is reserved. Without a key every call delivers, even an identical message.
+- `effort` (optional string): an effort level the recipient's model supports, or `default` for the model's default. Only the recipient's supervisor can set it: a team lead for its workers, and Nemo Control for its leads. When applied it becomes the recipient's own effort, as if the user had chosen it on the seat.
 
 ### Result
 
@@ -137,13 +141,18 @@ A repeat of a `clientKey` is answered before anything is delivered or any result
 
 A failure that confirms the recipient did not accept the message releases the key, so retrying with the same key delivers.
 
+When `effort` is passed, the record also carries `effort`: `{applied, level, requested?, reason?}`. `level` is the effort the recipient has (`default` means the model default). A caller that is not the recipient's supervisor gets `applied: false` with a `reason`, and the message is still delivered. An applied level takes effect from the next turn that starts while the recipient is idle: a recipient that is working finishes its current turn with its current effort and is not restarted, and a message sent to it meanwhile is delivered unchanged.
+
 ### Errors
 
-The caller and recipient must be related by Nemo's parent/team messaging rules. Agents cannot message themselves; finished recipients must be resurrected first. `expectsResult: true` is valid only for a message from the current team lead to one of its workers. Provider rejection returns an MCP error. A `clientKey` outside the allowed pattern, or one already used by this sender for a different recipient, is an error. When a send fails after the provider may have accepted it, the error begins `Delivery outcome unknown` and carries the same guidance, for keyed and keyless sends alike; a keyless send is not blocked from being sent again.
+The caller and recipient must be related by Nemo's parent/team messaging rules. Agents cannot message themselves; finished recipients must be resurrected first. `expectsResult: true` is valid only for a message from the current team lead to one of its workers. Provider rejection returns an MCP error. A `clientKey` outside the allowed pattern, or one already used by this sender for a different recipient, is an error. When a send fails after the provider may have accepted it, the error begins `Delivery outcome unknown` and carries the same guidance, for keyed and keyless sends alike; a keyless send is not blocked from being sent again. An `effort` the recipient's model does not list is rejected before delivery, with the supported levels in the error. A refused effort request is not an error.
 
 ### Example
 
-Call with `{"recipientId":"<worker-id>","text":"Research the migration options.","expectsResult":true,"clientKey":"migration-research-1"}` from that worker's team lead. If the call times out, repeat it with the same `clientKey`; Nemo returns the earlier result with `duplicate: true` instead of delivering twice.
+Call with `{"recipientId":"<worker-id>","text":"Research the migration options.","expectsResult":true,"clientKey":"migration-research-1","effort":"high"}` from that worker's team lead. If the call times out, repeat it with the same `clientKey`; Nemo returns the earlier result with `duplicate: true` instead of delivering twice. The requested effort is applied only when authorized and supported.
+
+### Example
+
 
 ## `schedule_prompt`
 
