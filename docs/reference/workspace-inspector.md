@@ -35,3 +35,22 @@ Settings contains Nemo-wide setup and role configuration. Reopen setup with **Op
 Under **Appearance**, **Accent** sets the interface colour: teal, blue, indigo (the default), violet, rose, amber, green or graphite. Each tone has a shade tuned for dark and light appearance and applies at once. Nemo saves the choice in its own settings, not in the browser, so it follows you to every window, browser profile and restart, and the page opens in it with no flash of another colour. The helmet in the sidebar and the page icon (also the app window's taskbar icon) take the same colour. The choice is saved with `POST /api/settings/accent` (body `{"accent": "rose"}`; `400` for any other value), which needs the dashboard session and is not available to paired remote sessions, though they see the saved accent. If you never choose one, Nemo looks as it always has.
 
 Role effort selectors also offer **Auto**, and each role has **Maximum agent-selected effort**. **Global maximum agent-selected effort** caps every Auto seat and saves as soon as you change it; it is not available from a paired remote session. [Set effort caps](../how-to/set-effort-caps.md)
+
+## Conversation tree context menu
+
+Right-click a seat or team row, or focus it and press Shift+F10 or the Menu key. Arrow keys move through the items, Right opens a submenu, Left closes it, Enter chooses, Esc closes one level and returns focus to the row, and Tab closes the menu. Each action uses the same rules as the matching Overview control or Nemo Control tool. Messages have no menu.
+
+Seat rows offer these items:
+
+- **Open in Overview** selects the seat and opens its Overview.
+- **Rename** edits the seat’s name in place. Press Enter to save. Names are trimmed, must be 1 to 200 characters, and must not match another seat: Nemo shows **A seat with that name already exists.** The seat keeps its identity, conversation and message cards, which show the new name.
+- **Move to team** moves the seat to a team or to **No team**. Nemo Control cannot be moved, and a team lead cannot be moved until another lead is set.
+- **Make team lead** appoints the seat lead of its team. The previous lead becomes a worker, as with `set_team_lead`.
+- **Effort**, **Harness** and **Model** change the same settings as Overview. Changing the harness asks for confirmation in the menu.
+- **Copy ID** and **Copy workspace path** copy the value to the clipboard.
+- **Archive history** asks for confirmation, then rotates the seat’s transcript through Nemo Control, as `archive_history` does. [Archive agent history](../how-to/archive-agent-history.md)
+- **Decommission** asks for confirmation, then stops and hides the seat while keeping its conversation.
+
+Team rows offer **Collapse** or **Expand**, **Set team lead** and **Decommission team**, which stops the workers first and the lead last. Nemo Control’s row has no rename, move, lead, archive or decommission item.
+
+The rename, move, lead and archive actions call `POST /api/agents/<id>/name`, `/team` and `/archive-history`, and `POST /api/teams/<id>/lead`. Like every dashboard change they need the dashboard’s same-origin session, and they are desktop-only: a paired remote session receives 403 and does not see these items.

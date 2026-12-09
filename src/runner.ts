@@ -1159,7 +1159,8 @@ export class NemoRunner {
     } finally { this.lifecycleOperations.delete(agentId); this.blockedSubmissions.delete(agentId); }
   }
 
-  private async archiveAgentHistory(callerId: string, agentId: string): Promise<{ rotated: boolean; archivedBytes: number; retainedBytes: number }> {
+  /** Rotates a seat's transcript on behalf of Nemo Control; the MCP tool and the dashboard menu share this rule set. */
+  async archiveAgentHistory(callerId: string, agentId: string): Promise<{ rotated: boolean; archivedBytes: number; retainedBytes: number }> {
     this.ensureStarted();
     const caller = this.store.getAgent(callerId);
     if (!caller || caller.role !== "master" || caller.permissionProfile !== "command") throw new Error("Only command-enabled Nemo Control can archive transcript history.");

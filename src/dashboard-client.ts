@@ -11,9 +11,11 @@ import { DashboardSettings, type DashboardRemoteStatus } from "./dashboard-setti
 import { AUTO_EFFORT, rolesAvailableForAgent, modelForRole } from "./roles.js";
 import { buildRestartCard, RESTART_CARD_DISMISSED_KEY } from "./dashboard-restart-card.js";
 import { providerMetadata, RUNTIME_PROVIDER_IDS, isRuntimeProvider } from "./provider/metadata.js";
+import { ContextMenu, effortMenuChoices, teamDecommissionOrder, type MenuItem } from "./dashboard-context-menu.js";
 
 const session = document.querySelector<HTMLMetaElement>('meta[name="nemo-session"]')?.content ?? "";
 const isRemoteSession = document.querySelector<HTMLMetaElement>('meta[name="nemo-remote-session"]')?.content === "true";
+const MAX_SEAT_NAME_LENGTH = 200; // mirrors the server's rename limit
 const isDesktopClient = (): boolean => !isRemoteSession && ["127.0.0.1", "localhost"].includes(window.location.hostname);
 let modelPreviewActive = false;
 let artifactPreviewRevision = 0;
@@ -479,7 +481,7 @@ function updateRemoteSessionBanner(status: DashboardRemoteStatus | null): void {
 function makeAgentRow(agent: DashboardAgent, selected: boolean): HTMLButtonElement {
   let button = agentRowNodes.get(agent.id);
   if (!button) {
-    button = node("button"); button.type = "button";
+    button = node("button"); button.type = "button"; button.dataset.agentId = agent.id;
     button.addEventListener("click", () => { selectedAgentId = agent.id; closeMobileOverlays(); render(state!); void refreshConversation(agent.id); byId<HTMLTextAreaElement>("message-input").focus(); });
     agentRowNodes.set(agent.id, button);
   }
@@ -564,13 +566,16 @@ function renderTree(current: DashboardState): void {
     }
     return;
   }
+  // A rename or move can reorder rows, which rebuilds the tree and would drop keyboard focus; remember the focused row and restore it afterwards.
+  const focused = root.contains(document.activeElement) ? (document.activeElement as HTMLElement).dataset : null;
+  const focusedAgent = focused?.agentId; const focusedTeam = focused?.teamId;
   root.replaceChildren();
   const agents = current.agents;
   const master = agents.find(agent => agent.role === "master");
   if (master) root.append(makeAgentRow(master, selectedAgentId === master.id));
   for (const team of current.teams) {
     const group = node("div"); group.className = "tree-group";
-    const row = node("button"); row.type = "button"; row.className = "tree-row team-row";
+    const row = node("button"); row.type = "button"; row.className = "tree-row team-row"; row.dataset.teamId = team.id;
     const chevron = icon("chevron", "small"); chevron.style.transform = collapsedTeams.has(team.id) ? "rotate(-90deg)" : "";
     const teamIcon = icon("team", "small"); teamIcon.style.color = "var(--accent)";
     row.append(chevron, teamIcon, node("span", team.name));
@@ -599,6 +604,147 @@ function renderTree(current: DashboardState): void {
   const currentIds = new Set(agents.map(agent => agent.id));
   for (const [id, row] of agentRowNodes) if (!currentIds.has(id)) { row.remove(); agentRowNodes.delete(id); }
   treeStructureSignature = structure;
+  if (focusedAgent) agentRowNodes.get(focusedAgent)?.focus();
+  else if (focusedTeam) root.querySelector<HTMLElement>(`[data-team-id="${CSS.escape(focusedTeam)}"]`)?.focus();
+}
+
+// ---- Context menu on conversation-tree rows (seat and team rows only; messages have none). ----
+const treeMenu = new ContextMenu();
+const MENU_ROLE_MODEL = "__role_model__";
+
+async function stopAgentById(id: string): Promise<void> { await request(`/api/agents/${encodeURIComponent(id)}/stop`, { method: "POST", body: "{}" }); }
+async function copyText(text: string, what: string): Promise<void> {
+  try { await navigator.clipboard.writeText(text); notice(`${what} copied.`); } catch { notice(`${what} could not be copied.`); }
+}
+/** Posts one menu action and reports its success or the server's refusal as a notice. */
+async function menuAction(route: string, body: unknown, success: string, failure: string): Promise<void> {
+  try { await request(route, { method: "POST", body: JSON.stringify(body) }); notice(success); }
+  catch (error) { notice(error instanceof Error ? error.message : failure); }
+}
+
+function seatMenuItems(agent: DashboardAgent): MenuItem[] {
+  const provider = agent.provider;
+  const effectiveModel = agent.reportedModel ?? agent.model ?? "";
+  const id = encodeURIComponent(agent.id);
+  const lead = agent.teamId ? state?.teams.find(team => team.id === agent.teamId)?.leadId === agent.id : false;
+  const items: MenuItem[] = [
+    { label: "Open in Overview", run: () => {
+      selectedAgentId = agent.id; render(state!); void refreshConversation(agent.id);
+      byId("app").classList.add("inspector-open"); byId("inspector-toggle").classList.add("active");
+      document.querySelector<HTMLButtonElement>('.inspector-tab[data-panel="overview"]')?.click();
+    } },
+  ];
+  // Rename, team and history actions are desktop-only on the server, so a paired remote browser does not offer them.
+  if (!isRemoteSession && agent.role !== "master") {
+    items.push(
+      { label: "Rename", separatorBefore: true, input: { value: agent.name, label: "Rename seat", maxLength: MAX_SEAT_NAME_LENGTH,
+        onSubmit: name => menuAction(`/api/agents/${id}/name`, { name }, `Renamed to ${name}.`, "Could not rename the seat.") } },
+      { label: "Move to team", children: () => [
+        ...(state?.teams ?? []).map(team => ({ label: team.name, checked: agent.teamId === team.id,
+          ...(lead && agent.teamId !== team.id ? { disabled: true, hint: "lead" } : {}),
+          run: () => menuAction(`/api/agents/${id}/team`, { teamId: team.id }, `${agent.name} moved to ${team.name}.`, "Could not move the seat.") })),
+        { label: "No team", checked: agent.teamId === null, ...(lead ? { disabled: true, hint: "lead" } : {}),
+          run: () => menuAction(`/api/agents/${id}/team`, { teamId: null }, `${agent.name} has no team.`, "Could not move the seat.") },
+      ] },
+    );
+    if (agent.teamId && !lead) items.push({ label: "Make team lead", run: () => menuAction(`/api/teams/${encodeURIComponent(agent.teamId!)}/lead`, { agentId: agent.id },
+      `${agent.name} is now team lead.`, "Could not set the lead.") });
+  }
+  items.push(
+    { label: "Effort", separatorBefore: true, children: async () => {
+      const catalog = await loadModelCatalog(provider);
+      const levels = modelForSelection(provider, catalog, effectiveModel)?.supportedEffortLevels ?? [];
+      if (!levels.length) return [{ label: "This model has no effort levels", disabled: true }];
+      return effortMenuChoices(levels, agent.effort, agent.effortOverride).map(choice => ({
+        label: choice.label, checked: choice.checked, run: async () => { await updateAgentPreferences(agent, { effort: choice.value }); },
+      }));
+    } },
+    { label: "Harness", children: () => RUNTIME_PROVIDER_IDS.filter(other => other !== provider).map(other => {
+      const name = providerMetadata(other)?.displayName ?? other;
+      return { label: name,
+        confirm: { text: `Switch ${dashboardAgentDisplayName(agent)} from ${providerMetadata(provider)?.displayName ?? provider} to ${name}? The conversation is kept; the seat restarts on ${name} with its role’s model.`, confirmLabel: `Switch to ${name}` },
+        run: () => menuAction(`/api/agents/${id}/runtime`, { provider: other, model: null }, "Harness and model saved.", "The harness could not be changed.") };
+    }) },
+    { label: "Model", children: async () => {
+      const catalog = await loadModelCatalog(provider);
+      const selected = agent.modelOverride && agent.model ? agent.model : MENU_ROLE_MODEL;
+      const { choices, selectedValue } = modelCatalogChoices(provider, catalog, selected, [{ value: MENU_ROLE_MODEL, label: "Use role’s model" }]);
+      return choices.map(choice => ({ label: choice.label, checked: choice.value === selectedValue,
+        run: async () => { await updateAgentPreferences(agent, { model: choice.value === MENU_ROLE_MODEL ? null : choice.value }); } }));
+    } },
+    { label: "Copy ID", separatorBefore: true, run: () => copyText(agent.id, "Agent ID") },
+    { label: "Copy workspace path", run: () => copyText(agent.workspace, "Workspace path") },
+  );
+  if (!isRemoteSession && agent.role !== "master") items.push({ label: "Archive history", separatorBefore: true,
+    confirm: { text: `Archive earlier history of ${dashboardAgentDisplayName(agent)}? Older records move to an archive and the seat resumes without replaying a turn.`, confirmLabel: "Archive history" },
+    run: async () => {
+      try {
+        const result = await request<{ rotated: boolean }>(`/api/agents/${id}/archive-history`, { method: "POST", body: "{}" });
+        notice(result.rotated ? `${agent.name} history archived.` : "No safe checkpoint yet; nothing archived.");
+      } catch (error) { notice(error instanceof Error ? error.message : "Could not archive history."); }
+    } });
+  if (agent.role !== "master") items.push({ label: "Decommission", danger: true, separatorBefore: true,
+    confirm: { text: `Decommission ${dashboardAgentDisplayName(agent)}? Its conversation is kept; the seat stops.`, confirmLabel: "Decommission" },
+    run: async () => {
+      try { await stopAgentById(agent.id); notice(`${agent.name} decommissioned.`); }
+      catch (error) { notice(error instanceof Error ? error.message : "Could not decommission agent."); }
+    } });
+  return items;
+}
+
+function teamMenuItems(team: DashboardState["teams"][number], members: DashboardAgent[]): MenuItem[] {
+  const collapsed = collapsedTeams.has(team.id);
+  const candidates = members.filter(member => member.role !== "master");
+  return [
+    { label: collapsed ? "Expand" : "Collapse", run: () => { collapsed ? collapsedTeams.delete(team.id) : collapsedTeams.add(team.id); render(state!); } },
+    ...(!isRemoteSession && candidates.length ? [{ label: "Set team lead", children: () => candidates.map(member => ({
+      label: member.name, checked: member.id === team.leadId,
+      run: () => menuAction(`/api/teams/${encodeURIComponent(team.id)}/lead`, { agentId: member.id }, `${member.name} is now lead of ${team.name}.`, "Could not set the lead.") })) } satisfies MenuItem] : []),
+    ...(members.length ? [{ label: "Decommission team", danger: true, separatorBefore: true,
+      confirm: { text: `Decommission ${team.name}? Its ${members.length} seat${members.length === 1 ? "" : "s"} stop, workers first and the lead last.`, confirmLabel: "Decommission team" },
+      run: async () => {
+        // Workers first, then the lead; stop at the first failure so the lead is never stopped while workers still run.
+        for (const id of teamDecommissionOrder(members)) {
+          try { await stopAgentById(id); }
+          catch (error) { notice(error instanceof Error ? error.message : "Could not decommission the team."); return; }
+        }
+        notice(`${team.name} decommissioned.`);
+      } } satisfies MenuItem] : []),
+  ];
+}
+
+function openTreeMenu(row: HTMLElement, x: number, y: number): void {
+  const agentId = row.dataset.agentId; const teamId = row.dataset.teamId;
+  let items: MenuItem[] = []; let back: () => HTMLElement | null = () => null;
+  if (agentId) {
+    const agent = state?.agents.find(item => item.id === agentId); if (!agent) return;
+    items = seatMenuItems(agent); back = () => agentRowNodes.get(agentId) ?? null;
+  } else if (teamId && state) {
+    const team = state.teams.find(item => item.id === teamId); if (!team) return;
+    items = teamMenuItems(team, state.agents.filter(item => item.teamId === teamId));
+    back = () => byId("agent-tree").querySelector<HTMLElement>(`[data-team-id="${CSS.escape(teamId)}"]`);
+  } else return;
+  treeMenu.open(items, x, y, back);
+}
+
+{
+  const tree = byId("agent-tree");
+  const rowOf = (event: Event): HTMLElement | null => (event.target as HTMLElement).closest<HTMLElement>(".tree-row[data-agent-id], .tree-row[data-team-id]");
+  tree.addEventListener("contextmenu", event => {
+    const row = rowOf(event); if (!row) return;
+    event.preventDefault();
+    const box = row.getBoundingClientRect();
+    // Keyboard-initiated contextmenu events carry no useful pointer position, so anchor to the row.
+    const fromKeyboard = event.clientX === 0 && event.clientY === 0;
+    openTreeMenu(row, fromKeyboard ? box.left + 24 : event.clientX, fromKeyboard ? box.bottom : event.clientY);
+  });
+  tree.addEventListener("keydown", event => {
+    if (!(event.key === "ContextMenu" || (event.key === "F10" && event.shiftKey))) return;
+    const row = rowOf(event); if (!row) return;
+    event.preventDefault();
+    const box = row.getBoundingClientRect();
+    openTreeMenu(row, box.left + 24, box.bottom);
+  });
 }
 
 function renderHeader(agent: DashboardAgent | undefined): void {
@@ -728,14 +874,20 @@ function renderConversation(current: DashboardState, agent: DashboardAgent | und
         else text.innerHTML = renderMarkdown(entry.text);
         body.append(label, text); row.append(avatar, body); elements.set(itemKey, row);
       }
+      // A rename changes names on cards already drawn, so refresh them in place.
+      const nameLabel = elements.get(itemKey)?.querySelector<HTMLElement>(".entry-label strong");
+      if (nameLabel && entry.role !== "user" && nameLabel.textContent !== agent.name) nameLabel.textContent = agent.name;
       const messageRow = elements.get(itemKey);
       const messageBody = messageRow?.querySelector<HTMLElement>(".entry-body");
       if (messageBody) syncMessageAttachmentChips(messageBody, entry.attachments ?? []);
     } else {
       const message = item.message;
+      const cardTitle = `${agentNames?.get(message.senderId) ?? "Agent"} → ${agentNames?.get(message.recipientId) ?? "Agent"}`;
+      const cardLabel = existing?.querySelector<HTMLElement>("summary > span");
+      if (cardLabel && cardLabel.textContent !== cardTitle) cardLabel.textContent = cardTitle;
       if (!existing) {
         const details = node("details"); details.className = "activity-details";
-        const summary = node("summary"); summary.append(icon("worker", "small"), node("span", `${agentNames?.get(message.senderId) ?? "Agent"} → ${agentNames?.get(message.recipientId) ?? "Agent"}`)); summary.append(node("time", timeLabel(message.createdAt)));
+        const summary = node("summary"); summary.append(icon("worker", "small"), node("span", cardTitle), node("time", timeLabel(message.createdAt)));
         const content = node("div"); content.className = "activity-content";
         const entry = node("div"); entry.className = "activity-item";
         const strong = node("strong", "Team activity"); const paragraph = node("p"); paragraph.innerHTML = renderMarkdown(message.text);

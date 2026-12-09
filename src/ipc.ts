@@ -168,15 +168,12 @@ export class LocalIpcServer {
       return this.store.setTeamLeadRole(requireString(params.teamId, "Team id"), requireString(params.agentId, "Agent id"));
     }
     if (method === "set_agent_team") {
-      const master = this.requireRole(agentId, "master");
+      this.requireRole(agentId, "master");
       this.requireCommandAccess(agentId);
       const targetId = requireString(params.agentId, "Agent id");
       const teamId = params.teamId === null ? null : requireString(params.teamId, "Team id");
-      const target = this.requireAgent(targetId);
-      if (target.id === master.id) throw new Error("The master cannot be moved between teams.");
-      if (target.teamId && this.store.getTeam(target.teamId)?.leadId === target.id) throw new Error("Set another team lead before moving the current lead.");
-      if (teamId && !this.store.getTeam(teamId)) throw new Error("Team was not found.");
-      return this.store.setAgentTeam(targetId, teamId);
+      this.requireAgent(targetId);
+      return this.store.moveAgentToTeam(targetId, teamId);
     }
     if (method === "spawn_agent") {
       const caller = this.requireAgent(agentId);
