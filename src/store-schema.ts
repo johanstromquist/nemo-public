@@ -201,6 +201,15 @@ export function initializeStoreSchema(db: Database.Database): void {
       page_count INTEGER NOT NULL DEFAULT 0,
       created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
     );
+    CREATE TABLE IF NOT EXISTS message_keys (
+      sender_id TEXT NOT NULL REFERENCES agents(id) ON DELETE CASCADE,
+      client_key TEXT NOT NULL,
+      recipient_id TEXT NOT NULL,
+      status TEXT NOT NULL CHECK (status IN ('pending', 'delivered', 'uncertain')),
+      result_json TEXT,
+      created_at INTEGER NOT NULL,
+      PRIMARY KEY (sender_id, client_key)
+    );
     CREATE INDEX IF NOT EXISTS chat_attachments_message_idx ON chat_attachments(agent_id, client_message_id, created_at, id);
   `);
   const promptColumns = db.prepare("PRAGMA table_info(scheduled_prompts)").all() as Array<{ name: string }>;

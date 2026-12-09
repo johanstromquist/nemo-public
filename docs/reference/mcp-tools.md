@@ -123,18 +123,27 @@ Call with `{"name":"Atlas","role":"worker","teamId":"<team-id>"}` from the team 
 - `recipientId` (string): permitted recipient agent ID.
 - `text` (string): nonblank message.
 - `expectsResult` (optional boolean): set true only for a team lead assigning work to a worker in the same team that must report back.
+- `clientKey` (optional string): idempotency key of 1-128 characters from `A-Z`, `a-z`, `0-9`, `.`, `_`, `:` and `-`. Reuse the same key when retrying a send after a timeout. Keys are remembered per sender for 24 hours; expired keys are removed the next time a key is reserved. Without a key every call delivers, even an identical message.
 
 ### Result
 
 Returns the accepted message record after native provider submission. A result-expected message also saves a durable assignment. Nemo reminds the worker after each turn that ends without a `report_result`, up to two reminders, then tells the lead once that the worker has not reported. It also tells the lead when the worker's turn fails or the worker is stopped, and it resumes after a restart. See [Durable assignments](../explanation/durable-assignments.md) for every event.
 
+A repeat of a `clientKey` is answered before anything is delivered or any result expectation is armed:
+
+- The earlier delivery finished: the stored reply with `duplicate: true`.
+- The earlier call is still in flight: `{"duplicate": true, "pending": true}`.
+- The earlier call failed after the provider may have accepted the message, or Nemo restarted while it was in flight: `{"duplicate": true, "uncertain": true, "note": ...}`. The note says to check `list_messages`, or resend with a new `clientKey` if the message is missing. Nemo does not redeliver an uncertain key.
+
+A failure that confirms the recipient did not accept the message releases the key, so retrying with the same key delivers.
+
 ### Errors
 
-The caller and recipient must be related by Nemo's parent/team messaging rules. Agents cannot message themselves; finished recipients must be resurrected first. `expectsResult: true` is valid only for a message from the current team lead to one of its workers. Provider rejection returns an MCP error.
+The caller and recipient must be related by Nemo's parent/team messaging rules. Agents cannot message themselves; finished recipients must be resurrected first. `expectsResult: true` is valid only for a message from the current team lead to one of its workers. Provider rejection returns an MCP error. A `clientKey` outside the allowed pattern, or one already used by this sender for a different recipient, is an error. When a send fails after the provider may have accepted it, the error begins `Delivery outcome unknown` and carries the same guidance, for keyed and keyless sends alike; a keyless send is not blocked from being sent again.
 
 ### Example
 
-Call with `{"recipientId":"<worker-id>","text":"Research the migration options.","expectsResult":true}` from that worker's team lead.
+Call with `{"recipientId":"<worker-id>","text":"Research the migration options.","expectsResult":true,"clientKey":"migration-research-1"}` from that worker's team lead. If the call times out, repeat it with the same `clientKey`; Nemo returns the earlier result with `duplicate: true` instead of delivering twice.
 
 ## `schedule_prompt`
 
