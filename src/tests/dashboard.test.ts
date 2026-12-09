@@ -1,5 +1,6 @@
 import { callLocalService } from "../ipc.js";
 import assert from "node:assert/strict";
+import { realpathSync } from "node:fs";
 import { chmod, mkdtemp, mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import { createServer } from "node:net";
 import os from "node:os";
@@ -1326,7 +1327,13 @@ test("missing and unreadable Codex workspaces leave agents idle with path-specif
       assert.equal(runner.store.getAgent(id)?.status, "idle");
       const response = await fetch(new URL("api/state", dashboard.url));
       const state = await response.json() as { agents: Array<{ id: string; lastError: string | null }> };
-      assert.match(state.agents.find(item => item.id === id)?.lastError ?? "", new RegExp(workspace.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")));
+      const lastError = state.agents.find(item => item.id === id)?.lastError ?? "";
+      const expectedPath = id === invalidId ? realpathSync(workspace) : workspace;
+      if (process.platform === "win32") {
+        assert.ok(path.win32.normalize(lastError).toLowerCase().includes(path.win32.normalize(expectedPath).toLowerCase()), lastError);
+      } else {
+        assert.ok(lastError.includes(expectedPath), lastError);
+      }
     }
   } finally {
     if (process.platform !== "win32") await chmod(invalidWorkspace, 0o700).catch(() => {});
