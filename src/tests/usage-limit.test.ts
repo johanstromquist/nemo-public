@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import type { Provider } from "../types.js";
-import { classifyUsageLimitPlan, classifyUsageLimitText, parseResetsAt, USAGE_LIMIT_PATTERNS } from "../supervision/usage-limit.js";
+import { classifyUsageLimitPlan, classifyUsageLimitText, MAX_USAGE_LIMIT_WAIT_MS, parseResetsAt, USAGE_LIMIT_PATTERNS } from "../supervision/usage-limit.js";
 
 // A fixed "now": Monday 2026-01-05 12:00 local time, so clock-time cases do not depend on when the suite runs.
 const NOON = new Date(2026, 0, 5, 12, 0, 0).getTime();
@@ -116,4 +116,15 @@ test("a plan with status rejected is a usage limit; the reset time is the latest
     { resetsAt: "2026-01-01T05:00:00.000Z" });
   assert.deepEqual(classifyUsageLimitPlan({ status: "rejected", windows: [window(80, "2026-01-02T00:00:00Z")] }), { resetsAt: "2026-01-02T00:00:00.000Z" });
   assert.deepEqual(classifyUsageLimitPlan({ status: "rejected", windows: [window(100, null)] }), { resetsAt: null });
+});
+
+test("out-of-range reset durations read as an unknown reset instead of throwing", () => {
+  const huge = "You've hit your usage limit. Try again in 99999999999999999999999 days.";
+  assert.doesNotThrow(() => parseResetsAt(huge, NOON));
+  assert.equal(parseResetsAt(huge, NOON), null, "a duration that would overflow Date is unknown");
+  assert.deepEqual(classifyUsageLimitText("codex", huge, NOON), { resetsAt: null }, "it is still a usage limit");
+  const days = MAX_USAGE_LIMIT_WAIT_MS / 86_400_000;
+  assert.equal(parseResetsAt(`try again in ${days + 1} days`, NOON), null, "a wait past the limit is unknown");
+  assert.equal(parseResetsAt(`try again in ${days} days`, NOON), new Date(NOON + MAX_USAGE_LIMIT_WAIT_MS).toISOString(), "the limit itself is accepted");
+  assert.equal(parseResetsAt("Resets at 9999999-01-01T00:00:00Z", NOON), null, "an unrepresentable date is unknown");
 });

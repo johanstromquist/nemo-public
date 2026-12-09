@@ -154,6 +154,22 @@ test("a usage-limit turn failure holds the provider, survives a restart, and not
   } finally { await runner.close().catch(() => undefined); await rm(root, { recursive: true, force: true }); }
 });
 
+test("a limit message with an out-of-range duration still settles the failed turn and holds for the recheck time", async () => {
+  const { root, codex, runner, errors, settle } = await setup();
+  try {
+    codex.outcomes.push(new Error("You've hit your usage limit. Try again in 99999999999999999999999 days."));
+    await runner.talkToAgent("worker", "first");
+    await settle();
+    const hold = runner.store.getProviderHolds().codex;
+    assert.ok(hold, "the provider is held");
+    assert.equal(hold.resetsAt, null, "the unusable duration reads as an unknown reset");
+    assert.ok(Date.parse(hold.expiresAt) - Date.now() <= USAGE_LIMIT_RECHECK_MS, "the hold ends at the recheck time");
+    assert.equal(runner.store.getAgent("worker")?.status, "idle", "the failed turn settled normally");
+    assert.ok(errors.some(error => /usage limit/.test(error.message)), "the original provider error still surfaces");
+    assert.equal(errors.some(error => error instanceof RangeError), false, "no RangeError replaces it");
+  } finally { await runner.close(); await rm(root, { recursive: true, force: true }); }
+});
+
 test("rate limits, auth and network errors do not hold a provider", async () => {
   const { root, codex, runner, settle } = await setup();
   try {

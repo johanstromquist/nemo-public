@@ -60,6 +60,23 @@ const RESET_CUE = /(?:resets_at"?\s*[:=]|resets?(?:\s+at)?|try again at)\s*["']?
  * (in the named IANA zone, else local time). Returns null when nothing parses; callers then hold for USAGE_LIMIT_RECHECK_MS.
  */
 export function parseResetsAt(text: string, now = Date.now()): string | null {
+  // This runs inside the turn-failure handler, so it must never throw: anything unparseable or invalid reads as "unknown".
+  try { return validResetTime(parseResetsAtUnchecked(text, now)); } catch { return null; }
+}
+
+/**
+ * Longest relative wait ("try again in …") Nemo accepts from a limit message. Provider usage windows are at most a week; a month
+ * leaves room for longer plan windows while rejecting nonsense such as "try again in 99999999999999 days", which would overflow Date.
+ * A longer wait reads as an unknown reset, so the provider is rechecked after USAGE_LIMIT_RECHECK_MS instead.
+ */
+export const MAX_USAGE_LIMIT_WAIT_MS = 31 * 86_400_000;
+
+/** Keeps a parsed reset only when it is a valid instant. */
+function validResetTime(resetsAt: string | null): string | null {
+  return resetsAt !== null && Number.isFinite(Date.parse(resetsAt)) ? resetsAt : null;
+}
+
+function parseResetsAtUnchecked(text: string, now: number): string | null {
   const epoch = /\|\s*(\d{10})\b/.exec(text);
   if (epoch) return new Date(Number(epoch[1]) * 1000).toISOString();
   const relative = /try again in\s+((?:\d+\s*(?:days?|d|hours?|hrs?|h|minutes?|mins?|m|seconds?|secs?|s)\b[\s,and]*)+)/i.exec(text);
@@ -67,7 +84,7 @@ export function parseResetsAt(text: string, now = Date.now()): string | null {
     const unit = (name: string) => ({ d: 86_400_000, h: 3_600_000, m: 60_000, s: 1000 })[name.toLowerCase()[0]!]!;
     let total = 0;
     for (const part of relative[1]!.matchAll(/(\d+)\s*([a-z]+)/gi)) total += Number(part[1]) * unit(part[2]!);
-    return total > 0 ? new Date(now + total).toISOString() : null;
+    return total > 0 && total <= MAX_USAGE_LIMIT_WAIT_MS ? new Date(now + total).toISOString() : null;
   }
   const match = RESET_CUE.exec(text);
   if (!match) return null;
