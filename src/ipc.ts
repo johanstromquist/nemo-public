@@ -1,4 +1,4 @@
-import { resolveSpawnRole } from "./roles.js";
+import { configuredEffortForAgent, configuredModelForAgent, effortForRole, resolveSpawnRole } from "./roles.js";
 import { DeliveryOutcomeUnknownError, UNCERTAIN_DELIVERY_NOTE } from "./supervision/delivery-outcome.js";
 import { randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
 import { createConnection, createServer, type Server, type Socket } from "node:net";
@@ -8,6 +8,12 @@ import path from "node:path";
 import { AgentStore } from "./store.js";
 import { MAX_SCHEDULED_PROMPTS_PER_CREATOR, MIN_SCHEDULE_INTERVAL_SECONDS } from "./supervision/scheduled-prompts.js";
 import type { AgentRecord, ArtifactRecord, ConversationTimelinePage, MessageRecord, Provider } from "./types.js";
+
+/**
+ * Reply to an effort request on `send_message` (as `effort`) or `spawn_agent` (as `effortApplication`): whether the request was applied,
+ * the level the seat now has ("default" when it follows the model default), and the reason when it was refused.
+ */
+interface EffortResult { applied: boolean; level: string; requested?: string; reason?: string }
 
 interface ServiceRequest { token: string; agentId: string; method: string; params?: Record<string, unknown>; }
 interface ServiceResponse { id?: string; ok: boolean; result?: unknown; error?: string; }
@@ -24,6 +30,10 @@ export class LocalIpcServer {
   onStopAgent?: (agentId: string) => Promise<void>;
   onRuntimeSwitch?: (agentId: string, to: Provider, dryRun: boolean) => Promise<Record<string, unknown>>;
   onPublishArtifact?: (agent: AgentRecord, fileName: string) => Promise<ArtifactRecord>;
+  /** Effort levels the provider catalog lists for a model; null selects the catalog default model. */
+  onEffortLevels?: (provider: Provider, model: string | null) => Promise<string[]>;
+  /** Records a seat's effort as its own override ("" selects the model default). Rejects while the seat is changing runtime state. */
+  onSetEffort?: (agentId: string, effort: string) => Promise<AgentRecord>;
   private endpointValue: string | null = null;
   private directoryValue: string | null = null;
   private readonly server: Server;
@@ -167,11 +177,21 @@ export class LocalIpcServer {
       const workspace = params.workspace === undefined ? this.store.getProjectRoot() ?? this.store.getMaster()?.workspace : requireString(params.workspace, "Workspace");
       if (!workspace) throw new Error("Workspace is required and no Nemo Control project root is saved.");
       const name = requireString(params.name, "Agent name");
+      // Validate before creating the seat so a rejected level leaves nothing behind.
+      const requested = params.effort === undefined ? undefined : await this.requireEffortLevel(selection.provider, selection.model, params.effort);
+      // A role that sets an effort for this harness is the user's choice: a spawner's request never replaces it.
+      const selectedRole = this.store.getRoleDefinition(selection.assignedRole);
+      const roleEffort = selectedRole ? effortForRole(selection.provider, selectedRole) : null;
+      const applyRequest = requested !== undefined && roleEffort === null;
       const id = randomUUID();
+      // The request becomes the seat's own effort at creation, so there is no window where the seat exists at the role's level.
       const agent = this.store.createSpawnedAgent({ id, name, provider: selection.provider, model: selection.model, role, teamId, workspace,
-        providerConversationId: null, permissionProfile: "command" });
+        providerConversationId: null, permissionProfile: "command", ...(applyRequest ? { effort: requested, effortOverride: true } : {}) });
       this.onAgentSpawned?.(agent);
-      return agent;
+      if (requested === undefined) return agent;
+      const effortApplication = applyRequest ? this.appliedEffort(requested)
+        : this.refusedEffort(agent, requested ?? "default", "The role has a fixed user-set effort level.");
+      return { ...agent, effortApplication };
     }
     if (method === "send_message") {
       const recipientId = requireString(params.recipientId, "Recipient id");
@@ -192,7 +212,9 @@ export class LocalIpcServer {
       }
       if (clientKey === undefined) {
         if (recipient.status === "finished") throw new Error("Resurrect this agent before sending new work.");
-        return await this.sendMessage(agentId, recipientId, text, expectsResult);
+        const effort = params.effort === undefined ? undefined : await this.applyMessageEffort(agentId, recipientId, params.effort);
+        const message = await this.sendMessage(agentId, recipientId, text, expectsResult);
+        return effort ? { ...message, effort } : message;
       }
       // Dedupe before any side effect: a retried send must not deliver again or arm a second result expectation.
       const reservation = this.store.reserveMessageKey(agentId, clientKey, recipientId, Date.now());
@@ -204,9 +226,11 @@ export class LocalIpcServer {
         throw new Error("Resurrect this agent before sending new work.");
       }
       try {
+        const effort = params.effort === undefined ? undefined : await this.applyMessageEffort(agentId, recipientId, params.effort);
         const reply = await this.sendMessage(agentId, recipientId, text, expectsResult);
-        this.store.completeMessageKey(agentId, clientKey, reply);
-        return reply;
+        const result = effort ? { ...reply, effort } : reply;
+        this.store.completeMessageKey(agentId, clientKey, result);
+        return result;
       } catch (error) {
         // Release only when the message definitely was not accepted; a failure after the provider may have accepted it keeps the key as uncertain.
         if (error instanceof DeliveryOutcomeUnknownError) this.store.markMessageKeyUncertain(agentId, clientKey); else this.store.releaseMessageKey(agentId, clientKey);
@@ -317,6 +341,52 @@ export class LocalIpcServer {
     return await this.onSendMessage(senderId, recipientId, text, expectsResult);
   }
 
+  /**
+   * Handles the `effort` of a send_message. Only the recipient's supervisor may set it; anyone else gets a refusal reply and the message is
+   * still delivered. A level the model does not support throws, so a malformed request delivers nothing. The level is recorded before delivery:
+   * an idle recipient starts the turn this message begins at the new level, and a busy one takes it from its next idle turn.
+   */
+  private async applyMessageEffort(senderId: string, recipientId: string, value: unknown): Promise<EffortResult> {
+    const recipient = this.requireAgent(recipientId);
+    const requested = typeof value === "string" && value.trim() ? { requested: value.trim() } : {};
+    // parentId is derived from the lead's team, so a peer, a report, another team's lead and the seat itself are all refused.
+    if (recipient.parentId !== senderId) return this.refusedEffort(recipient, requested.requested, "Only the recipient's supervisor can set its effort.");
+    const level = await this.requireEffortLevel(recipient.provider, this.modelForAgent(recipient), value);
+    try { await this.setEffort(recipient.id, level ?? ""); }
+    catch (error) { return this.refusedEffort(recipient, requested.requested, error instanceof Error ? error.message : "The effort change was not applied."); }
+    return this.appliedEffort(level);
+  }
+
+  /**
+   * Resolves a requested effort for a provider model: a level the catalog lists, or null for "default".
+   * Throws with the supported levels when the request does not match one.
+   */
+  private async requireEffortLevel(provider: Provider, model: string | null, value: unknown): Promise<string | null> {
+    if (typeof value !== "string" || !value.trim()) throw new Error("Effort must be a level name or \"default\".");
+    const level = value.trim();
+    if (level === "default") return null;
+    const levels = await this.levelsFor(provider, model);
+    if (!levels.length) throw new Error("This seat's model does not expose effort levels.");
+    if (!levels.includes(level)) throw new Error(`Effort "${level}" is not supported by this seat's model. Use one of: ${levels.join(", ")}, or "default".`);
+    return level;
+  }
+  private async levelsFor(provider: Provider, model: string | null): Promise<string[]> {
+    if (!this.onEffortLevels) throw new Error("Effort levels are unavailable in this Nemo service.");
+    return this.onEffortLevels(provider, model);
+  }
+  private async setEffort(agentId: string, effort: string): Promise<void> {
+    if (!this.onSetEffort) throw new Error("Effort changes are unavailable in this Nemo service.");
+    await this.onSetEffort(agentId, effort);
+  }
+  private modelForAgent(agent: AgentRecord): string | null { return configuredModelForAgent(agent, this.store.getRoleDefinition(agent.assignedRole)); }
+  /** The reply for an effort request that was applied; a null level is the model default. */
+  private appliedEffort(level: string | null): EffortResult { return { applied: true, level: level ?? "default", requested: level ?? "default" }; }
+  /** The reply for an effort request that was not applied, naming the level the seat keeps. */
+  private refusedEffort(agent: AgentRecord, requested: string | undefined, reason: string): EffortResult {
+    const level = configuredEffortForAgent(agent, this.store.getRoleDefinition(agent.assignedRole));
+    return { applied: false, level: level ?? "default", ...(requested === undefined ? {} : { requested }), reason };
+  }
+
   private requireAgent(id: string) { const agent = this.store.getAgent(id); if (!agent) throw new Error("Nemo agent identity is unavailable."); return agent; }
   private requireRole(id: string, role: "master" | "lead" | "worker") { const caller = this.requireAgent(id); if (caller.role !== role) throw new Error(`Only ${role} agents can perform this action.`); return caller; }
   private requireCommandAccess(id: string): void { if (this.requireAgent(id).permissionProfile !== "command") throw new Error("This agent's read-only profile does not allow management actions."); }
@@ -383,7 +453,8 @@ export async function callLocalService(endpoint: string, token: string, agentId:
 function requestTimeout(method: string): number {
   if (method === "archive_history") return 600_000;
   if (method === "change_runtime" || method === "read_agent_history") return 120_000;
-  return method === "send_message" || method === "report_result" ? 45_000 : 5000;
+  // spawn_agent and send_message may load a provider model catalog to validate an effort level.
+  return method === "send_message" || method === "report_result" || method === "spawn_agent" ? 45_000 : 5000;
 }
 
 function constantTimeEqual(expected: string, actual: string): boolean {

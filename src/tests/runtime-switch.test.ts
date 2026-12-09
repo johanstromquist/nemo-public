@@ -5,7 +5,7 @@ import path from "node:path";
 import test from "node:test";
 import { callLocalService } from "../ipc.js";
 import { NemoRunner } from "../runner.js";
-import type { NativeHistoryItem, Provider, RuntimeAdapter, TurnOptions, TurnResult } from "../types.js";
+import type { NativeHistoryItem, Provider, ProviderModelCatalog, RuntimeAdapter, TurnOptions, TurnResult } from "../types.js";
 
 const plan: TurnResult["plan"] = { available: false, reason: "test", status: null, utilizationPercent: null, updatedAt: null, windows: [] };
 
@@ -173,6 +173,79 @@ test("runtime switch rolls back after target startup failure and reports failed 
   } finally { await runner.close(); await rm(root, { recursive: true, force: true }); }
 });
 
+function catalogWithLevels(levels: string[] | undefined): () => Promise<ProviderModelCatalog> {
+  return async () => ({ defaultModel: "target-model", models: [{ value: "target-model", displayName: "Target", ...(levels ? { supportedEffortLevels: levels } : {}) }] });
+}
+
+test("runtime switch carries a user-set effort to the nearest level the target model supports", async () => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "nemo-runtime-switch-effort-"));
+  const claude = new SwitchRuntime("claude");
+  const codex = new SwitchRuntime("codex");
+  codex.listModels = catalogWithLevels(["low", "medium", "high", "xhigh"]);
+  const runner = makeRunner(root, claude, codex);
+  try {
+    await runner.start();
+    const { master, lead } = createTeam(runner, root, "claude", "claude-thread");
+    runner.store.updateAgentPreferences(lead.id, { effort: "max" });
+    claude.live.add(lead.id);
+    const switched = await runner.changeAgentRuntime(lead.id, "codex", false) as Record<string, unknown>;
+    const after = runner.store.getAgent(lead.id)!;
+    assert.equal(after.provider, "codex");
+    assert.equal(after.effortOverride, true, "the user's choice stays an override");
+    assert.equal(after.effort, "xhigh", "max is not offered by the target, so the nearest supported level is used");
+    assert.equal(codex.openOptions[0]?.effort, "xhigh", "the target session starts at the mapped level");
+    assert.deepEqual(switched.effortChange, { mode: "user", previous: "max", applied: "xhigh" });
+    assert.ok(master);
+  } finally { await runner.close(); await rm(root, { recursive: true, force: true }); }
+});
+
+test("runtime switch leaves a role-driven effort following the role and drops an override the target cannot express", async () => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "nemo-runtime-switch-effort-role-"));
+  const claude = new SwitchRuntime("claude");
+  const codex = new SwitchRuntime("codex");
+  codex.listModels = catalogWithLevels(undefined);
+  const runner = makeRunner(root, claude, codex);
+  try {
+    await runner.start();
+    runner.store.updateBuiltinRole({ key: "team-lead", claudeModel: "claude-lead", codexModel: "codex-lead", claudeEffort: "high", codexEffort: "low", instructions: "", defaultProvider: "claude" });
+    const { lead } = createTeam(runner, root, "claude", "claude-thread");
+    claude.live.add(lead.id);
+    const roleDriven = await runner.changeAgentRuntime(lead.id, "codex", false) as Record<string, unknown>;
+    assert.equal(runner.store.getAgent(lead.id)?.effortOverride, false);
+    assert.equal(codex.openOptions[0]?.effort, "low", "without an override the target uses the role's effort for its own harness");
+    assert.deepEqual(roleDriven.effortChange, { mode: "role", previous: null, applied: null });
+
+    runner.store.updateAgentPreferences(lead.id, { effort: "high" });
+    codex.live.add(lead.id);
+    await runner.changeAgentRuntime(lead.id, "claude", false);
+    runner.store.updateAgentPreferences(lead.id, { effort: "high" });
+    claude.live.add(lead.id);
+    const dropped = await runner.changeAgentRuntime(lead.id, "codex", false) as Record<string, unknown>;
+    assert.equal(runner.store.getAgent(lead.id)?.effortOverride, false, "a model that lists no levels cannot hold the override");
+    assert.deepEqual(dropped.effortChange, { mode: "user", previous: "high", applied: null });
+  } finally { await runner.close(); await rm(root, { recursive: true, force: true }); }
+});
+
+test("a failed runtime switch restores the seat's user-set effort", async () => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "nemo-runtime-switch-effort-rollback-"));
+  const claude = new SwitchRuntime("claude");
+  const codex = new SwitchRuntime("codex");
+  codex.listModels = catalogWithLevels(["low", "medium"]);
+  codex.failOpen = true;
+  const runner = makeRunner(root, claude, codex);
+  try {
+    await runner.start();
+    const { lead } = createTeam(runner, root, "claude", "claude-thread");
+    runner.store.updateAgentPreferences(lead.id, { effort: "max" });
+    claude.live.add(lead.id);
+    await assert.rejects(runner.changeAgentRuntime(lead.id, "codex", false), /original claude session was restored/);
+    const restored = runner.store.getAgent(lead.id)!;
+    assert.equal(restored.provider, "claude");
+    assert.equal(restored.effortOverride, true);
+    assert.equal(restored.effort, "max", "the rollback must not keep the level mapped for the failed target");
+  } finally { await runner.close(); await rm(root, { recursive: true, force: true }); }
+});
+
 test("runtime switch IPC preserves control authorization and explicit self-switch opt-in", async () => {
   const root = await mkdtemp(path.join(os.tmpdir(), "nemo-runtime-switch-auth-"));
   const claude = new SwitchRuntime("claude");
@@ -228,6 +301,8 @@ class SwitchRuntime implements RuntimeAdapter {
   failOpen = false;
   openFailureMessage?: string;
   beforeStop?: () => Promise<void>;
+  /** Model catalog for effort mapping; a runtime without one reports discovery as unavailable. */
+  listModels?: () => Promise<ProviderModelCatalog>;
 
   constructor(readonly provider: Provider) {}
   async runTurn(): Promise<TurnResult> { throw new Error("unexpected direct turn"); }

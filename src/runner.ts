@@ -12,11 +12,12 @@ import { providerMetadata, RUNTIME_PROVIDER_IDS } from "./provider/metadata.js";
 import { prepareRuntimeConfig, type RuntimeConfigPaths } from "./provider/config.js";
 import { AgentStore } from "./store.js";
 import { formatModelDisplayName, providerModelNames } from "./model-display.js";
+import { mapEffortNearest } from "./effort-levels.js";
 import { configuredEffortForAgent, configuredModelForAgent, modelForRole, resolveSpawnRole, type SpawnRoleSelection } from "./roles.js";
 import { CodexGuardUnavailableError } from "./provider/codex-project-guard.js";
 import { safeDiagnostic } from "./provider/safe-diagnostic.js";
 import { resolveTrustedCodexWorkspace } from "./provider/codex-workspace.js";
-import { hasUnsetBuiltinRoleModels } from "./setup-wizard.js";
+import { fullModelId, hasUnsetBuiltinRoleModels } from "./setup-wizard.js";
 import { markNemoMessage } from "./message-marker.js";
 import { MAX_MESSAGE_LENGTH } from "./message-limits.js";
 import type { AgentRecord, AssignmentRecord, ChatAttachmentInput, ChatAttachmentSummary, ConversationEntry, ConversationNotice, ConversationTimelineItem, ConversationTimelinePage, MessageRecord, NativeHistoryItem, NativeMessageLocator, NativeMessageSubmission, NativeSessionRecovery, Provider, ProviderAccountStatus, ProviderModelCatalog, ProviderPlanStatus, ProviderSessionStatus, RuntimeAdapter, TokenUsage, ToolCallUpdate, TurnOptions, TurnResult } from "./types.js";
@@ -160,6 +161,8 @@ export class NemoRunner {
     this.ipc.onStopAgent = agentId => this.stopAgent(agentId);
     this.ipc.onRuntimeSwitch = (agentId, to, dryRun) => this.changeAgentRuntime(agentId, to, dryRun);
     this.ipc.onPublishArtifact = (agent, fileName) => publishWorkspaceArtifact(agent, fileName, this.data, this.store);
+    this.ipc.onEffortLevels = (provider, model) => this.effortLevelsFor(provider, model);
+    this.ipc.onSetEffort = (agentId, effort) => this.updateAgentPreferences(agentId, { effort });
   }
 
   /** Local IPC endpoint passed to provider-owned tool configuration. */
@@ -456,14 +459,15 @@ export class NemoRunner {
           throw new Error("The agent became active or its turn state became unresolved before the runtime switch.");
         }
 
-        this.store.switchAgentRuntime(agentId, to, targetModel, null, plan.modelOverride === true);
+        const mappedEffort = await this.mapRuntimeEffort(current, to, targetModel);
+        this.store.switchAgentRuntime(agentId, to, targetModel, null, plan.modelOverride === true, mappedEffort.state);
         const switched = this.store.getAgent(agentId)!;
         this.resetStartBreaker(agentId);
         await this.startSeat(switched, true);
         const result = this.store.getAgent(agentId)!;
         if (!result.providerConversationId) throw new Error(`${to} did not report a native session id for the switched agent.`);
         this.lastErrors.delete(agentId);
-        return { ...plan, ok: true, dry_run: false, from: original.provider, to, model: result.model,
+        return { ...plan, ok: true, dry_run: false, from: original.provider, to, model: result.model, effortChange: mappedEffort.summary,
           reportedModel: result.reportedModel, modelApplication: { requested: targetModel, reported: result.reportedModel,
             matched: result.reportedModel === null ? null : result.reportedModel === targetModel },
           historySessionCount: this.store.nativeSessionsFor(agentId).length,
@@ -486,7 +490,8 @@ export class NemoRunner {
             this.lastErrors.set(agentId, diagnostic);
             throw new Error(diagnostic);
           }
-          this.store.switchAgentRuntime(agentId, original.provider, original.model, original.providerConversationId, original.modelOverride);
+          this.store.switchAgentRuntime(agentId, original.provider, original.model, original.providerConversationId, original.modelOverride,
+            { effort: original.effort ?? null, effortOverride: Boolean(original.effortOverride) });
           const restored = this.store.getAgent(agentId)!;
           let recoveryFailure: string | null = null;
           try {
@@ -1252,6 +1257,32 @@ export class NemoRunner {
     const target = targetAgentId ? this.store.getAgent(targetAgentId) : undefined;
     if (!target || target.status === "finished") return;
     await this.submitNativeInput(target, message, {}, true);
+  }
+
+  /**
+   * Chooses the effort a seat carries into the target harness. Only a user-set effort override is carried: it is mapped to the
+   * nearest level the target model supports. A seat on its role's effort keeps following the role, which already has a
+   * per-provider value. When the target model lists no usable level, or its catalog cannot be read, the override is dropped
+   * (the role's effort applies) rather than sending a level the harness might reject.
+   */
+  private async mapRuntimeEffort(agent: AgentRecord, provider: Provider, model: string | null): Promise<{
+    state: { effort: string | null; effortOverride: boolean }; summary: { mode: "role" | "user"; previous: string | null; applied: string | null } }> {
+    if (!agent.effortOverride) return { state: { effort: null, effortOverride: false }, summary: { mode: "role", previous: null, applied: null } };
+    const previous = agent.effort ?? null;
+    // An explicit "model default" (override with no level) has nothing to map and stays explicit.
+    if (previous === null) return { state: { effort: null, effortOverride: true }, summary: { mode: "user", previous, applied: null } };
+    const levels = await this.effortLevelsFor(provider, model).catch(() => []);
+    const mapped = mapEffortNearest(previous, levels);
+    return { state: { effort: mapped, effortOverride: mapped !== null }, summary: { mode: "user", previous, applied: mapped } };
+  }
+
+  /** Effort levels the provider catalog lists for a model, or for the catalog default when the model is null; empty when it lists none. */
+  async effortLevelsFor(provider: Provider, modelValue: string | null): Promise<string[]> {
+    const catalog = await this.listProviderModels(provider);
+    const selected = modelValue?.trim() || catalog.defaultModel;
+    if (!selected) return [];
+    const model = catalog.models.find(item => item.value === selected || item.resolvedModel === selected || fullModelId(provider, item) === selected);
+    return model?.supportedEffortLevels ?? [];
   }
 
   private async runtimeSwitchPlan(agent: AgentRecord, to: Provider, ownsSwitchLock = false, selectedModel?: string | null): Promise<Record<string, unknown>> {

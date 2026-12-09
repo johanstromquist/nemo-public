@@ -41,6 +41,10 @@ test("MCP read, fixed-success and service-error responses retain their tool enve
     assert.ok(tools.tools.some(tool => tool.name === "change_runtime"));
     const schedule = tools.tools.find(tool => tool.name === "schedule_prompt") as { inputSchema: { properties: Record<string, { minimum?: number }> } } | undefined;
     assert.equal(schedule?.inputSchema.properties.intervalSeconds?.minimum, MIN_SCHEDULE_INTERVAL_SECONDS, "clients see the interval minimum in the tool schema");
+    for (const name of ["spawn_agent", "send_message"]) {
+      const tool = tools.tools.find(item => item.name === name) as { inputSchema: { properties?: Record<string, unknown> } } | undefined;
+      assert.ok(tool?.inputSchema.properties?.effort, name + " accepts an effort request");
+    }
 
     const read = textResponse(await client.callTool({ name: "list_agents", arguments: {} }));
     assert.equal(read.isError, undefined);
